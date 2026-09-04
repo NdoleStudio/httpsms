@@ -29,6 +29,7 @@ jobs:
           go-version: stable
           cache-dependency-path: |
             api/go.sum
+            mcp/go.sum
             tests/go.sum
 
       - name: Run Rate Limit Regression Tests
@@ -98,6 +99,14 @@ jobs:
             exit 1
           fi
           sleep 2
+
+      - name: Run MCP Unit Tests
+        working-directory: ./mcp
+        run: go test -race -count=1 ./...
+
+      - name: Build MCP Server
+        working-directory: ./mcp
+        run: go build ./cmd/server
 
       - name: Run API Integration Tests
         working-directory: ./api
