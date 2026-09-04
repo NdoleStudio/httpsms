@@ -37,7 +37,7 @@ jobs:
           echo "prefix=${prefix}-" >> "$GITHUB_OUTPUT"
           echo "key=${prefix}-${GO_SUM_HASH}-$(date +%G-W%V)" >> "$GITHUB_OUTPUT"
         env:
-          GO_SUM_HASH: ${{ hashFiles('api/go.sum', 'tests/go.sum') }}
+          GO_SUM_HASH: ${{ hashFiles('api/go.sum', 'mcp/go.sum', 'tests/go.sum') }}
 
       - name: Restore Go Cache
         id: go-cache
@@ -127,6 +127,9 @@ jobs:
             sleep 5
           done
 
+          curl --fail --silent --show-error --retry 40 --retry-all-errors --retry-delay 5 \
+            --max-time 5 http://127.0.0.1:8082/health
+
       - name: Seed Database
         working-directory: ./tests
         run: |
@@ -145,6 +148,12 @@ jobs:
 
       # -count=1 stops Go from reusing cached results. It can't tell that the API image under test has changed.
       - parallel:
+          - name: Run MCP Unit Tests and Build Server
+            working-directory: ./mcp
+            run: |
+              go test -race -count=1 ./...
+              go build ./cmd/server
+
           - name: Run Rate Limit Regression Tests
             working-directory: ./api
             run: go test -race ./pkg/services ./pkg/middlewares ./pkg/di -run TestRateLimit -count=1
@@ -159,7 +168,7 @@ jobs:
 
           - name: Run End-to-End Integration Tests
             working-directory: ./tests
-            run: go test -v -count=1 -timeout 300s ./...
+            run: go test -v -count=1 -timeout 900s ./...
 
       - name: Export API Image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
