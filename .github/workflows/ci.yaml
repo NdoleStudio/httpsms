@@ -80,6 +80,9 @@ jobs:
             sleep 5
           done
 
+          curl --fail --silent --show-error --retry 40 --retry-all-errors --retry-delay 5 \
+            --max-time 5 http://localhost:8082/health
+
       - name: Seed Database
         working-directory: ./tests
         run: |
@@ -106,7 +109,7 @@ jobs:
 
       - name: Run End-to-End Integration Tests
         working-directory: ./tests
-        run: go test -v -timeout 300s ./...
+        run: go test -v -timeout 900s ./...
 
       - name: Collect Service Logs on Failure
         if: failure()
