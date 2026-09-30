@@ -249,6 +249,7 @@ jobs:
             --image="$DIGEST" \
             --project=httpsms-86c51 \
             --region=us-east1 \
+            --update-env-vars="MCP_AUTH_ISSUER=https://mcp.httpsms.com,MCP_AUTH_AUDIENCE=https://api.httpsms.com,MCP_AUTH_JWKS_URL=https://mcp.httpsms.com/.well-known/jwks.json" \
             --port=8000 \
             --quiet
 
