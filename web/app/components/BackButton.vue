@@ -14,21 +14,8 @@ const props = withDefaults(
   },
 )
 
-const router = useRouter()
+const goBack = useGoBack()
 const { smAndDown } = useDisplay()
-
-function goBack() {
-  if (props.route) {
-    router.push(props.route)
-    return
-  }
-  const { position } = router.options.history.state
-  if (typeof position === 'number' ? position > 0 : window.history.length > 1) {
-    router.back()
-    return
-  }
-  router.replace({ name: 'index' })
-}
 </script>
 
 <template>
@@ -36,7 +23,7 @@ function goBack() {
     variant="tonal"
     :size="smAndDown ? 'small' : 'default'"
     :block="block"
-    @click="goBack"
+    @click="goBack(props.route)"
   >
     <v-icon :icon="mdiArrowLeft" start />
     Go Back
