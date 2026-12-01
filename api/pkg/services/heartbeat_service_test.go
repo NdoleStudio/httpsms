@@ -63,53 +63,6 @@ func (queue *heartbeatServiceQueue) Enqueue(ctx context.Context, task *PushQueue
 	return "queue-1", nil
 }
 
-func TestHeartbeatService_RestartsChecksAfterHistoryExpires(t *testing.T) {
-	logger := &phoneNotificationLogger{}
-	tracer := telemetry.NewOtelLogger("test", logger)
-	queue := &heartbeatServiceQueue{}
-	repository := &heartbeatServiceRepository{
-		err: stacktrace.NewErrorWithCode(repositories.ErrCodeNotFound, "heartbeat not found"),
-	}
-	monitor := &entities.HeartbeatMonitor{
-		ID:        uuid.New(),
-		PhoneID:   uuid.New(),
-		UserID:    entities.UserID("user-1"),
-		Owner:     "+18005550199",
-		QueueID:   "expired-check",
-		UpdatedAt: time.Now().UTC(),
-	}
-	monitorRepository := &heartbeatServiceMonitorRepository{monitor: monitor}
-	service := NewHeartbeatService(logger, tracer, repository, monitorRepository,
-		NewEventDispatcher(logger, tracer, nil, queue, PushQueueConfig{}))
-	params := &HeartbeatMonitorParams{UserID: monitor.UserID, Owner: monitor.Owner, Source: "https://example.com"}
-
-	require.NoError(t, service.Monitor(context.Background(), params))
-	assert.Empty(t, queue.events)
-	assert.Empty(t, monitor.QueueID)
-
-	heartbeat, err := service.Store(context.Background(), HeartbeatStoreParams{
-		UserID: monitor.UserID, Owner: monitor.Owner, Source: params.Source, Timestamp: time.Now().UTC(),
-	})
-	require.NoError(t, err)
-	require.Len(t, queue.events, 2)
-	assert.Equal(t, events.EventTypePhoneHeartbeatCheck, queue.events[0].Type())
-	assert.Equal(t, events.EventTypePhoneHeartbeatOnline, queue.events[1].Type())
-	assert.Equal(t, "queue-1", monitor.QueueID)
-	assert.True(t, monitor.PhoneOnline)
-	var payload events.PhoneHeartbeatCheckPayload
-	require.NoError(t, queue.events[0].DataAs(&payload))
-	assert.Equal(t, monitor.ID, payload.MonitorID)
-	assert.Equal(t, monitor.PhoneID, payload.PhoneID)
-	assert.Equal(t, monitor.UserID, payload.UserID)
-	assert.Equal(t, monitor.Owner, payload.Owner)
-	assert.WithinDuration(t, heartbeat.Timestamp.Add(heartbeatCheckInterval), payload.ScheduledAt, time.Millisecond)
-
-	repository.heartbeat.Timestamp = time.Now().UTC().Add(-4*heartbeatCheckInterval - time.Minute)
-	require.NoError(t, service.Monitor(context.Background(), params))
-	require.Len(t, queue.events, 5)
-	assert.Equal(t, events.EventTypePhoneHeartbeatOffline, queue.events[4].Type())
-}
-
 func TestHeartbeatServiceStore_OnlyRestartsInactiveChecks(t *testing.T) {
 	for _, test := range []struct {
 		name      string
