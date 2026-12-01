@@ -439,8 +439,8 @@ onBeforeUnmount(() => {
         </VCardTitle>
         <VCardText class="mt-n2 text-medium-emphasis">
           Are you sure you want to delete
-          <v-code>{{ pendingDelete?.name }}</v-code
-          >? This action cannot be undone.
+          <v-code>{{ pendingDelete?.name }}</v-code>? This action cannot be
+          undone.
         </VCardText>
         <VCardActions class="mb-2">
           <VBtn

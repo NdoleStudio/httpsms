@@ -1767,8 +1767,7 @@ onMounted(async () => {
         <VCardTitle>Delete Phone</VCardTitle>
         <VCardText class="text-medium-emphasis">
           Are you sure you want to delete the phone
-          <b>{{ activePhone?.phone_number }}</b
-          >? This action cannot be undone.
+          <b>{{ activePhone?.phone_number }}</b>? This action cannot be undone.
         </VCardText>
         <VCardActions>
           <VBtn
@@ -1952,8 +1951,8 @@ onMounted(async () => {
       <VCard>
         <VCardTitle>Delete schedule</VCardTitle>
         <VCardText class="text-medium-emphasis">
-          Are you sure you want to delete <b>{{ activeSchedule.name }}</b
-          >? Phones attached to this schedule will no longer have schedule-based
+          Are you sure you want to delete <b>{{ activeSchedule.name }}</b>?
+          Phones attached to this schedule will no longer have schedule-based
           restrictions.
         </VCardText>
         <VCardActions>
