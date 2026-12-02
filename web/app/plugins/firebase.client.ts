@@ -21,7 +21,6 @@ export default defineNuxtPlugin(() => {
     apiKey: publicConfig.firebaseApiKey,
     authDomain: publicConfig.firebaseAuthDomain,
     projectId: publicConfig.firebaseProjectId,
-    storageBucket: publicConfig.firebaseStorageBucket,
     messagingSenderId: publicConfig.firebaseMessagingSenderId,
     appId: publicConfig.firebaseAppId,
     measurementId: publicConfig.firebaseMeasurementId,
