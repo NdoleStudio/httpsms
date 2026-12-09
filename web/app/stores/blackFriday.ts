@@ -1,24 +1,47 @@
 import { defineStore } from 'pinia'
 import { computed, onScopeDispose, ref } from 'vue'
-import {
-  BLACK_FRIDAY_END,
-  getBlackFridayCountdown,
-} from '../utils/black-friday'
+import { getBlackFridayCountdown } from '../utils/black-friday'
 
 export const useBlackFridayStore = defineStore('blackFriday', () => {
+  const config = useRuntimeConfig().public.blackFriday
+  const { startDate, endDate, code, discountPercent } = config
+  const configured = Boolean(startDate || endDate || code)
+  const start = Date.parse(startDate)
+  const end = Date.parse(endDate)
+  if (
+    configured &&
+    (!/(Z|[+-]\d{2}:\d{2})$/i.test(startDate) ||
+      !/(Z|[+-]\d{2}:\d{2})$/i.test(endDate) ||
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      end <= start ||
+      !code.trim() ||
+      !Number.isFinite(discountPercent) ||
+      discountPercent <= 0 ||
+      discountPercent >= 100)
+  ) {
+    throw new Error(
+      'Invalid blackFriday config: provide timezone-qualified startDate/endDate, endDate after startDate, a code, and discountPercent between 0 and 100.',
+    )
+  }
   const now = ref(Date.now())
-  const active = computed(() => now.value < BLACK_FRIDAY_END)
-  const countdown = computed(() => getBlackFridayCountdown(now.value))
+  const active = computed(
+    () => configured && now.value >= start && now.value < end,
+  )
+  const countdown = computed(() =>
+    active.value ? getBlackFridayCountdown(now.value, end) : null,
+  )
+  const dismissalKey = `httpsms_black_friday_${encodeURIComponent(`${startDate}_${endDate}_${code}`)}`
   let timer: ReturnType<typeof setInterval> | undefined
 
-  if (active.value) {
+  if (configured && now.value < end) {
     timer = setInterval(() => {
       now.value = Date.now()
-      if (!active.value) clearInterval(timer)
+      if (now.value >= end) clearInterval(timer)
     }, 1000)
   }
 
   onScopeDispose(() => clearInterval(timer))
 
-  return { now, active, countdown }
+  return { active, countdown, code, discountPercent, end, dismissalKey }
 })

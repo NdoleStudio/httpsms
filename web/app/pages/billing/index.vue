@@ -204,7 +204,8 @@ const checkoutURL = computed(() => {
   return getBlackFridayCheckoutUrl(
     url,
     billingAccount.value?.subscription_name,
-    promotion.now,
+    promotion.active,
+    promotion.code,
   )
 })
 
@@ -223,7 +224,8 @@ const enterpriseCheckoutURL = computed(() => {
   return getBlackFridayCheckoutUrl(
     url,
     billingAccount.value?.subscription_name,
-    promotion.now,
+    promotion.active,
+    promotion.code,
   )
 })
 
@@ -581,8 +583,15 @@ onMounted(async () => {
                             v-if="blackFridayDiscountAvailable"
                             class="mb-0 text-warning"
                           >
-                            Or <strong>$60/year</strong> with code
-                            <strong>BF2026</strong>.
+                            Or
+                            <strong
+                              >${{
+                                formatDecimal(
+                                  100 * (1 - promotion.discountPercent / 100),
+                                )
+                              }}/year</strong
+                            >
+                            with code <strong>{{ promotion.code }}</strong>.
                           </p>
                         </VCol>
                         <VCol class="flex-grow-0 flex-shrink-0 text-center">
