@@ -24,7 +24,7 @@ function setup(config = campaign) {
   return { pinia, promotion: useBlackFridayStore() }
 }
 
-test('activates at the configured start and expires cached offers and checkout links together', (t) => {
+void test('activates at the configured start and expires cached offers and checkout links together', (t) => {
   t.mock.timers.enable({
     apis: ['Date', 'setInterval'],
     now: new Date('2027-11-25T23:59:59Z'),
@@ -56,7 +56,7 @@ test('activates at the configured start and expires cached offers and checkout l
   assert.equal(link.value.searchParams.has('checkout[discount_code]'), false)
 })
 
-test('empty configuration disables the campaign', (t) => {
+void test('empty configuration disables the campaign', (t) => {
   const { pinia, promotion } = setup({
     ...campaign,
     startDate: '',
@@ -68,7 +68,7 @@ test('empty configuration disables the campaign', (t) => {
   assert.equal(promotion.countdown, null)
 })
 
-test('rejects partial, invalid, reversed, or timezone-less campaign configuration', () => {
+void test('rejects partial, invalid, reversed, or timezone-less campaign configuration', () => {
   for (const change of [
     { code: '' },
     { startDate: 'invalid' },
@@ -83,7 +83,7 @@ test('rejects partial, invalid, reversed, or timezone-less campaign configuratio
   }
 })
 
-test('dismissal is scoped to the campaign and the clock stops when disposed', (t) => {
+void test('dismissal is scoped to the campaign and the clock stops when disposed', (t) => {
   t.mock.timers.enable({
     apis: ['Date', 'setInterval'],
     now: new Date('2027-11-25T23:59:59Z'),
@@ -96,4 +96,45 @@ test('dismissal is scoped to the campaign and the clock stops when disposed', (t
   assert.notEqual(first.promotion.dismissalKey, second.promotion.dismissalKey)
   disposePinia(first.pinia)
   disposePinia(second.pinia)
+})
+
+void test('rejects impossible calendar dates instead of normalizing campaign dates', (t) => {
+  t.mock.timers.enable({
+    apis: ['Date', 'setInterval'],
+    now: new Date('2027-01-01T00:00:00Z'),
+  })
+  for (const date of [
+    '2027-11-31T00:00:00Z',
+    '2027-02-29T00:00:00Z',
+    '2028-02-30T00:00:00+02:00',
+  ]) {
+    for (const field of ['startDate', 'endDate']) {
+      assert.throws(
+        () =>
+          setup({
+            ...campaign,
+            startDate: '2027-01-01T00:00:00Z',
+            endDate: '2029-01-01T00:00:00Z',
+            [field]: date,
+          }),
+        /Invalid blackFriday config/,
+      )
+    }
+  }
+})
+
+void test('accepts leap days and explicit offsets without changing the configured instant', (t) => {
+  t.mock.timers.enable({
+    apis: ['Date', 'setInterval'],
+    now: new Date('2028-02-28T22:00:00Z'),
+  })
+  const { pinia, promotion } = setup({
+    ...campaign,
+    startDate: '2028-02-29T00:00:00+02:00',
+    endDate: '2028-03-01T00:00:00+02:00',
+  })
+  t.after(() => disposePinia(pinia))
+  assert.equal(promotion.active, true)
+  assert.equal(promotion.countdown, '1 Day 00:00:00')
+  assert.equal(promotion.end, Date.parse('2028-02-29T22:00:00Z'))
 })

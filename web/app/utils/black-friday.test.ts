@@ -119,7 +119,7 @@ test('does not prefill the promotion for paid or unconfirmed users', () => {
   }
 })
 
-test('does not prefill a disabled or inactive promotion', () => {
+void test('does not prefill a disabled or inactive promotion', () => {
   const url = new URL('https://store.lemonsqueezy.com/buy/pro')
   assert.equal(
     getBlackFridayCheckoutUrl(url, 'free', false, 'BF2027'),

@@ -231,7 +231,7 @@ async function click(button: RenderNode) {
   if (typeof handler === 'function') return handler()
 }
 
-test('configured promotion updates the yearly price, code, and checkout links together', async () => {
+void test('configured promotion updates the yearly price, code, and checkout links together', async () => {
   const { app, root, authStore, promotion } = mountBilling()
   try {
     await setImmediate()

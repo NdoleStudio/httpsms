@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia'
+import { parseISO } from 'date-fns'
 import { computed, onScopeDispose, ref } from 'vue'
 import { getBlackFridayCountdown } from '../utils/black-friday'
 
@@ -6,8 +7,8 @@ export const useBlackFridayStore = defineStore('blackFriday', () => {
   const config = useRuntimeConfig().public.blackFriday
   const { startDate, endDate, code, discountPercent } = config
   const configured = Boolean(startDate || endDate || code)
-  const start = Date.parse(startDate)
-  const end = Date.parse(endDate)
+  const start = parseISO(startDate).getTime()
+  const end = parseISO(endDate).getTime()
   if (
     configured &&
     (!/(Z|[+-]\d{2}:\d{2})$/i.test(startDate) ||
