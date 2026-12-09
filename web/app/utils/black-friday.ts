@@ -1,7 +1,15 @@
-export const BLACK_FRIDAY_END = Date.parse('2026-12-01T00:00:00Z')
+export interface BlackFridayConfig {
+  startDate: string
+  endDate: string
+  code: string
+  discountPercent: number
+}
 
-export function getBlackFridayCountdown(now: number): string | null {
-  const seconds = Math.ceil((BLACK_FRIDAY_END - now) / 1000)
+export function getBlackFridayCountdown(
+  now: number,
+  end: number,
+): string | null {
+  const seconds = Math.ceil((end - now) / 1000)
   if (seconds <= 0) return null
 
   const days = Math.floor(seconds / 86400)
@@ -26,11 +34,12 @@ export function isBlackFridayEligible(
 
 export function getBlackFridayCheckoutUrl(
   url: URL,
-  subscriptionName?: string,
-  now = Date.now(),
+  subscriptionName: string | undefined,
+  active: boolean,
+  code: string,
 ): string {
-  if (subscriptionName === 'free' && now < BLACK_FRIDAY_END) {
-    url.searchParams.set('checkout[discount_code]', 'BF2026')
+  if (subscriptionName === 'free' && active) {
+    url.searchParams.set('checkout[discount_code]', code)
   }
   return url.toString()
 }

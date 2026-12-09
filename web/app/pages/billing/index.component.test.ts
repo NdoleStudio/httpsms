@@ -87,6 +87,11 @@ function find(
 }
 
 function mountBilling(holdInitialLoad = false) {
+  const promotion = vue.reactive({
+    active: false,
+    code: 'BF2027',
+    discountPercent: 25,
+  })
   const notifications: { message: string; type: string }[] = []
   let responseStatus = 'active'
   const authStore = vue.reactive({
@@ -148,7 +153,7 @@ function mountBilling(holdInitialLoad = false) {
         },
       }),
     }),
-    useBlackFridayStore: () => ({ active: false, now: 0 }),
+    useBlackFridayStore: () => promotion,
     useNotificationsStore: () => ({
       addNotification: (notification: { message: string; type: string }) =>
         notifications.push(notification),
@@ -206,6 +211,7 @@ function mountBilling(holdInitialLoad = false) {
     root,
     authStore,
     notifications,
+    promotion,
     confirmCancellation: () => {
       responseStatus = 'cancelled'
     },
@@ -224,6 +230,45 @@ async function click(button: RenderNode) {
   assert.equal(typeof handler, 'function')
   if (typeof handler === 'function') return handler()
 }
+
+void test('configured promotion updates the yearly price, code, and checkout links together', async () => {
+  const { app, root, authStore, promotion } = mountBilling()
+  try {
+    await setImmediate()
+    authStore.user.subscription_name = 'free'
+    promotion.active = true
+    await vue.nextTick()
+    assert.match(text(root), /\$75\/year.*BF2027/)
+    const checkoutLinks = () =>
+      find(
+        root,
+        (element) =>
+          element.type === 'VCard' && typeof element.props.href === 'string',
+      )
+    assert.equal(checkoutLinks().length, 2)
+    for (const link of checkoutLinks()) {
+      assert.equal(
+        new URL(String(link.props.href)).searchParams.get(
+          'checkout[discount_code]',
+        ),
+        'BF2027',
+      )
+    }
+    promotion.active = false
+    await vue.nextTick()
+    assert.doesNotMatch(text(root), /\$75\/year|BF2027/)
+    for (const link of checkoutLinks()) {
+      assert.equal(
+        new URL(String(link.props.href)).searchParams.has(
+          'checkout[discount_code]',
+        ),
+        false,
+      )
+    }
+  } finally {
+    app.unmount()
+  }
+})
 
 test('the mounted billing page keeps the dialog persistent, then renders pending and confirmed plan cards', async (context) => {
   context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })

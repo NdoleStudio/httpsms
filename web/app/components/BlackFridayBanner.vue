@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { mdiChevronRight, mdiClose } from '@mdi/js'
-import { BLACK_FRIDAY_END, isBlackFridayEligible } from '~/utils/black-friday'
+import { isBlackFridayEligible } from '~/utils/black-friday'
 
 const route = useRoute()
 const authStore = useAuthStore()
 const promotion = useBlackFridayStore()
-const dismissed = useCookie<boolean>('httpsms_bf2026_dismissed', {
+const dismissed = useCookie<boolean>(promotion.dismissalKey, {
   default: () => false,
-  expires: new Date(BLACK_FRIDAY_END),
+  ...(Number.isFinite(promotion.end)
+    ? { expires: new Date(promotion.end) }
+    : {}),
   sameSite: 'lax',
   path: '/',
 })
@@ -88,9 +90,11 @@ onBeforeUnmount(() => {
                       >Black Friday</strong
                     >
                     <span>
-                      Get <strong>40% off</strong> the yearly plans with
-                      discount code
-                      <strong class="text-warning">BF2026</strong> at checkout.
+                      Get
+                      <strong>{{ promotion.discountPercent }}% off</strong> the
+                      yearly plans with discount code
+                      <strong class="text-warning">{{ promotion.code }}</strong>
+                      at checkout.
                     </span>
                     <v-btn
                       to="/billing"

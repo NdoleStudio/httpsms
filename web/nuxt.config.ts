@@ -112,6 +112,14 @@ export default defineNuxtConfig({
 
   runtimeConfig: {
     public: {
+      // Leave dates/code empty to disable. Use ISO dates with a timezone, e.g.
+      // startDate: '2027-11-26T00:00:00Z', endDate: '2027-12-01T00:00:00Z', code: 'BF2027'.
+      blackFriday: {
+        startDate: '',
+        endDate: '',
+        code: '',
+        discountPercent: 40,
+      },
       apiBaseUrl: process.env.API_BASE_URL || 'http://localhost:8000',
       clientVersion: process.env.GITHUB_RUN_ID || 'dev',
       appUrl: process.env.APP_URL || 'https://httpsms.com',
