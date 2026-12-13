@@ -122,23 +122,12 @@ func newMCPJWKSCache(url string, httpClient *http.Client, cacheTTL time.Duration
 // stale or the key is not yet known -- subject to the collapsing and rate limiting described on
 // mcpJWKSCache.
 func (cache *mcpJWKSCache) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	cache.mu.Lock()
-	key, ok := cache.keys[kid]
-	// A key cannot be refreshed faster than the minimum interval. Only a
-	// successful fetch extends its lifetime, never a failed/throttled attempt.
-	expired := time.Since(cache.fetchedAt) >= max(cache.cacheTTL, cache.minRefreshInterval)
-	cache.mu.Unlock()
-
-	if ok && !expired {
-		return key, nil
-	}
-
-	if err := cache.refreshOnce(ctx); err != nil {
+	if err := cache.ensureKey(ctx, kid); err != nil {
 		return nil, stacktrace.Propagatef(err, "cannot refresh MCP JWKS from [%s]", cache.url)
 	}
 
 	cache.mu.Lock()
-	key, ok = cache.keys[kid]
+	key, ok := cache.keys[kid]
 	cache.mu.Unlock()
 	if !ok {
 		return nil, stacktrace.NewErrorWithCodef(ErrCodeInvalidToken, "MCP JWKS has no key with kid [%s]", kid)
@@ -147,12 +136,14 @@ func (cache *mcpJWKSCache) key(ctx context.Context, kid string) (*rsa.PublicKey,
 	return key, nil
 }
 
-// refreshOnce performs at most one outbound JWKS fetch on behalf of every caller that needs one
-// at the same time, and refuses to start a new fetch until minRefreshInterval has elapsed since
-// the previous attempt.
-func (cache *mcpJWKSCache) refreshOnce(ctx context.Context) error {
+// Check freshness and admit refreshes under the same lock: a peer may have
+// already installed this key when we reach the refresh throttle.
+func (cache *mcpJWKSCache) ensureKey(ctx context.Context, kid string) error {
 	cache.mu.Lock()
-
+	if _, ok := cache.keys[kid]; ok && time.Since(cache.fetchedAt) < max(cache.cacheTTL, cache.minRefreshInterval) {
+		cache.mu.Unlock()
+		return nil
+	}
 	if inflight := cache.inflight; inflight != nil {
 		cache.mu.Unlock()
 		select {

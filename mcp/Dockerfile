@@ -4,7 +4,7 @@
 # Compiles a static (CGO_ENABLED=0) binary from ./cmd/server. Building in a
 # throwaway stage keeps the Go toolchain, module cache, and source tree out
 # of the final image.
-FROM golang:1.25-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 ARG GIT_COMMIT=dev
 

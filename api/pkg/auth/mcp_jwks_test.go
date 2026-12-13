@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -189,6 +189,19 @@ func TestMCPJWKSCacheRejectsExpiredKeyAfterFailedRefresh(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+func TestMCPJWKSCacheSeesPeerRefreshBeforeThrottling(t *testing.T) {
+	_, key := testRSAKey(t)
+	var count atomic.Int64
+	srv := countingJWKSServer(t, "rotated", key, &count)
+	cache := newMCPJWKSCache(srv.URL, srv.Client(), time.Minute, time.Minute)
+	require.NoError(t, cache.ensureKey(t.Context(), "rotated"))
+	// A second caller reaches refresh admission just after the peer installed
+	// the rotated key. Only an unknown key should see the throttle.
+	require.NoError(t, cache.ensureKey(t.Context(), "rotated"))
+	require.ErrorIs(t, cache.ensureKey(t.Context(), "missing"), errMCPJWKSRefreshThrottled)
+	require.EqualValues(t, 1, count.Load())
+}
+
 // TestMCPTokenVerifierVerifyRequest_RefreshesRotatedKeyAfterMinRefreshInterval proves a real
 // MCP signing-key rotation is still picked up: the refresh is throttled immediately after the
 // previous attempt, and succeeds once the interval has elapsed.
@@ -247,10 +260,11 @@ func TestHasUnverifiedIssuer(t *testing.T) {
 	firebaseClaims.Issuer = "https://securetoken.google.com/httpsms-test"
 	firebaseToken := signDelegatedToken(t, privateKey, "test-key", firebaseClaims)
 
-	unsignedToken, err := jwt.NewWithClaims(jwt.SigningMethodNone, testMCPClaims(
-		"firebase-user-id", []string{"messages:read"}, http.MethodGet, "/v1/messages",
-	)).SignedString(jwt.UnsafeAllowNoneSignatureType)
-	require.NoError(t, err)
+	// This prefilter does not validate signatures. Strip a real test
+	// signature instead of enabling a signing algorithm we never accept.
+	signature := strings.LastIndexByte(mcpToken, '.')
+	require.Positive(t, signature)
+	unsignedToken := mcpToken[:signature+1]
 
 	tests := []struct {
 		name     string

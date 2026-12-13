@@ -11,6 +11,9 @@ package httpsms
 
 import (
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -22,11 +25,8 @@ type Response[T any] struct {
 	Data    T      `json:"data"`
 }
 
-// APIError is a non-2xx httpSMS API response. It is always safe to log or
-// include in a tool error: it never carries the request body, the bearer
-// token, or SMS content, only the response status code, the API's own
-// message, any field validation errors, and the request ID this client
-// generated for the call.
+// APIError carries upstream diagnostics for the calling tool. For telemetry
+// use the status and request ID, not arbitrary upstream validation text.
 type APIError struct {
 	// StatusCode is the HTTP status code the API responded with.
 	StatusCode int
@@ -47,10 +47,16 @@ type APIError struct {
 // Error implements the error interface. It never includes the request body
 // or bearer token.
 func (e *APIError) Error() string {
+	var message strings.Builder
 	if e.RequestID != "" {
-		return fmt.Sprintf("httpsms: request [%s] failed with status %d: %s", e.RequestID, e.StatusCode, e.Message)
+		fmt.Fprintf(&message, "httpsms: request [%s] failed with status %d: %s", e.RequestID, e.StatusCode, e.Message)
+	} else {
+		fmt.Fprintf(&message, "httpsms: request failed with status %d: %s", e.StatusCode, e.Message)
 	}
-	return fmt.Sprintf("httpsms: request failed with status %d: %s", e.StatusCode, e.Message)
+	for _, field := range slices.Sorted(maps.Keys(e.Fields)) {
+		fmt.Fprintf(&message, "; %s: %s", field, strings.Join(e.Fields[field], ", "))
+	}
+	return message.String()
 }
 
 // Phone is one of the user's registered httpSMS sending phones.
