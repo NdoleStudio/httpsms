@@ -122,8 +122,9 @@ func createMongoIndexes(ctx context.Context, db *mongo.Database) error {
 
 	// Heartbeat monitors indexes
 	monitorsCol := db.Collection(collectionHeartbeatMonitors)
-	_, err = monitorsCol.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "owner", Value: 1}}},
+	_, err = monitorsCol.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "user_id", Value: 1}, {Key: "owner", Value: 1}},
+		Options: options.Index().SetName("idx_heartbeat_monitors_user_owner").SetUnique(true),
 	})
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot create indexes on heartbeat_monitors collection")

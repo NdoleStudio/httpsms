@@ -235,6 +235,8 @@ CLOUDFLARE_TURNSTILE_SECRET_KEY=
 
 ### 6. Build and Run
 
+**Upgrading an existing heartbeat database:** Back it up and pause API and worker writes before adding the unique heartbeat monitor index. Run [the SQL migration](api/migrations/unique_heartbeat_monitors.sql) against `DATABASE_URL_DEDICATED`, or [the mongosh migration](api/migrations/unique_heartbeat_monitors.js) against the `appName` database if `HEARTBEAT_DB_BACKEND=mongodb`. Both keep the most recently updated monitor with a queue ID when available, otherwise the most recently updated monitor. Start the new API after the migration succeeds. Fresh installs create the index at startup.
+
 - Build and run the API, the web UI, database and cache using the `docker-compose.yml` file. It takes a while for build and download all the docker images.
   When it's finished, you'll be able to access the web UI at http://localhost:3000 and the API at http://localhost:8000
 

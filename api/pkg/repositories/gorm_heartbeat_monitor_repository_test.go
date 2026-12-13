@@ -4,12 +4,29 @@ import (
 	"context"
 	"testing"
 
+	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestHeartbeatMonitorCreateIgnoresOnlyUserOwnerConflicts(t *testing.T) {
+	pool := &messageThreadTestConnPool{}
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool, WithoutReturning: true}), &gorm.Config{
+		DisableAutomaticPing: true,
+	})
+	require.NoError(t, err)
+	logger := &messageThreadTestLogger{}
+	repository := NewGormHeartbeatMonitorRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+
+	created, err := repository.CreateIfAbsent(t.Context(), &entities.HeartbeatMonitor{ID: uuid.New(), UserID: "user-1", Owner: "+18005550199"})
+	require.NoError(t, err)
+	require.True(t, created)
+	require.Len(t, pool.statements, 1)
+	require.Contains(t, pool.statements[0].query, `ON CONFLICT ("user_id","owner") DO NOTHING`)
+}
 
 func TestHeartbeatMonitorUpdatesCarryContext(t *testing.T) {
 	updates := map[string]func(HeartbeatMonitorRepository, context.Context) error{
