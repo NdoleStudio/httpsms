@@ -2977,19 +2977,24 @@ paths:
     get:
       consumes:
       - application/json
-      description: This returns the list of mobile-originated messages received by
-        the user's phones. This route is scoped to messages:read and never returns
-        other message types
+      description: Returns only the authenticated user's mobile-originated messages.
+        Accepts the usual API credentials or an operation-bound MCP delegation bearer
+        token with the messages:read scope.
       parameters:
-      - default: +18005550199,+18005550100
-        description: the owner's phone numbers
+      - collectionFormat: multi
+        description: owner phone numbers; omit for all of the user's phones
         in: query
+        items:
+          type: string
         name: owners
-        type: string
-      - description: filter by message status
+        type: array
+      - collectionFormat: multi
+        description: message statuses (received only)
         in: query
+        items:
+          type: string
         name: statuses
-        type: string
+        type: array
       - description: number of messages to skip
         in: query
         minimum: 0
@@ -2999,7 +3004,12 @@ paths:
         in: query
         name: query
         type: string
-      - description: field used to sort the messages
+      - description: field used to sort the messages; defaults to created_at
+        enum:
+        - created_at
+        - owner
+        - contact
+        - status
         in: query
         name: sort_by
         type: string
@@ -3007,7 +3017,8 @@ paths:
         in: query
         name: sort_descending
         type: boolean
-      - description: number of messages to return
+      - default: 100
+        description: number of messages to return
         in: query
         maximum: 200
         minimum: 1
@@ -3028,6 +3039,8 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/responses.Unauthorized'
+        "403":
+          description: MCP token cannot access this API operation
         "422":
           description: Unprocessable Entity
           schema:

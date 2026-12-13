@@ -215,7 +215,7 @@ func (container *Container) App() (app *fiber.App) {
 	}
 
 	rateLimitEnabled := os.Getenv("RATE_LIMIT_ENABLED") == "true"
-	var metricOptions []otelfiber.Option
+	metricOptions := []otelfiber.Option{otelfiber.WithRedactedQueryParams("query", "owners", "owner", "contact", "x-api-key")}
 	if rateLimitEnabled {
 		metricOptions = append(metricOptions, otelfiber.WithCustomResponseMetricAttributes(middlewares.SubscriptionPlanMetricAttributes))
 	}
@@ -325,7 +325,7 @@ func (container *Container) DedicatedDB() (db *gorm.DB) {
 		container.logger.Fatal(err)
 	}
 
-	if err = db.Use(tracing.NewPlugin()); err != nil {
+	if err = db.Use(tracing.NewPlugin(tracing.WithoutQueryVariables())); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 
@@ -383,7 +383,7 @@ func (container *Container) DBWithoutMigration() (db *gorm.DB) {
 	}
 	container.db = db
 
-	if err = db.Use(tracing.NewPlugin()); err != nil {
+	if err = db.Use(tracing.NewPlugin(tracing.WithoutQueryVariables())); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 	return container.db
@@ -408,7 +408,7 @@ func (container *Container) DB() (db *gorm.DB) {
 	}
 	container.db = db
 
-	if err = db.Use(tracing.NewPlugin()); err != nil {
+	if err = db.Use(tracing.NewPlugin(tracing.WithoutQueryVariables())); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 

@@ -37,6 +37,13 @@ jobs:
         working-directory: ./api
         run: go test -race ./pkg/services ./pkg/middlewares ./pkg/di -run TestRateLimit -count=1
 
+      - name: Run Delegated API Regression Tests
+        working-directory: ./api
+        run: >-
+          go test -race -count=1
+          -run 'Test(MCP|HasUnverifiedIssuer|Bearer|MessageIncoming|ValidateMessageIncoming|DelegatedListPagination|MessageSearchOrders|MessageHandlerIncoming|GormQueryPrivacy)'
+          ./pkg/auth ./pkg/di ./pkg/middlewares ./pkg/requests ./pkg/validators ./pkg/repositories ./pkg/handlers ./pkg/telemetry
+
       - name: Generate Firebase Credentials
         run: |
           bash tests/generate-firebase-credentials.sh tests/firebase-credentials.json

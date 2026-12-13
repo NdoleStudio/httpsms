@@ -40,23 +40,12 @@ func (validator *PhoneHandlerValidator) ValidateIndex(_ context.Context, request
 	v := govalidator.New(govalidator.Options{
 		Data: &request,
 		Rules: govalidator.MapData{
-			"limit": []string{
-				"required",
-				"numeric",
-				"min:1",
-				"max:20",
-			},
-			"skip": []string{
-				"required",
-				"numeric",
-				"min:0",
-			},
 			"query": []string{
 				"max:100",
 			},
 		},
 	})
-	return v.ValidateStruct()
+	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 20)
 }
 
 // ValidateUpsert validates requests.PhoneUpsert

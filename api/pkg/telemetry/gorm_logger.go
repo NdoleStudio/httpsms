@@ -27,6 +27,11 @@ func (gorm *gormLogger) LogMode(_ logger.LogLevel) logger.Interface {
 	return gorm
 }
 
+// ParamsFilter keeps search terms, phone numbers and credentials out of SQL logs.
+func (*gormLogger) ParamsFilter(_ context.Context, sql string, _ ...any) (string, []any) {
+	return sql, nil
+}
+
 func (gorm *gormLogger) Info(ctx context.Context, s string, i ...any) {
 	gorm.logger.WithSpan(gorm.tracer.Span(ctx)).Info(fmt.Sprintf(s, i...))
 }

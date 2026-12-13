@@ -124,7 +124,9 @@ func newMCPJWKSCache(url string, httpClient *http.Client, cacheTTL time.Duration
 func (cache *mcpJWKSCache) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	cache.mu.Lock()
 	key, ok := cache.keys[kid]
-	expired := time.Since(cache.fetchedAt) >= cache.cacheTTL
+	// A key cannot be refreshed faster than the minimum interval. Only a
+	// successful fetch extends its lifetime, never a failed/throttled attempt.
+	expired := time.Since(cache.fetchedAt) >= max(cache.cacheTTL, cache.minRefreshInterval)
 	cache.mu.Unlock()
 
 	if ok && !expired {
@@ -132,13 +134,6 @@ func (cache *mcpJWKSCache) key(ctx context.Context, kid string) (*rsa.PublicKey,
 	}
 
 	if err := cache.refreshOnce(ctx); err != nil {
-		// A rate-limited refresh must not invalidate a key we already hold: serving the
-		// (stale but still published) cached key is strictly better than failing a
-		// legitimate request because the cache TTL elapsed moments after the last fetch
-		// attempt.
-		if errors.Is(err, errMCPJWKSRefreshThrottled) && ok {
-			return key, nil
-		}
 		return nil, stacktrace.Propagatef(err, "cannot refresh MCP JWKS from [%s]", cache.url)
 	}
 

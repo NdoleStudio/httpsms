@@ -1641,7 +1641,7 @@ const docTemplate = `{
                         "ApiKeyAuth": []
                     }
                 ],
-                "description": "This returns the list of mobile-originated messages received by the user's phones. This route is scoped to messages:read and never returns other message types",
+                "description": "Returns only the authenticated user's mobile-originated messages. Accepts the usual API credentials or an operation-bound MCP delegation bearer token with the messages:read scope.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1654,15 +1654,22 @@ const docTemplate = `{
                 "summary": "Search incoming messages of a user",
                 "parameters": [
                     {
-                        "type": "string",
-                        "default": "+18005550199,+18005550100",
-                        "description": "the owner's phone numbers",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "owner phone numbers; omit for all of the user's phones",
                         "name": "owners",
                         "in": "query"
                     },
                     {
-                        "type": "string",
-                        "description": "filter by message status",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "message statuses (received only)",
                         "name": "statuses",
                         "in": "query"
                     },
@@ -1680,8 +1687,14 @@ const docTemplate = `{
                         "in": "query"
                     },
                     {
+                        "enum": [
+                            "created_at",
+                            "owner",
+                            "contact",
+                            "status"
+                        ],
                         "type": "string",
-                        "description": "field used to sort the messages",
+                        "description": "field used to sort the messages; defaults to created_at",
                         "name": "sort_by",
                         "in": "query"
                     },
@@ -1695,6 +1708,7 @@ const docTemplate = `{
                         "maximum": 200,
                         "minimum": 1,
                         "type": "integer",
+                        "default": 100,
                         "description": "number of messages to return",
                         "name": "limit",
                         "in": "query"
@@ -1718,6 +1732,9 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/responses.Unauthorized"
                         }
+                    },
+                    "403": {
+                        "description": "MCP token cannot access this API operation"
                     },
                     "422": {
                         "description": "Unprocessable Entity",

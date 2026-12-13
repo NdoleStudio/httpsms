@@ -159,17 +159,13 @@ func TestMCPJWKSCacheCollapsesConcurrentRefreshes(t *testing.T) {
 	assert.Equal(t, int64(1), requestCount.Load(), "concurrent JWKS cache misses must collapse into one fetch")
 }
 
-// TestMCPJWKSCacheServesKnownKeyWhileRefreshIsThrottled proves that rate limiting never
-// invalidates a key the cache already holds: an expired cache TTL combined with a throttled
-// refresh still serves the previously published key.
+// The refresh interval sets the shortest useful lifetime of a successfully fetched key.
 func TestMCPJWKSCacheServesKnownKeyWhileRefreshIsThrottled(t *testing.T) {
 	_, publicKey := testRSAKey(t)
 
 	var requestCount atomic.Int64
 	jwks := countingJWKSServer(t, "test-key", publicKey, &requestCount)
 
-	// A one-nanosecond cache TTL makes every lookup consider the cache stale, so only the
-	// refresh interval bounds the outbound fetches.
 	cache := newMCPJWKSCache(jwks.URL, jwks.Client(), time.Nanosecond, time.Minute)
 
 	for i := 0; i < 10; i++ {
@@ -179,6 +175,18 @@ func TestMCPJWKSCacheServesKnownKeyWhileRefreshIsThrottled(t *testing.T) {
 	}
 
 	assert.Equal(t, int64(1), requestCount.Load())
+}
+
+func TestMCPJWKSCacheRejectsExpiredKeyAfterFailedRefresh(t *testing.T) {
+	_, key := testRSAKey(t)
+	cache := newMCPJWKSCache("", nil, 15*time.Minute, time.Minute)
+	cache.keys["old"] = key
+	cache.fetchedAt = time.Now().Add(-time.Hour)
+	cache.lastAttemptAt = time.Now()
+
+	got, err := cache.key(context.Background(), "old")
+	require.Error(t, err)
+	assert.Nil(t, got)
 }
 
 // TestMCPTokenVerifierVerifyRequest_RefreshesRotatedKeyAfterMinRefreshInterval proves a real

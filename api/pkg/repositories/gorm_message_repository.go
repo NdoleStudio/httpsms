@@ -158,6 +158,7 @@ func (repository *gormMessageRepository) Search(ctx context.Context, userID enti
 
 	messages := make([]*entities.Message, 0, params.Limit)
 	err := query.Order(repository.order(params, "created_at")).
+		Order("id ASC").
 		Limit(params.Limit).
 		Offset(params.Skip).
 		Find(&messages).

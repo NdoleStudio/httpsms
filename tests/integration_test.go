@@ -255,7 +255,7 @@ func TestRotateAPIKey_InvalidatesCache(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(body, &meResp))
 	require.Equal(t, rotateUserID, meResp.Data.ID)
-	require.Equal(t, oldAPIKey, meResp.Data.APIKey, "the bootstrapped key must be the user's current primary key")
+	require.True(t, oldAPIKey == meResp.Data.APIKey, "the bootstrapped key must be the user's current primary key")
 
 	// 2) Rotate the API key
 	rotateURL := fmt.Sprintf("%s/v1/users/%s/api-keys", apiBaseURL, rotateUserID)

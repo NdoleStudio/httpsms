@@ -2,11 +2,37 @@ package validators
 
 import (
 	"context"
+	"net/url"
 	"testing"
 
 	"github.com/NdoleStudio/httpsms/pkg/requests"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestDelegatedListPaginationBounds(t *testing.T) {
+	ctx := context.Background()
+	for name, validate := range map[string]func(string, string) url.Values{
+		"phones": func(limit, skip string) url.Values {
+			r := requests.PhoneIndex{Limit: limit, Skip: skip}
+			return (&PhoneHandlerValidator{}).ValidateIndex(ctx, r.Sanitize())
+		},
+		"messages": func(limit, skip string) url.Values {
+			r := requests.MessageIndex{Owner: "+18005550199", Contact: "+18005550100", Limit: limit, Skip: skip}
+			return (MessageHandlerValidator{}).ValidateMessageIndex(ctx, r.Sanitize())
+		},
+		"threads": func(limit, skip string) url.Values {
+			r := requests.MessageThreadIndex{Owner: "+18005550199", Limit: limit, Skip: skip}
+			return (&MessageThreadHandlerValidator{}).ValidateMessageThreadIndex(ctx, r.Sanitize())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Empty(t, validate("20", "0"))
+			assert.NotEmpty(t, validate("21", "0").Get("limit"))
+			assert.NotEmpty(t, validate("0", "0").Get("limit"))
+			assert.NotEmpty(t, validate("1", "18446744073709551616").Get("skip"))
+		})
+	}
+}
 
 func TestValidateMessageIncomingDoesNotRequireTurnstileToken(t *testing.T) {
 	validator := &MessageHandlerValidator{}
