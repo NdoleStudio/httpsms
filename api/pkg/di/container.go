@@ -213,7 +213,12 @@ func (container *Container) App() (app *fiber.App) {
 		app.Use(fiberLogger.New())
 	}
 
-	app.Use(otelfiber.Middleware())
+	rateLimitEnabled := os.Getenv("RATE_LIMIT_ENABLED") == "true"
+	var metricOptions []otelfiber.Option
+	if rateLimitEnabled {
+		metricOptions = append(metricOptions, otelfiber.WithCustomResponseMetricAttributes(middlewares.SubscriptionPlanMetricAttributes))
+	}
+	app.Use(otelfiber.New(metricOptions...))
 	app.Use(
 		cors.New(
 			cors.Config{
@@ -229,7 +234,7 @@ func (container *Container) App() (app *fiber.App) {
 	app.Use(middlewares.BearerAuth(container.Logger(), container.Tracer(), container.FirebaseAuthClient()))
 	app.Use(middlewares.APIKeyAuth(container.Logger(), container.Tracer(), container.UserRepository()))
 
-	if os.Getenv("RATE_LIMIT_ENABLED") == "true" {
+	if rateLimitEnabled {
 		app.Hooks().OnPreShutdown(func() error {
 			container.logger.Info("rate limit shutdown waiting for HTTP requests to drain")
 			return nil

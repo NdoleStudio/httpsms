@@ -13,11 +13,14 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/alicebob/miniredis/v2"
+	otelfiber "github.com/gofiber/contrib/v3/otel"
 	"github.com/gofiber/fiber/v3"
 	"github.com/hirosassa/zerodriver"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 func TestRateLimitMiddleware_WeightedCost(t *testing.T) {
@@ -89,6 +92,71 @@ func TestRateLimitMiddleware_CachesPlansPerUser(t *testing.T) {
 	require.Len(t, counter.costs, 5)
 }
 
+func TestRateLimitMiddleware_ResponseMetricsUseOnlyResolvedPlans(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	app := fiber.New()
+	app.Use(otelfiber.New(otelfiber.WithMeterProvider(provider), otelfiber.WithCustomResponseMetricAttributes(SubscriptionPlanMetricAttributes)))
+	app.Use(rateLimitTestAuth)
+	repo := &rateLimitUserRepository{plan: entities.SubscriptionNameProMonthly}
+	counter := &recordingRateLimitCounter{}
+	logger, tracer := rateLimitTestTelemetry()
+	app.Use(RateLimit(tracer, logger, counter, repo, []string{"/v1/events"}))
+	app.Use(func(fiber.Ctx) error { return fiber.ErrServiceUnavailable })
+
+	tests := []struct {
+		path, user string
+		status     int
+	}{
+		{"/v1/messages", "known", http.StatusServiceUnavailable},
+		{"/v1/messages", "known", http.StatusTooManyRequests},
+		{"/v1/events", "excluded", http.StatusServiceUnavailable},
+		{"/v1/messages", "unavailable", http.StatusServiceUnavailable},
+	}
+	for _, test := range tests {
+		counter.denied = test.status == http.StatusTooManyRequests
+		if test.user == "unavailable" {
+			repo.err = errors.New("plan unavailable")
+		}
+		request := httptest.NewRequest(http.MethodGet, test.path, nil)
+		request.Header.Set("test-user", test.user)
+		response, err := app.Test(request)
+		require.NoError(t, err)
+		response.Body.Close()
+		require.Equal(t, test.status, response.StatusCode)
+	}
+	require.Equal(t, 2, repo.loads)
+
+	var data metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &data))
+	type series struct {
+		status int64
+		plan   string
+	}
+	counts := make(map[series]uint64)
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != "http.server.request.duration" {
+				continue
+			}
+			for _, point := range m.Data.(metricdata.Histogram[float64]).DataPoints {
+				status, _ := point.Attributes.Value("http.response.status_code")
+				plan, present := point.Attributes.Value("subscription.plan")
+				if present {
+					require.NotEmpty(t, plan.AsString())
+				}
+				counts[series{status.AsInt64(), plan.AsString()}] += point.Count
+			}
+		}
+	}
+	require.Equal(t, map[series]uint64{
+		{http.StatusServiceUnavailable, "pro-monthly"}: 1,
+		{http.StatusTooManyRequests, "pro-monthly"}:    1,
+		{http.StatusServiceUnavailable, ""}:            2,
+	}, counts)
+}
+
 func TestRateLimitMiddleware_Exclusions(t *testing.T) {
 	repo := &rateLimitUserRepository{}
 	counter := &recordingRateLimitCounter{}
@@ -152,7 +220,7 @@ func TestRateLimitMiddleware_HourlyEnforcementAcrossRequests(t *testing.T) {
 	limiter := services.NewRateLimitService(tracer, logger, client)
 	app := fiber.New()
 	app.Use(rateLimitTestAuth)
-	app.Use(Authenticated(tracer, RateLimit(tracer, logger, limiter, &rateLimitUserRepository{}, []string{"/v1/events"})))
+	app.Use(Authenticated(tracer, RateLimit(tracer, logger, limiter, &rateLimitUserRepository{plan: entities.SubscriptionNameFree}, []string{"/v1/events"})))
 	app.Use(func(c fiber.Ctx) error {
 		c.Set("X-Handler-Ran", "true")
 		return c.SendStatus(http.StatusOK)
@@ -202,13 +270,14 @@ func TestRateLimitMiddleware_AuthenticationPrecedesEnforcement(t *testing.T) {
 
 type rateLimitUserRepository struct {
 	repositories.UserRepository
+	plan  entities.SubscriptionName
 	loads int
 	err   error
 }
 
 func (repo *rateLimitUserRepository) Load(context.Context, entities.UserID) (*entities.User, error) {
 	repo.loads++
-	return &entities.User{SubscriptionName: entities.SubscriptionNameFree}, repo.err
+	return &entities.User{SubscriptionName: repo.plan}, repo.err
 }
 
 func (*rateLimitUserRepository) LoadAuthContext(context.Context, string) (entities.AuthContext, error) {

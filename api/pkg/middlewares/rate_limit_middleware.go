@@ -9,9 +9,21 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/gofiber/fiber/v3"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const rateLimitCostCap = 200
+
+const subscriptionPlanKey = "subscription.plan"
+
+// SubscriptionPlanMetricAttributes labels HTTP responses when the rate limiter knows the user's plan.
+func SubscriptionPlanMetricAttributes(c fiber.Ctx) []attribute.KeyValue {
+	plan, ok := c.Locals(subscriptionPlanKey).(entities.SubscriptionName)
+	if !ok || plan == "" {
+		return nil
+	}
+	return []attribute.KeyValue{attribute.String(subscriptionPlanKey, string(plan))}
+}
 
 type rateLimitCounter interface {
 	Allow(context.Context, entities.UserID, entities.SubscriptionName, int) (bool, time.Duration, error)
@@ -61,6 +73,7 @@ func (m *rateLimitMiddleware) handle(c fiber.Ctx) error {
 		logger.Error(err)
 		return c.Next()
 	}
+	c.Locals(subscriptionPlanKey, plan)
 
 	allowed, retryAfter, err := m.counter.Allow(ctx, user.ID, plan, rateLimitCost(c))
 	if err != nil {
