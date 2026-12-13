@@ -28,6 +28,9 @@ func TestRateLimitMiddleware_WeightedCost(t *testing.T) {
 		cost   int
 	}{
 		{"requested page", http.MethodGet, "?limit=10", 10},
+		{"last page size", http.MethodGet, "?limit=10&limit=5", 5},
+		{"case-insensitive page size", http.MethodGet, "?Limit=12", 12},
+		{"mixed-case override", http.MethodGet, "?Limit=12&limit=7", 7},
 		{"search maximum", http.MethodGet, "?limit=200", 200},
 		{"capped", http.MethodGet, "?limit=300", 200},
 		{"missing limit", http.MethodGet, "", 1},

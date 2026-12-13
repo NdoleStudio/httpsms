@@ -88,7 +88,13 @@ func rateLimitCost(c fiber.Ctx) int {
 	if c.Method() != fiber.MethodGet {
 		return 1
 	}
-	limit, err := strconv.Atoi(c.Query("limit"))
+	var page struct {
+		Limit string `query:"limit"`
+	}
+	if err := c.Bind().Query(&page); err != nil {
+		return 1
+	}
+	limit, err := strconv.Atoi(page.Limit)
 	if err != nil {
 		return 1
 	}
