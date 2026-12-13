@@ -177,6 +177,12 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	}
 
 	principal := auth.Principal{UserID: grant.UserID, Email: grant.Email}
+	// Charge the verified account, not the presented token or client ID.
+	// Replays above still revoke the active family even when its budget is exhausted.
+	retryAfter, err := s.store.AdmitRefresh(r.Context(), grant.UserID)
+	if !grantBudgetAvailable(w, retryAfter, err) {
+		return
+	}
 	s.issueTokens(w, r.Context(), principal, grant.ClientID, scopes, grant.Scopes, resource, refreshToken, grant.FamilyID)
 }
 

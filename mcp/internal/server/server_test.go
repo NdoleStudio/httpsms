@@ -898,24 +898,52 @@ func TestToolHandlerPanicIsRecoveredAsJSONRPCInternalError(t *testing.T) {
 
 func TestLegacyRotationReturnsConfirmationWithoutElicitation(t *testing.T) {
 	h := newTestHarness(t)
-	resp := postMCP(t, h, h.mintToken(t, allScopes...),
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rotate_user_api_key","arguments":{}}}`,
-		map[string]string{"MCP-Protocol-Version": "2025-11-25"})
-	defer resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	var wire struct {
-		Result struct {
-			Structured struct {
-				ConfirmationHandle string `json:"confirmation_handle"`
-				Warning            string `json:"warning"`
-			} `json:"structuredContent"`
-			InputRequests json.RawMessage `json:"inputRequests"`
-		} `json:"result"`
+	for _, version := range []string{"2025-11-25", "2025-06-18", "2025-03-26"} {
+		t.Run(version, func(t *testing.T) {
+			resp := postMCP(t, h, h.mintToken(t, allScopes...),
+				`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rotate_user_api_key","arguments":{}}}`,
+				map[string]string{"MCP-Protocol-Version": version})
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var wire struct {
+				Result struct {
+					Structured struct {
+						ConfirmationHandle string `json:"confirmation_handle"`
+						Warning            string `json:"warning"`
+					} `json:"structuredContent"`
+					InputRequests json.RawMessage `json:"inputRequests"`
+				} `json:"result"`
+			}
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&wire))
+			require.NotEmpty(t, wire.Result.Structured.ConfirmationHandle)
+			require.Contains(t, wire.Result.Structured.Warning, "Confirm")
+			require.Empty(t, wire.Result.InputRequests)
+		})
 	}
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&wire))
-	require.NotEmpty(t, wire.Result.Structured.ConfirmationHandle)
-	require.Contains(t, wire.Result.Structured.Warning, "Confirm")
-	require.Empty(t, wire.Result.InputRequests)
+}
+
+func TestBrowserClientsCanPreflightPOSTAndReadBearerChallenge(t *testing.T) {
+	h := newTestHarness(t)
+	for _, path := range []string{"/oauth/register", "/oauth/token", "/mcp"} {
+		req, err := http.NewRequest(http.MethodOptions, h.httpServer.URL+path, nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "https://client.example")
+		req.Header.Set("Access-Control-Request-Method", "POST")
+		req.Header.Set("Access-Control-Request-Headers", "authorization,content-type,mcp-method")
+		resp, err := h.httpServer.Client().Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, http.StatusNoContent, resp.StatusCode)
+		require.Equal(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+		require.Empty(t, resp.Header.Get("Access-Control-Allow-Credentials"))
+		require.Contains(t, resp.Header.Get("Access-Control-Allow-Headers"), "Authorization")
+	}
+	resp, err := h.httpServer.Client().Post(h.httpServer.URL+"/mcp", "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	require.Contains(t, resp.Header.Get("Access-Control-Expose-Headers"), "WWW-Authenticate")
+	require.NotEmpty(t, resp.Header.Get("WWW-Authenticate"))
 }
 
 // TestRotateUserAPIKeyConfirmationPromptIsNotRateLimited asserts a

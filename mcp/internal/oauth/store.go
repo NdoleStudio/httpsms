@@ -163,6 +163,7 @@ type Store interface {
 	// AdmitAuthorization charges a deployment-wide authorization-start budget.
 	// A positive duration means retry after that interval without starting a transaction.
 	AdmitAuthorization(context.Context) (time.Duration, error)
+	AdmitRefresh(ctx context.Context, userID string) (time.Duration, error)
 	PutAuthorizationTransaction(context.Context, AuthorizationTransaction, time.Duration) error
 	GetAuthorizationTransaction(context.Context, string) (AuthorizationTransaction, error)
 	ConsumeAuthorizationTransaction(context.Context, string) (AuthorizationTransaction, error)
@@ -191,9 +192,8 @@ type Store interface {
 	ConsumeConfirmation(context.Context, string) (Confirmation, error)
 }
 
-// A single expiring counter bounds pending transactions across instances. Its
-// window begins with the first request, without depending on instance clocks.
-var admitAuthorizationScript = redis.NewScript(`
+// Each counter's window begins at the first request, using only Redis time.
+var admitGrantScript = redis.NewScript(`
 local count = redis.call("INCR", KEYS[1])
 if count == 1 then
 	redis.call("PEXPIRE", KEYS[1], ARGV[1])
@@ -205,10 +205,17 @@ return 0
 `)
 
 func (s *RedisStore) AdmitAuthorization(ctx context.Context) (time.Duration, error) {
-	const limitPerMinute = 120
-	ms, err := admitAuthorizationScript.Run(ctx, s.client, []string{"httpsms:mcp:oauth:authorize:ratelimit"}, time.Minute.Milliseconds(), limitPerMinute).Int64()
+	return s.admit(ctx, "httpsms:mcp:oauth:authorize:ratelimit", time.Minute, 120)
+}
+
+func (s *RedisStore) AdmitRefresh(ctx context.Context, userID string) (time.Duration, error) {
+	return s.admit(ctx, hashedKey("httpsms:mcp:oauth:refresh:ratelimit:", userID), time.Hour, 60)
+}
+
+func (s *RedisStore) admit(ctx context.Context, key string, window time.Duration, limit int) (time.Duration, error) {
+	ms, err := admitGrantScript.Run(ctx, s.client, []string{key}, window.Milliseconds(), limit).Int64()
 	if err != nil {
-		return 0, fmt.Errorf("oauth: cannot admit authorization request: %w", err)
+		return 0, fmt.Errorf("oauth: cannot check grant budget: %w", err)
 	}
 	return time.Duration(ms) * time.Millisecond, nil
 }

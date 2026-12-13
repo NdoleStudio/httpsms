@@ -317,6 +317,29 @@ func TestTokenEndpointRefreshRotatesRepeatedlyWithoutReplay(t *testing.T) {
 	}
 }
 
+func TestRefreshBudgetPreservesCurrentTokenUntilWindowExpires(t *testing.T) {
+	mr, client := newLimiterTestRedis(t)
+	store := NewRedisStore(client)
+	registerTestClient(t, store, testClientID, []string{testRedirect})
+	s := newTestOAuthServer(t, store, approvingVerifier())
+	s.config.RefreshTokenTTL = 24 * time.Hour
+	code := issueTestAuthorizationCode(t, s, "verifier", nil)
+	first := decodeTokenResponse(t, postToken(t, s, authorizationCodeGrantValues(code, "verifier")))
+	grant, err := store.GetRefreshToken(t.Context(), first.RefreshToken)
+	require.NoError(t, err)
+	for range 60 {
+		retry, err := store.AdmitRefresh(t.Context(), grant.UserID)
+		require.NoError(t, err)
+		require.Zero(t, retry)
+	}
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {first.RefreshToken}, "client_id": {testClientID}}
+	limited := postToken(t, s, form)
+	require.Equal(t, http.StatusTooManyRequests, limited.Code)
+	require.NotEmpty(t, limited.Header().Get("Retry-After"))
+	mr.FastForward(time.Hour)
+	require.Equal(t, http.StatusOK, postToken(t, s, form).Code)
+}
+
 // TestTokenEndpointRefreshReplayRevokesNewestFamilyMember asserts that a
 // token replayed several rotations later still revokes whatever the
 // family's active token is at that moment, not the token that directly

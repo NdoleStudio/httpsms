@@ -40,7 +40,7 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | `MCP_ACCESS_TOKEN_TTL` | `15m` | MCP access token lifetime. |
 | `API_DELEGATION_TOKEN_TTL` | `2m` | Downstream API delegation token lifetime. |
 | `AUTHORIZATION_CODE_TTL` | `2m` | OAuth authorization code lifetime. |
-| `REFRESH_TOKEN_TTL` | `720h` (30 days) | OAuth refresh token lifetime. |
+| `REFRESH_TOKEN_TTL` | `720h` (30 days) | OAuth refresh token lifetime. Refresh grants are limited to 60 rotations per verified user per hour across clients. On `429`, keep the current token and wait for `Retry-After`. |
 | `CONFIRMATION_TTL` | `5m` | Primary API-key-rotation confirmation handle lifetime. |
 | `HTTP_TIMEOUT` | `10s` | Bounds every outbound call to the httpSMS API and to OAuth client metadata documents. |
 | `READ_TOOLS_PER_MINUTE` | `120` | Per-user rate limit for read-only tools. |
