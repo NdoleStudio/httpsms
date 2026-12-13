@@ -92,10 +92,10 @@ dependency (the httpSMS API, Firebase certificates, Client ID Metadata
 Documents) is served by an in-process `httptest` server. No Docker stack and no
 network access are required.
 
-Both commands also run in the `test` job of
-[`.github/workflows/api.yml`](../.github/workflows/api.yml), ahead of the
+Both commands also run in the `integration-tests` job of
+[`.github/workflows/ci.yaml`](../.github/workflows/ci.yaml), ahead of the
 full-stack integration suite in [`tests/`](../tests/README.md), and the
-`deploy` job is gated on that job. A failing MCP unit test, a broken
+`deploy-api` job is gated on that job. A failing MCP unit test, a broken
 `cmd/server` build, an unhealthy MCP container, or a failing MCP integration
 test therefore blocks the deploy.
 
