@@ -21,9 +21,9 @@ const OBJECT = '\uFFFC'
 // Delimiters must sit at a word boundary (whitespace or punctuation, including
 // another delimiter for nested formatting). Code and URLs are scanned first.
 const LITERALS =
-  /(?<=^|[\s.,!?;:'"()[\]{}<>*_~-])(?:```[^`]+```|`\S(?:[^`\n]*\S)?`)(?=$|[\s.,!?;:'"()[\]{}<>*_~-])|(?:https?:\/\/|www\.)[^\s<>]+|\uFFFC/gi
+  /(?<=^|[\s.,!?;:'"()[\]{}<>*_~-])(?:```[^`]+```|`(?=\S)[^`\n]+(?<=\S)`)(?=$|[\s.,!?;:'"()[\]{}<>*_~-])|(?:https?:\/\/|www\.)[^\s<>]+|\uFFFC/gi
 const INLINE_PATTERN =
-  /(?<=^|[\s.,!?;:'"()[\]{}<>*_~-])(?:\*\S(?:[^*\n]*\S)?\*|_\S(?:[^_\n]*\S)?_|~\S(?:[^~\n]*\S)?~)(?=$|[\s.,!?;:'"()[\]{}<>*_~-])|\uFFFC/g
+  /(?<=^|[\s.,!?;:'"()[\]{}<>*_~-])(?:\*(?=\S)[^*\n]+(?<=\S)\*|_(?=\S)[^_\n]+(?<=\S)_|~(?=\S)[^~\n]+(?<=\S)~)(?=$|[\s.,!?;:'"()[\]{}<>*_~-])|\uFFFC/g
 
 // Sentence punctuation that is always treated as trailing text, never part
 // of a URL (balanced closing parentheses are handled separately below).

@@ -63,6 +63,16 @@ await test('formatWhatsappText - boundaries', async (t) => {
       { type: 's', children: ['s'] },
     ])
   })
+
+  await t.test(
+    'formats a single character but not empty or padded spans',
+    () => {
+      assert.deepEqual(formatWhatsappText('*x* _ pad_ ~pad ~ ``'), [
+        { type: 'strong', children: ['x'] },
+        ' _ pad_ ~pad ~ ``',
+      ])
+    },
+  )
 })
 
 await test('formatWhatsappText - quotes', async (t) => {

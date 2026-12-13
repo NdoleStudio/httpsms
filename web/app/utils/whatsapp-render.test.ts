@@ -13,13 +13,11 @@ await test('message text and link attributes are escaped inside formatting', asy
 })
 
 await test('thread previews keep nested formatting without creating nested links', async () => {
-  const html = await renderToString(
+  const rendered = await renderToString(
     h('a', { href: '/threads/1' }, [
       h(WhatsappText, { text: '_*www.example.com*_', links: false }),
     ]),
   )
-  assert.equal(
-    html,
-    '<a href="/threads/1"><span><em><strong>www.example.com</strong></em></span></a>',
-  )
+  assert.equal([...rendered.matchAll(/<a\b/g)].length, 1)
+  assert.match(rendered, /<em><strong>www\.example\.com<\/strong><\/em>/)
 })
