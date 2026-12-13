@@ -8,6 +8,7 @@ import android.telephony.SubscriptionManager
 import android.util.Base64
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
+import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -16,6 +17,9 @@ import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
 import java.io.FileOutputStream
@@ -382,8 +386,8 @@ class ReceivedReceiver: BroadcastReceiver()
         Timber.d("work enqueued with ID [${work.id}] for received message from [${from}] to [${to}]")
     }
 
-    internal class PendingMmsWorker(appContext: Context, workerParams: WorkerParameters) : Worker(appContext, workerParams) {
-        override fun doWork(): Result {
+    internal class PendingMmsWorker(appContext: Context, workerParams: WorkerParameters) : CoroutineWorker(appContext, workerParams) {
+        override suspend fun doWork(): Result {
             val sim = inputData.getString(Constants.KEY_MESSAGE_SIM) ?: return Result.failure()
             val to = inputData.getString(Constants.KEY_MESSAGE_TO) ?: return Result.failure()
             val expectedFrom = inputData.getString(Constants.KEY_MESSAGE_FROM) ?: ""
@@ -433,7 +437,9 @@ class ReceivedReceiver: BroadcastReceiver()
 
             return try {
                 // Always reload the persisted record so retries see any bound matchedMmsId and original snapshot.
-                val record = Settings.getPendingMmsRecord(applicationContext, recordKey)
+                val record = withContext(Dispatchers.IO) {
+                    Settings.getPendingMmsRecord(applicationContext, recordKey)
+                }
                 if (record == null) {
                     Timber.d("[$sim] pending MMS key [$recordKey] was already completed by another worker")
                     return Result.success()
@@ -450,12 +456,12 @@ class ReceivedReceiver: BroadcastReceiver()
                     if (isStopped) {
                         return Result.retry()
                     }
-                    val processedIds = Settings.getProcessedMmsIds(applicationContext)
-                    val inFlightIds = MmsInboxReader.getInFlightMmsIds()
-                    val otherPending = Settings.getPendingMmsRecords(applicationContext)
-                        .filter { it.uniqueKey() != recordKey }
-                    when (
-                        val lookup = MmsInboxReader.findDownloadedMms(
+                    val lookup = withContext(Dispatchers.IO) {
+                        val processedIds = Settings.getProcessedMmsIds(applicationContext)
+                        val inFlightIds = MmsInboxReader.getInFlightMmsIds()
+                        val otherPending = Settings.getPendingMmsRecords(applicationContext)
+                            .filter { it.uniqueKey() != recordKey }
+                        MmsInboxReader.findDownloadedMms(
                             context = applicationContext,
                             record = record,
                             processedIds = processedIds,
@@ -464,9 +470,13 @@ class ReceivedReceiver: BroadcastReceiver()
                             // Give exact tr_id/ct_l matches first shot before allowing sender-only fallback.
                             allowSenderFallback = attempt > 0 || runAttemptCount > 0
                         )
-                    ) {
+                    }
+                    when (lookup) {
                         is MmsLookupResult.Found -> {
-                            if (MmsInboxReader.tryClaimAndBindMms(applicationContext, recordKey, lookup.candidate, lookup.usedSenderFallback)) {
+                            val claimed = withContext(Dispatchers.IO) {
+                                MmsInboxReader.tryClaimAndBindMms(applicationContext, recordKey, lookup.candidate, lookup.usedSenderFallback)
+                            }
+                            if (claimed) {
                                 downloadedMms = lookup.mms
                                 break
                             }
@@ -474,8 +484,10 @@ class ReceivedReceiver: BroadcastReceiver()
 
                         is MmsLookupResult.AlreadyProcessed -> {
                             Timber.d("[$sim] exact MMS match (tr_id=[${record.transactionId}]) was already processed; retiring pending record")
-                            Settings.markNotificationKeyProcessed(applicationContext, recordKey)
-                            Settings.removePendingMmsRecord(applicationContext, recordKey)
+                            withContext(Dispatchers.IO) {
+                                Settings.markNotificationKeyProcessed(applicationContext, recordKey)
+                                Settings.removePendingMmsRecord(applicationContext, recordKey)
+                            }
                             return Result.success()
                         }
 
@@ -488,12 +500,8 @@ class ReceivedReceiver: BroadcastReceiver()
                         }
                     }
                     if (attempt < MMS_POLL_ITERATIONS - 1) {
-                        try {
-                            Thread.sleep(MMS_POLL_INTERVAL_MS)
-                        } catch (_: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            return Result.retry()
-                        }
+                        // Suspend without occupying a WorkManager worker thread between polls.
+                        delay(MMS_POLL_INTERVAL_MS)
                     }
                 }
 
@@ -525,7 +533,10 @@ class ReceivedReceiver: BroadcastReceiver()
                         return Result.failure()
                     }
 
-                    when (uploadDownloadedMms(applicationContext, record, downloadedMms)) {
+                    val uploadResult = withContext(Dispatchers.IO) {
+                        uploadDownloadedMms(applicationContext, record, downloadedMms)
+                    }
+                    when (uploadResult) {
                         ReceiveResult.SUCCESS -> {
                             markProcessed = true
                             Settings.markNotificationKeyProcessed(applicationContext, recordKey)
