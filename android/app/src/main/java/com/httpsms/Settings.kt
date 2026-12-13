@@ -31,6 +31,7 @@ object Settings {
     private const val SETTINGS_PROCESSED_MMS_KEYS = "SETTINGS_PROCESSED_MMS_KEYS"
     private const val SETTINGS_PENDING_MMS_RECORDS = "SETTINGS_PENDING_MMS_RECORDS"
     private const val SETTINGS_MMS_BASELINE_ID_PREFIX = "SETTINGS_MMS_BASELINE_ID_"
+    private const val SETTINGS_MMS_SIM_BASELINE_ID_PREFIX = "SETTINGS_MMS_SIM_BASELINE_ID_"
     private const val SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX = "SETTINGS_MMS_FORWARDING_ENABLED_AT_"
 
     fun getPhoneNumber(context:Context, sim: String): String {
@@ -526,6 +527,23 @@ object Settings {
     }
 
     @Synchronized
+    fun getMmsSimBaselineId(context: Context, sim: String): Long {
+        return PreferenceManager.getDefaultSharedPreferences(context)
+            .getLong("${this.SETTINGS_MMS_SIM_BASELINE_ID_PREFIX}$sim", -1L)
+    }
+
+    @Synchronized
+    fun advanceMmsSimBaselineId(context: Context, sim: String, latestMmsId: Long) {
+        if (latestMmsId < 0L) return
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val key = "${this.SETTINGS_MMS_SIM_BASELINE_ID_PREFIX}$sim"
+        val current = prefs.getLong(key, -1L)
+        if (latestMmsId > current) {
+            prefs.edit().putLong(key, latestMmsId).apply()
+        }
+    }
+
+    @Synchronized
     fun getMmsForwardingEnabledAtMillis(context: Context, sim: String): Long {
         return PreferenceManager.getDefaultSharedPreferences(context)
             .getLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", 0L)
@@ -538,7 +556,7 @@ object Settings {
             .putLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", nowMillis)
             .apply()
         val latest = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId = -1)
-        advanceMmsInboxBaselineId(context, subscriptionId = -1, latestMmsId = latest)
+        advanceMmsSimBaselineId(context, sim = sim, latestMmsId = latest)
     }
 
     @Synchronized
@@ -562,6 +580,7 @@ object Settings {
         prefs.all.keys
             .filter {
                 it.startsWith(this.SETTINGS_MMS_BASELINE_ID_PREFIX) ||
+                    it.startsWith(this.SETTINGS_MMS_SIM_BASELINE_ID_PREFIX) ||
                     it.startsWith(this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX)
             }
             .forEach { editor.remove(it) }

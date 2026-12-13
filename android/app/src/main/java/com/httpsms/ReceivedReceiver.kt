@@ -173,7 +173,11 @@ class ReceivedReceiver: BroadcastReceiver()
         if (!Settings.isIncomingMessageEnabled(context, sim)) {
             Timber.w("[${sim}] is not active for incoming messages")
             val subscriptionId = getSubscriptionId(intent)
-            Settings.advanceMmsInboxBaselineId(context, subscriptionId, MmsInboxReader.getLatestInboxMmsId(context, subscriptionId))
+            val latest = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId)
+            Settings.advanceMmsSimBaselineId(context, sim, latest)
+            if (subscriptionId >= 0) {
+                Settings.advanceMmsInboxBaselineId(context, subscriptionId, latest)
+            }
             return
         }
 
@@ -185,7 +189,11 @@ class ReceivedReceiver: BroadcastReceiver()
         if (!Settings.getActiveStatus(context, sim)) {
             Timber.w("[${sim}] user is not active")
             val subscriptionId = getSubscriptionId(intent)
-            Settings.advanceMmsInboxBaselineId(context, subscriptionId, MmsInboxReader.getLatestInboxMmsId(context, subscriptionId))
+            val latest = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId)
+            Settings.advanceMmsSimBaselineId(context, sim, latest)
+            if (subscriptionId >= 0) {
+                Settings.advanceMmsInboxBaselineId(context, subscriptionId, latest)
+            }
             return
         }
 

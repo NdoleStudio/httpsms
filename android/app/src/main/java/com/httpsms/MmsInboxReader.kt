@@ -73,9 +73,13 @@ object MmsInboxReader {
         val enabledAtMillis = Settings.getMmsForwardingEnabledAtMillis(context, sim)
         val cutoffSeconds = MmsParser.computePreNotificationCutoffSeconds(receivedAtMillis, enabledAtMillis)
         val preCutoffMaxId = queryMaxInboxMmsId(context, subscriptionId, beforeDateSeconds = cutoffSeconds)
-        val baselineId = Settings.getMmsInboxBaselineId(context, subscriptionId)
-        val globalBaselineId = Settings.getMmsInboxBaselineId(context, -1)
-        return MmsParser.computePreNotificationWatermark(preCutoffMaxId, maxOf(baselineId, globalBaselineId))
+        val subscriptionBaselineId = Settings.getMmsInboxBaselineId(context, subscriptionId)
+        val simBaselineId = Settings.getMmsSimBaselineId(context, sim)
+        val globalStartupBaselineId = Settings.getMmsInboxBaselineId(context, -1)
+        return MmsParser.computePreNotificationWatermark(
+            preCutoffMaxId,
+            maxOf(subscriptionBaselineId, simBaselineId, globalStartupBaselineId)
+        )
     }
 
     fun seedBaselineWatermark(context: Context) {
