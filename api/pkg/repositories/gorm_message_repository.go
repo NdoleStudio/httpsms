@@ -163,7 +163,7 @@ func (repository *gormMessageRepository) Search(ctx context.Context, userID enti
 		Find(&messages).
 		Error
 	if err != nil {
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot search messages with for user [%s] params [%+#v]", userID, params))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot search messages"))
 	}
 
 	return messages, nil

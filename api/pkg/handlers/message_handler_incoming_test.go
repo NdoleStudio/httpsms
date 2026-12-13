@@ -35,6 +35,10 @@ func (stub *messageIncomingRepositoryStub) Update(context.Context, *entities.Mes
 	return nil
 }
 
+func (stub *messageIncomingRepositoryStub) IncreaseSendAttemptCount(context.Context, entities.UserID, uuid.UUID) error {
+	panic("unexpected send attempt during incoming message search")
+}
+
 func (stub *messageIncomingRepositoryStub) Load(context.Context, entities.UserID, uuid.UUID) (*entities.Message, error) {
 	return nil, nil
 }
@@ -134,7 +138,7 @@ func (logger *messageIncomingNoopLogger) WithService(_ string) telemetry.Logger 
 
 func (logger *messageIncomingNoopLogger) WithString(_, _ string) telemetry.Logger { return logger }
 
-func (logger *messageIncomingNoopLogger) WithSpan(_ trace.SpanContext) telemetry.Logger {
+func (logger *messageIncomingNoopLogger) WithSpan(_ trace.Span) telemetry.Logger {
 	return logger
 }
 func (logger *messageIncomingNoopLogger) Trace(_ string)                    {}

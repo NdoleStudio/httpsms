@@ -32,7 +32,7 @@ func (logger *mcpDelegationAuthTestLogger) WithString(string, string) telemetry.
 	return logger
 }
 
-func (logger *mcpDelegationAuthTestLogger) WithSpan(trace.SpanContext) telemetry.Logger {
+func (logger *mcpDelegationAuthTestLogger) WithSpan(trace.Span) telemetry.Logger {
 	return logger
 }
 func (logger *mcpDelegationAuthTestLogger) Trace(string) {}
@@ -128,12 +128,19 @@ func TestMCPDelegationAuthSetsAuthContext(t *testing.T) {
 	app := newMCPDelegationAuthTestApp(t, logger, verifier, users)
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/messages", nil)
-	req.Header.Set("Authorization", "Bearer super-secret-delegated-token")
+	req.Header.Set("Authorization", "bEaReR  super-secret-delegated-token")
 
 	resp, err := app.Test(req, fiber.TestConfig{Timeout: time.Second})
 
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
+func TestBearerTokenRequiresSchemeAndSingleCredential(t *testing.T) {
+	assert.Equal(t, "value", bearerToken("bearer   value"))
+	for _, header := range []string{"BearerXvalue", "Bearer", "Bearer ", "Bearer a b", "Basic value"} {
+		assert.Empty(t, bearerToken(header), header)
+	}
 }
 
 func TestMCPDelegationAuth_NonBearerRequestPassesThrough(t *testing.T) {

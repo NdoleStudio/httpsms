@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"runtime/debug"
@@ -241,18 +242,16 @@ func New(cfg config.Config, deps Dependencies) (http.Handler, error) {
 }
 
 // withBaseMiddleware wraps next in this service's standard middleware
-// chain, outermost first: request ID, panic recovery, secure response
-// headers, OpenTelemetry tracing, and redacted structured request logging.
+// chain, outermost first: request ID, secure response headers, OpenTelemetry
+// tracing, redacted request logging, and recovery before panics reach telemetry.
 // It is the single definition of that ordering, so a test can exercise the
 // exact chain production traffic passes through.
 func withBaseMiddleware(logger zerolog.Logger, production bool, next http.Handler) http.Handler {
 	return requestIDMiddleware(
-		recoveryMiddleware(logger)(
-			secureHeadersMiddleware(production)(
-				otelhttp.NewHandler(
-					loggingMiddleware(logger)(next),
-					"httpsms-mcp",
-				),
+		secureHeadersMiddleware(production)(
+			otelhttp.NewHandler(
+				loggingMiddleware(logger)(recoveryMiddleware(logger)(next)),
+				"httpsms-mcp",
 			),
 		),
 	)
@@ -434,7 +433,7 @@ const codeInternalError = -32603
 //
 // The log line carries only the JSON-RPC method, the tool name when the
 // request is a tools/call (tool names are a fixed, public set, never user
-// data), the panic value, and the stack. It never carries tool arguments,
+// data), the panic type, and the stack. It never carries tool arguments,
 // the request body, or any header, so a panic can never leak a bearer
 // token, a phone number, message content, or a freshly minted API key into
 // the logs. The client is told nothing beyond "internal error".
@@ -449,7 +448,7 @@ func recoverPanicMiddleware(logger zerolog.Logger) mcp.Middleware {
 
 				event := logger.Error().
 					Str("mcp_method", method).
-					Interface("panic", rec).
+					Str("panic_type", fmt.Sprintf("%T", rec)).
 					Str("stack", string(debug.Stack()))
 				if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
 					event = event.Str("tool", callReq.Params.Name)
@@ -481,7 +480,7 @@ type rateLimitErrorData struct {
 // rateLimitJSONRPCError converts err into a structured MCP/JSON-RPC error
 // carrying a retry-after duration, per the approved design.
 func rateLimitJSONRPCError(err *RateLimitError) error {
-	retryAfterSeconds := int(err.RetryAfter.Round(time.Second) / time.Second)
+	retryAfterSeconds := int(math.Ceil(err.RetryAfter.Seconds()))
 	if retryAfterSeconds < 1 {
 		retryAfterSeconds = 1
 	}
@@ -583,7 +582,7 @@ func recoveryMiddleware(logger zerolog.Logger) func(http.Handler) http.Handler {
 				if rec := recover(); rec != nil {
 					logger.Error().
 						Str("request_id", requestIDFromContext(r.Context())).
-						Interface("panic", rec).
+						Str("panic_type", fmt.Sprintf("%T", rec)).
 						Str("method", r.Method).
 						Str("path", r.URL.Path).
 						Msg("recovered from panic")

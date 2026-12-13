@@ -2,7 +2,6 @@ package middlewares
 
 import (
 	"context"
-	"strings"
 
 	"github.com/NdoleStudio/httpsms/pkg/auth"
 	"github.com/NdoleStudio/httpsms/pkg/entities"
@@ -60,16 +59,4 @@ func MCPDelegationAuth(logger telemetry.Logger, tracer telemetry.Tracer, verifie
 		c.Locals(ContextKeyAuthUserID, entities.AuthContext{ID: user.ID, Email: user.Email})
 		return c.Next()
 	}
-}
-
-// bearerToken extracts the raw token from an Authorization header value using the Bearer scheme.
-// It returns an empty string when the header is missing or does not use the Bearer scheme.
-func bearerToken(header string) string {
-	if !strings.HasPrefix(header, bearerScheme) {
-		return ""
-	}
-	if len(header) <= len(bearerScheme)+1 {
-		return ""
-	}
-	return header[len(bearerScheme)+1:]
 }

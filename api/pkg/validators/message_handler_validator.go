@@ -383,10 +383,10 @@ func (validator MessageHandlerValidator) ValidateMessageIncoming(_ context.Conte
 }
 
 func validateMessageSearchPagination(errors url.Values, limitValue, skipValue string) {
-	if limit, err := strconv.Atoi(limitValue); err == nil && (limit < 1 || limit > 200) {
+	if limit, err := strconv.Atoi(limitValue); err != nil || limit < 1 || limit > 200 {
 		errors.Add("limit", "The limit must be between 1 and 200")
 	}
-	if skip, err := strconv.Atoi(skipValue); err == nil && skip < 0 {
+	if skip, err := strconv.Atoi(skipValue); err != nil || skip < 0 {
 		errors.Add("skip", "The skip must be at least 0")
 	}
 }

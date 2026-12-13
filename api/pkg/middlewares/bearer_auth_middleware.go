@@ -26,14 +26,10 @@ func BearerAuth(logger telemetry.Logger, tracer telemetry.Tracer, authClient *au
 			return c.Next()
 		}
 
-		authToken := c.Get(authHeaderBearer)
-		if !strings.HasPrefix(authToken, bearerScheme) {
+		authToken := bearerToken(c.Get(authHeaderBearer))
+		if authToken == "" {
 			span.AddEvent(fmt.Sprintf("The request header has no [%s] token", bearerScheme))
 			return c.Next()
-		}
-
-		if len(authToken) > len(bearerScheme)+1 {
-			authToken = authToken[len(bearerScheme)+1:]
 		}
 
 		ctxLogger := tracer.CtxLogger(logger, span)
@@ -54,4 +50,16 @@ func BearerAuth(logger telemetry.Logger, tracer telemetry.Tracer, authClient *au
 		c.Locals(ContextKeyAuthUserID, authUser)
 		return c.Next()
 	}
+}
+
+func bearerToken(header string) string {
+	scheme, token, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, bearerScheme) {
+		return ""
+	}
+	token = strings.TrimLeft(token, " ")
+	if strings.ContainsAny(token, " \t\r\n") {
+		return ""
+	}
+	return token
 }
