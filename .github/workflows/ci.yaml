@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -253,8 +254,50 @@ jobs:
             --port=8000 \
             --quiet
 
+  deploy-mcp:
+    name: Deploy MCP
+    needs: [integration-tests, deploy-api]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.integration-tests.result == 'success' &&
+      ((github.event_name == 'push' && needs.deploy-api.result == 'success') ||
+      github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Build and Deploy MCP
+        env:
+          CLOUDSDK_CORE_PROJECT: httpsms-86c51
+          CLOUDSDK_BUILDS_REGION: global
+        run: |
+          build_id=$(gcloud builds triggers run mcp-httpsms-com \
+            --sha="$GITHUB_SHA" --format='value(metadata.build.id)')
+          [[ -n "$build_id" ]] || { echo "::error::Cloud Build returned no build ID"; exit 1; }
+          echo "Cloud Build: https://console.cloud.google.com/cloud-build/builds/$build_id?project=$CLOUDSDK_CORE_PROJECT"
+          while true; do
+            status=$(gcloud builds describe "$build_id" --format='value(status)')
+            case "$status" in
+              SUCCESS) break ;;
+              QUEUED|PENDING|WORKING) sleep 20 ;;
+              *) echo "::error::MCP Cloud Build $build_id ended with status: $status"; exit 1 ;;
+            esac
+          done
+
   build-web:
     name: Build Web
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-26.04
     defaults:
       run:
