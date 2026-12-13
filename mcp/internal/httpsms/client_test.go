@@ -447,6 +447,7 @@ func TestClient_DecodesFieldValidationErrors(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, apiErr.StatusCode)
 	assert.Equal(t, "validation errors while sending message", apiErr.Message)
 	assert.Equal(t, []string{"The to field is required"}, apiErr.Fields["to"])
+	assert.Contains(t, apiErr.Error(), "to: The to field is required")
 	assert.NotEmpty(t, apiErr.RequestID)
 	assert.NotContains(t, apiErr.Error(), "token")
 }
