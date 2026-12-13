@@ -28,21 +28,22 @@ func TestEventDispatcher_LocalFallbackIncludesQueueID(t *testing.T) {
 	require.NoError(t, err)
 	dispatcher := NewEventDispatcher(logger, tracer, meter, &deadlineEventQueue{}, PushQueueConfig{})
 	delivered := make(chan string, 1)
-	dispatcher.Subscribe(events.EventTypePhoneHeartbeatCheck, func(ctx context.Context, _ cloudevents.Event) error {
-		queueID, _ := ctx.Value(events.QueueIDKey).(string)
+	dispatcher.Subscribe(events.EventTypePhoneUpdated, func(_ context.Context, event cloudevents.Event) error {
+		queueID, _ := event.Extensions()["queuetaskid"].(string)
 		delivered <- queueID
 		return nil
 	})
 	event := cloudevents.NewEvent()
 	event.SetID("event-123")
 	event.SetSource("https://example.com")
-	event.SetType(events.EventTypePhoneHeartbeatCheck)
+	event.SetType(events.EventTypePhoneUpdated)
 
 	queueID, err := dispatcher.DispatchWithTimeout(context.Background(), event, time.Millisecond)
 	require.NoError(t, err)
 	select {
 	case received := <-delivered:
 		assert.Equal(t, queueID, received)
+		assert.NotContains(t, event.Extensions(), "queuetaskid")
 	case <-time.After(time.Second):
 		t.Fatal("local fallback did not deliver the event")
 	}

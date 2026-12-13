@@ -56,12 +56,12 @@ func TestHeartbeatListener_ReschedulesWhenMonitorCannotBeLoaded(t *testing.T) {
 	event.SetID("event-123")
 	event.SetSource("https://example.com")
 	event.SetType(events.EventTypePhoneHeartbeatCheck)
-	ctx := context.WithValue(context.Background(), events.QueueIDKey, "old-check")
+	event.SetExtension("queuetaskid", "old-check")
 	require.NoError(t, event.SetData(cloudevents.ApplicationJSON, events.PhoneHeartbeatCheckPayload{
 		UserID: monitor.UserID, Owner: monitor.Owner, MonitorID: monitor.ID, PhoneID: monitor.PhoneID,
 	}))
 
-	err := routes[event.Type()](ctx, event)
+	err := routes[event.Type()](context.Background(), event)
 
 	require.NoError(t, err)
 	assert.Zero(t, repository.lastCalls)
@@ -122,7 +122,7 @@ func TestHeartbeatListener_ChecksOnlyCurrentQueueTask(t *testing.T) {
 			event.SetType(events.EventTypePhoneHeartbeatCheck)
 			ctx := context.Background()
 			if test.eventQueue != "" {
-				ctx = context.WithValue(ctx, events.QueueIDKey, test.eventQueue)
+				event.SetExtension("queuetaskid", test.eventQueue)
 			}
 			require.NoError(t, event.SetData(cloudevents.ApplicationJSON, events.PhoneHeartbeatCheckPayload{
 				UserID: monitor.UserID, Owner: monitor.Owner, MonitorID: uuid.New(), PhoneID: uuid.New(),

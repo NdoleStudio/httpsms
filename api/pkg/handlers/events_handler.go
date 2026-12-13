@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"fmt"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -65,7 +64,7 @@ func (h *EventsHandler) Dispatch(c fiber.Ctx) error {
 		return h.responseForbidden(c)
 	}
 
-	ctx = h.withQueueTaskID(ctx, c.Get("X-CloudTasks-TaskName"))
+	h.setQueueTaskID(&request, c.Get("X-CloudTasks-TaskName"))
 
 	ctxLogger.Info(fmt.Sprintf("handling [%s] event with ID [%s]", request.Type(), request.ID()))
 	err := h.service.DispatchSync(ctx, request)
@@ -77,10 +76,10 @@ func (h *EventsHandler) Dispatch(c fiber.Ctx) error {
 	return h.responseNoContent(c, "event dispatched successfully")
 }
 
-func (h *EventsHandler) withQueueTaskID(ctx context.Context, taskName string) context.Context {
-	queueID := ""
-	if taskName != "" {
-		queueID = fmt.Sprintf("%s/tasks/%s", h.queueConfig.Name, taskName)
+func (h *EventsHandler) setQueueTaskID(event *cloudevents.Event, taskName string) {
+	if taskName == "" {
+		event.SetExtension(events.ExtensionQueueTaskID, nil)
+		return
 	}
-	return context.WithValue(ctx, events.QueueIDKey, queueID)
+	event.SetExtension(events.ExtensionQueueTaskID, fmt.Sprintf("%s/tasks/%s", h.queueConfig.Name, taskName))
 }

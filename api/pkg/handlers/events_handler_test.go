@@ -23,12 +23,14 @@ import (
 
 func TestEventsHandler_UsesDeliveredTaskQueueID(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		taskID  string
-		queueID string
+		name      string
+		eventType string
+		taskID    string
+		queueID   string
 	}{
-		{name: "cloud task", taskID: "task-123", queueID: "projects/test/locations/us/queues/heartbeats/tasks/task-123"},
-		{name: "missing task header"},
+		{name: "heartbeat check", eventType: events.EventTypePhoneHeartbeatCheck, taskID: "task-123", queueID: "projects/test/locations/us/queues/heartbeats/tasks/task-123"},
+		{name: "phone update", eventType: events.EventTypePhoneUpdated, taskID: "task-456", queueID: "projects/test/locations/us/queues/heartbeats/tasks/task-456"},
+		{name: "missing task header", eventType: events.EventTypePhoneUpdated},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logger := &messageThreadHandlerNoopLogger{}
@@ -40,9 +42,9 @@ func TestEventsHandler_UsesDeliveredTaskQueueID(t *testing.T) {
 			}
 
 			dispatcher := services.NewEventDispatcher(logger, tracer, meter, nil, config)
-			var deliveredQueueID string
-			dispatcher.Subscribe(events.EventTypePhoneHeartbeatCheck, func(ctx context.Context, _ cloudevents.Event) error {
-				deliveredQueueID, _ = ctx.Value(events.QueueIDKey).(string)
+			var delivered cloudevents.Event
+			dispatcher.Subscribe(test.eventType, func(_ context.Context, event cloudevents.Event) error {
+				delivered = event
 				return nil
 			})
 			handler := NewEventsHandler(logger, tracer, config, dispatcher)
@@ -55,9 +57,8 @@ func TestEventsHandler_UsesDeliveredTaskQueueID(t *testing.T) {
 			event := cloudevents.NewEvent()
 			event.SetID("event-123")
 			event.SetSource("https://example.com")
-			event.SetType(events.EventTypePhoneHeartbeatCheck)
-			event.SetExtension("queueid", "untrusted-body-queue-id")
-			require.NoError(t, event.SetData(cloudevents.ApplicationJSON, events.PhoneHeartbeatCheckPayload{}))
+			event.SetType(test.eventType)
+			event.SetExtension("queuetaskid", "untrusted-body-queue-id")
 			body, err := json.Marshal(event)
 			require.NoError(t, err)
 			request := httptest.NewRequest(http.MethodPost, "/v1/events", bytes.NewReader(body))
@@ -68,7 +69,11 @@ func TestEventsHandler_UsesDeliveredTaskQueueID(t *testing.T) {
 			require.NoError(t, err)
 			defer response.Body.Close()
 			require.Equal(t, http.StatusNoContent, response.StatusCode)
-			assert.Equal(t, test.queueID, deliveredQueueID)
+			if test.taskID == "" {
+				assert.NotContains(t, delivered.Extensions(), "queuetaskid")
+			} else {
+				assert.Equal(t, test.queueID, delivered.Extensions()["queuetaskid"])
+			}
 		})
 	}
 }
