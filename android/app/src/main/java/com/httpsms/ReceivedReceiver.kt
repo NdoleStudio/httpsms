@@ -172,6 +172,8 @@ class ReceivedReceiver: BroadcastReceiver()
 
         if (!Settings.isIncomingMessageEnabled(context, sim)) {
             Timber.w("[${sim}] is not active for incoming messages")
+            val subscriptionId = getSubscriptionId(intent)
+            Settings.advanceMmsInboxBaselineId(context, subscriptionId, MmsInboxReader.getLatestInboxMmsId(context, subscriptionId))
             return
         }
 
@@ -182,6 +184,8 @@ class ReceivedReceiver: BroadcastReceiver()
 
         if (!Settings.getActiveStatus(context, sim)) {
             Timber.w("[${sim}] user is not active")
+            val subscriptionId = getSubscriptionId(intent)
+            Settings.advanceMmsInboxBaselineId(context, subscriptionId, MmsInboxReader.getLatestInboxMmsId(context, subscriptionId))
             return
         }
 
@@ -255,7 +259,7 @@ class ReceivedReceiver: BroadcastReceiver()
             val timestamp = DateTimeFormatter.ofPattern(Constants.TIMESTAMP_PATTERN)
                 .format(ZonedDateTime.now(ZoneOffset.UTC))
                 .replace("+", "Z")
-            val maxExistingMmsId = MmsInboxReader.getPreNotificationInboxMmsId(context, subscriptionId, receivedAtMillis)
+            val maxExistingMmsId = MmsInboxReader.getPreNotificationInboxMmsId(context, sim, subscriptionId, receivedAtMillis)
             val incomingRecord = PendingMmsRecord(
                 sim = sim,
                 to = owner,

@@ -59,7 +59,6 @@ private data class PartsQueryResult(
 
 object MmsInboxReader {
     private const val FALLBACK_DATE_SKEW_SECONDS = 120L
-    private const val PRE_NOTIFICATION_RACE_WINDOW_SECONDS = 30L
     private val MMS_PART_CONTENT_URI: Uri = Uri.parse("content://mms/part")
 
     fun hasReadSmsPermission(context: Context): Boolean {
@@ -70,8 +69,9 @@ object MmsInboxReader {
         return queryMaxInboxMmsId(context, subscriptionId, beforeDateSeconds = null)
     }
 
-    fun getPreNotificationInboxMmsId(context: Context, subscriptionId: Int, receivedAtMillis: Long): Long {
-        val cutoffSeconds = (receivedAtMillis / 1000L) - PRE_NOTIFICATION_RACE_WINDOW_SECONDS
+    fun getPreNotificationInboxMmsId(context: Context, sim: String, subscriptionId: Int, receivedAtMillis: Long): Long {
+        val enabledAtMillis = Settings.getMmsForwardingEnabledAtMillis(context, sim)
+        val cutoffSeconds = MmsParser.computePreNotificationCutoffSeconds(receivedAtMillis, enabledAtMillis)
         val preCutoffMaxId = queryMaxInboxMmsId(context, subscriptionId, beforeDateSeconds = cutoffSeconds)
         val baselineId = Settings.getMmsInboxBaselineId(context, subscriptionId)
         val globalBaselineId = Settings.getMmsInboxBaselineId(context, -1)

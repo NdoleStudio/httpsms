@@ -570,6 +570,14 @@ object MmsParser {
         }
     }
 
+    private const val PRE_NOTIFICATION_RACE_WINDOW_SECONDS = 30L
+
+    fun computePreNotificationCutoffSeconds(receivedAtMillis: Long, forwardingEnabledAtMillis: Long): Long {
+        val rewoundSec = (receivedAtMillis / 1000L) - PRE_NOTIFICATION_RACE_WINDOW_SECONDS
+        val enabledSec = if (forwardingEnabledAtMillis > 0L) forwardingEnabledAtMillis / 1000L else Long.MIN_VALUE
+        return maxOf(rewoundSec, enabledSec)
+    }
+
     fun computePreNotificationWatermark(preCutoffMaxId: Long, baselineMmsId: Long): Long {
         return maxOf(preCutoffMaxId, baselineMmsId)
     }

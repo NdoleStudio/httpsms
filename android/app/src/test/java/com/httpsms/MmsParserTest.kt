@@ -639,8 +639,13 @@ class MmsParserTest {
     fun computePreNotificationWatermark_doesNotExcludeAlreadyDownloadedRecentMms() {
         // Historical row 100 was older than cutoff; row 101 arrived 1s before WAP_PUSH_RECEIVED.
         assertEquals(100L, MmsParser.computePreNotificationWatermark(preCutoffMaxId = 100L, baselineMmsId = 90L))
-        // Respects startup/login baseline floor so pre-login rows are never picked up.
+        // Respects startup/login/activation baseline floor so pre-activation rows are never picked up.
         assertEquals(105L, MmsParser.computePreNotificationWatermark(preCutoffMaxId = 100L, baselineMmsId = 105L))
+
+        // Rewind cutoff never crosses backward before the moment forwarding was enabled.
+        val receivedAtMs = 1_000_000L // 1000s -> 30s rewind = 970s
+        assertEquals(970L, MmsParser.computePreNotificationCutoffSeconds(receivedAtMs, forwardingEnabledAtMillis = 900_000L))
+        assertEquals(995L, MmsParser.computePreNotificationCutoffSeconds(receivedAtMs, forwardingEnabledAtMillis = 995_000L))
     }
 
     @Test

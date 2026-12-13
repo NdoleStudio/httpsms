@@ -31,6 +31,7 @@ object Settings {
     private const val SETTINGS_PROCESSED_MMS_KEYS = "SETTINGS_PROCESSED_MMS_KEYS"
     private const val SETTINGS_PENDING_MMS_RECORDS = "SETTINGS_PENDING_MMS_RECORDS"
     private const val SETTINGS_MMS_BASELINE_ID_PREFIX = "SETTINGS_MMS_BASELINE_ID_"
+    private const val SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX = "SETTINGS_MMS_FORWARDING_ENABLED_AT_"
 
     fun getPhoneNumber(context:Context, sim: String): String {
         if (sim == Constants.SIM2) {
@@ -177,6 +178,10 @@ object Settings {
             .edit()
             .putBoolean(this.SETTINGS_SIM1_INCOMING_ACTIVE, status)
             .apply()
+
+        if (status) {
+            recordMmsForwardingActivated(context, Constants.SIM1)
+        }
     }
 
     fun setEncryptReceivedMessages(context: Context, status: Boolean) {
@@ -223,6 +228,10 @@ object Settings {
             .edit()
             .putBoolean(this.SETTINGS_SIM2_INCOMING_ACTIVE, status)
             .apply()
+
+        if (status) {
+            recordMmsForwardingActivated(context, Constants.SIM2)
+        }
     }
 
 
@@ -255,6 +264,10 @@ object Settings {
             .edit()
             .putBoolean(setting, status)
             .apply()
+
+        if (status) {
+            recordMmsForwardingActivated(context, sim)
+        }
     }
 
     fun isLoggedIn(context: Context): Boolean {
@@ -502,6 +515,33 @@ object Settings {
     }
 
     @Synchronized
+    fun advanceMmsInboxBaselineId(context: Context, subscriptionId: Int, latestMmsId: Long) {
+        if (latestMmsId < 0L) return
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val key = "${this.SETTINGS_MMS_BASELINE_ID_PREFIX}$subscriptionId"
+        val current = prefs.getLong(key, -1L)
+        if (latestMmsId > current) {
+            prefs.edit().putLong(key, latestMmsId).apply()
+        }
+    }
+
+    @Synchronized
+    fun getMmsForwardingEnabledAtMillis(context: Context, sim: String): Long {
+        return PreferenceManager.getDefaultSharedPreferences(context)
+            .getLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", 0L)
+    }
+
+    @Synchronized
+    fun recordMmsForwardingActivated(context: Context, sim: String, nowMillis: Long = System.currentTimeMillis()) {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        prefs.edit()
+            .putLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", nowMillis)
+            .apply()
+        val latest = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId = -1)
+        advanceMmsInboxBaselineId(context, subscriptionId = -1, latestMmsId = latest)
+    }
+
+    @Synchronized
     fun hasPendingMmsRecord(context: Context, uniqueKey: String, nowMillis: Long = System.currentTimeMillis()): Boolean {
         return getPendingMmsRecord(context, uniqueKey, nowMillis) != null
     }
@@ -520,7 +560,10 @@ object Settings {
             .remove(this.SETTINGS_PENDING_MMS_RECORDS)
             .remove(this.SETTINGS_PROCESSED_MMS_KEYS)
         prefs.all.keys
-            .filter { it.startsWith(this.SETTINGS_MMS_BASELINE_ID_PREFIX) }
+            .filter {
+                it.startsWith(this.SETTINGS_MMS_BASELINE_ID_PREFIX) ||
+                    it.startsWith(this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX)
+            }
             .forEach { editor.remove(it) }
         editor.apply()
     }
