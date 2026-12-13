@@ -113,6 +113,12 @@ sleep 2
 go test -v -timeout 300s ./...
 ```
 
+To run the heartbeat monitor write-race tests against the same stack, set
+`TEST_HEARTBEAT_SQL_DSN` and `TEST_HEARTBEAT_MONGODB_URI` to the host-accessible
+test database URLs from the `Run API Integration Tests` CI step, then run
+`go test -tags integration -run TestHeartbeatMonitorConcurrentCreate ./pkg/repositories`
+from the `api` directory.
+
 ### 4. Tear down
 
 ```bash
