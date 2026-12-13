@@ -17,34 +17,13 @@ export type WhatsappToken =
   | { type: 'link'; text: string; href: string }
   | { type: 'strong' | 'em' | 's' | 'quote'; children: WhatsappToken[] }
 
-// Character class (as a regex source string) that is treated as a valid
-// boundary around a formatting marker: whitespace, common punctuation, or
-// the start/end of the string.
-// Other formatting markers also count so that `_*text*_` can nest.
-const BOUNDARY_CHARS = String.raw`\s.,!?;:'"()\[\]{}<>*_~-`
-
-function withBoundaries(pattern: string): string {
-  return `(?<=^|[${BOUNDARY_CHARS}])${pattern}(?=$|[${BOUNDARY_CHARS}])`
-}
-
 const OBJECT = '\uFFFC'
-const LITERALS = new RegExp(
-  [
-    withBoundaries('```[^`]+```'),
-    withBoundaries('`\\S(?:[^`\\n]*\\S)?`'),
-    String.raw`(?:https?://|www\.)[^\s<>]+`,
-    OBJECT,
-  ].join('|'),
-  'gi',
-)
-const INLINE = [
-  withBoundaries('\\*\\S(?:[^*\\n]*\\S)?\\*'),
-  withBoundaries('_\\S(?:[^_\\n]*\\S)?_'),
-  withBoundaries('~\\S(?:[^~\\n]*\\S)?~'),
-  OBJECT,
-].join('|')
-const INLINE_PATTERN = new RegExp(INLINE, 'gm')
-const MESSAGE_PATTERN = new RegExp(`^> .*|${INLINE}`, 'gm')
+// Delimiters must sit at a word boundary (whitespace or punctuation, including
+// another delimiter for nested formatting). Code and URLs are scanned first.
+const LITERALS =
+  /(?<=^|[\s.,!?;:'"()[\]{}<>*_~-])(?:```[^`]+```|`\S(?:[^`\n]*\S)?`)(?=$|[\s.,!?;:'"()[\]{}<>*_~-])|(?:https?:\/\/|www\.)[^\s<>]+|\uFFFC/gi
+const INLINE_PATTERN =
+  /(?<=^|[\s.,!?;:'"()[\]{}<>*_~-])(?:\*\S(?:[^*\n]*\S)?\*|_\S(?:[^_\n]*\S)?_|~\S(?:[^~\n]*\S)?~)(?=$|[\s.,!?;:'"()[\]{}<>*_~-])|\uFFFC/g
 
 // Sentence punctuation that is always treated as trailing text, never part
 // of a URL (balanced closing parentheses are handled separately below).
@@ -83,7 +62,7 @@ function splitTrailingPunctuation(
 } {
   let end = raw.length
   while (end > 0) {
-    const char = raw[end - 1] as string
+    const char = raw.charAt(end - 1)
     if (char === ')') {
       const opens = (raw.slice(0, end).match(/\(/g) ?? []).length
       const closes = (raw.slice(0, end).match(/\)/g) ?? []).length
@@ -98,30 +77,26 @@ function splitTrailingPunctuation(
   let start = offset
   while (URL_TRAILING_MARKERS.has(text.charAt(start - 1))) start--
   for (let i = start; i < offset; i++) {
-    if (text[i] === raw[end - 1]) end--
+    if (text.charAt(i) === raw.charAt(end - 1)) end--
   }
 
   return { url: raw.slice(0, end), trailing: raw.slice(end) }
 }
 
-function tokenize(
+function tokenizeInline(
   text: string,
-  pattern: RegExp,
   literals: ArrayIterator<WhatsappToken>,
 ): WhatsappToken[] {
   const tokens: WhatsappToken[] = []
   let cursor = 0
-  for (const match of text.matchAll(pattern)) {
+  for (const match of text.matchAll(INLINE_PATTERN)) {
     if (match.index > cursor) tokens.push(text.slice(cursor, match.index))
     const raw = match[0]
     cursor = match.index + raw.length
     if (raw === OBJECT) {
-      tokens.push(literals.next().value!)
-    } else if (raw.startsWith('>')) {
-      tokens.push({
-        type: 'quote',
-        children: tokenize(raw.slice(2), INLINE_PATTERN, literals),
-      })
+      const literal = literals.next()
+      if (literal.done) throw new Error('Missing WhatsApp formatting literal')
+      tokens.push(literal.value)
     } else {
       const type = raw.startsWith('*')
         ? 'strong'
@@ -130,7 +105,7 @@ function tokenize(
           : 's'
       tokens.push({
         type,
-        children: tokenize(raw.slice(1, -1), INLINE_PATTERN, literals),
+        children: tokenizeInline(raw.slice(1, -1), literals),
       })
     }
   }
@@ -159,5 +134,11 @@ export function formatWhatsappText(text: string): WhatsappToken[] {
     }
     return OBJECT
   })
-  return tokenize(masked, MESSAGE_PATTERN, literals.values())
+  const remaining = literals.values()
+  return masked.split(/^(> .*)/m).flatMap((part): WhatsappToken[] => {
+    if (!part.startsWith('> ')) return tokenizeInline(part, remaining)
+    return [
+      { type: 'quote', children: tokenizeInline(part.slice(2), remaining) },
+    ]
+  })
 }

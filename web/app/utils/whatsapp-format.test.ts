@@ -3,7 +3,7 @@ import { test } from 'node:test'
 
 import { formatWhatsappText, isUrlNotificationToken } from './whatsapp-format'
 
-test('isUrlNotificationToken', async (t) => {
+await test('isUrlNotificationToken', async (t) => {
   await t.test('returns true for an https:// token', () => {
     assert.equal(isUrlNotificationToken('https://example.com/notify'), true)
   })
@@ -27,7 +27,7 @@ test('isUrlNotificationToken', async (t) => {
   })
 })
 
-test('formatWhatsappText - boundaries', async (t) => {
+await test('formatWhatsappText - boundaries', async (t) => {
   await t.test('bolds text surrounded by whitespace', () => {
     assert.deepEqual(formatWhatsappText('*boldme* test'), [
       { type: 'strong', children: ['boldme'] },
@@ -65,7 +65,7 @@ test('formatWhatsappText - boundaries', async (t) => {
   })
 })
 
-test('formatWhatsappText - quotes', async (t) => {
+await test('formatWhatsappText - quotes', async (t) => {
   await t.test('recognizes "> " prefixed lines as quotes', () => {
     assert.deepEqual(formatWhatsappText('> quoted text\nnext'), [
       { type: 'quote', children: ['quoted text'] },
@@ -78,7 +78,7 @@ test('formatWhatsappText - quotes', async (t) => {
   })
 })
 
-test('formatWhatsappText - code', async (t) => {
+await test('formatWhatsappText - code', async (t) => {
   await t.test('wraps inline code', () => {
     assert.deepEqual(formatWhatsappText('`code`'), [
       { type: 'code', text: 'code' },
@@ -102,7 +102,7 @@ function link(text: string, href = text) {
   return { type: 'link', text, href }
 }
 
-test('formatWhatsappText - links', async (t) => {
+await test('formatWhatsappText - links', async (t) => {
   await t.test('linkifies a raw URL', () => {
     assert.deepEqual(formatWhatsappText('visit https://example.com today'), [
       'visit ',
@@ -162,14 +162,14 @@ test('formatWhatsappText - links', async (t) => {
   )
 })
 
-test('linkifies www with HTTPS and leaves non-web schemes as text', () => {
+await test('linkifies www with HTTPS and leaves non-web schemes as text', () => {
   assert.deepEqual(formatWhatsappText('mailto:a@example.com www.example.com'), [
     'mailto:a@example.com ',
     link('www.example.com', 'https://www.example.com'),
   ])
 })
 
-test('literal object markers do not replace links or code in the message', () => {
+await test('literal object markers do not replace links or code in the message', () => {
   assert.deepEqual(formatWhatsappText('*\uFFFC* www.example.com `\uFFFC`'), [
     { type: 'strong', children: ['\uFFFC'] },
     ' ',

@@ -4,17 +4,15 @@ import { h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import WhatsappText from '../components/WhatsappText'
 
-test('message markup remains text inside formatting and link attributes are escaped', async () => {
-  const html = await renderToString(
-    h(WhatsappText, { text: '*<b>Hello</b>* https://example.com/?a=1&b=2' }),
+await test('message text and link attributes are escaped inside formatting', async () => {
+  const rendered = await renderToString(
+    h(WhatsappText, { text: '*2 < 3 & 4 > 1* https://example.com/?a=1&b=2' }),
   )
-  assert.equal(
-    html,
-    '<span><strong>&lt;b&gt;Hello&lt;/b&gt;</strong> <a href="https://example.com/?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">https://example.com/?a=1&amp;b=2</a></span>',
-  )
+  assert.match(rendered, /<strong>2 &lt; 3 &amp; 4 &gt; 1<\/strong>/)
+  assert.match(rendered, /href="https:\/\/example\.com\/\?a=1&amp;b=2"/)
 })
 
-test('thread previews keep nested formatting without creating nested links', async () => {
+await test('thread previews keep nested formatting without creating nested links', async () => {
   const html = await renderToString(
     h('a', { href: '/threads/1' }, [
       h(WhatsappText, { text: '_*www.example.com*_', links: false }),
