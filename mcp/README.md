@@ -149,18 +149,31 @@ service `http-sms-mcp` in `us-east1`.
 Trigger manually with:
 
 ```bash
-gcloud builds submit --config=mcp/cloudbuild.yaml .
+gcloud builds submit --config=mcp/cloudbuild.yaml --substitutions="SHORT_SHA=$(git rev-parse --short HEAD)" .
 ```
 
-or wire it to a Cloud Build trigger the same way `api/cloudbuild.yaml` is
-wired, scoped to changes under `mcp/`.
+For GitHub Actions, create a **manual** Cloud Build trigger named
+`mcp-httpsms-com` in `global`, connected to this repository with
+`mcp/cloudbuild.yaml` as its configuration. Do not configure a second
+push trigger. The `Deploy MCP` job in [CI/CD](../.github/workflows/ci.yaml)
+runs it at the tested commit after the API deploy on pushes to `main`.
+To deploy MCP alone, choose **Actions → CI/CD → Run workflow → main**;
+the integration suite still runs and must pass.
+
+Create the Cloud Run runtime service account `http-sms-mcp-runtime` in the
+deployment project (or override `_RUNTIME_SA_NAME` on the trigger). The
+Cloud Build execution identity needs permission to push the image, write
+Cloud Logging logs, deploy a public Cloud Run service, and act as that
+runtime account. The GitHub Actions identity uses Workload Identity
+Federation to invoke the trigger and read the build status, not to read
+application secrets.
 
 Non-sensitive configuration (`ENV`, `MCP_BASE_URL`, `HTTPSMS_API_URL`,
 `FIREBASE_PROJECT_ID`, `FIREBASE_AUTH_DOMAIN`) is passed with
 `--update-env-vars` from `cloudbuild.yaml` substitutions so manually configured
 values such as `AXIOM_DATASET_EVENTS` are preserved. **Secrets are never
 placed in `cloudbuild.yaml` or Cloud Build substitutions.** They are
-referenced from Google Secret Manager with `--set-secrets`:
+referenced from Google Secret Manager with `--update-secrets`:
 
 | Cloud Run env var | Secret Manager secret |
 | --- | --- |
