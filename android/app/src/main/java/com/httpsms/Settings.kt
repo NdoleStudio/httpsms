@@ -30,6 +30,7 @@ object Settings {
     private const val SETTINGS_PROCESSED_MMS_IDS = "SETTINGS_PROCESSED_MMS_IDS"
     private const val SETTINGS_PROCESSED_MMS_KEYS = "SETTINGS_PROCESSED_MMS_KEYS"
     private const val SETTINGS_PENDING_MMS_RECORDS = "SETTINGS_PENDING_MMS_RECORDS"
+    private const val SETTINGS_MMS_BASELINE_ID_PREFIX = "SETTINGS_MMS_BASELINE_ID_"
 
     fun getPhoneNumber(context:Context, sim: String): String {
         if (sim == Constants.SIM2) {
@@ -464,25 +465,40 @@ object Settings {
     }
 
     @Synchronized
-    fun bindPendingMmsId(context: Context, uniqueKey: String, mmsId: Long, nowMillis: Long = System.currentTimeMillis()): PendingMmsRecord? {
+    fun tryBindPendingMmsId(
+        context: Context,
+        uniqueKey: String,
+        candidate: MmsInboxCandidate,
+        usedSenderFallback: Boolean,
+        nowMillis: Long = System.currentTimeMillis()
+    ): PendingMmsRecord? {
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         val active = getPendingMmsRecords(context, nowMillis)
-        var bound: PendingMmsRecord? = null
-        val updated = active.map { existing ->
-            if (existing.uniqueKey() == uniqueKey) {
-                val next = if (existing.matchedMmsId == null) existing.copy(matchedMmsId = mmsId) else existing
-                bound = next
-                next
-            } else {
-                existing
-            }
-        }
-        if (bound != null && updated != active) {
+        val result = PendingMmsRecord.tryBindMmsId(active, uniqueKey, candidate, usedSenderFallback)
+            ?: return null
+        val (bound, updated) = result
+        if (updated != active) {
             prefs.edit()
                 .putString(this.SETTINGS_PENDING_MMS_RECORDS, PendingMmsRecord.serializeList(updated))
                 .apply()
         }
         return bound
+    }
+
+    @Synchronized
+    fun getMmsInboxBaselineId(context: Context, subscriptionId: Int): Long {
+        return PreferenceManager.getDefaultSharedPreferences(context)
+            .getLong("${this.SETTINGS_MMS_BASELINE_ID_PREFIX}$subscriptionId", -1L)
+    }
+
+    @Synchronized
+    fun seedMmsInboxBaselineIdIfAbsent(context: Context, subscriptionId: Int, latestMmsId: Long) {
+        if (latestMmsId < 0L) return
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val key = "${this.SETTINGS_MMS_BASELINE_ID_PREFIX}$subscriptionId"
+        if (!prefs.contains(key)) {
+            prefs.edit().putLong(key, latestMmsId).apply()
+        }
     }
 
     @Synchronized
@@ -499,11 +515,14 @@ object Settings {
 
     @Synchronized
     fun clearPendingMmsRecords(context: Context) {
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val editor = prefs.edit()
             .remove(this.SETTINGS_PENDING_MMS_RECORDS)
             .remove(this.SETTINGS_PROCESSED_MMS_KEYS)
-            .apply()
+        prefs.all.keys
+            .filter { it.startsWith(this.SETTINGS_MMS_BASELINE_ID_PREFIX) }
+            .forEach { editor.remove(it) }
+        editor.apply()
     }
 
     @Synchronized

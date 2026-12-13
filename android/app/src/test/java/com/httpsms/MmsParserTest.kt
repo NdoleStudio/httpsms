@@ -579,6 +579,71 @@ class MmsParserTest {
     }
 
     @Test
+    fun pendingMmsRecord_tryBindMmsId_enforcesExclusiveOwnershipAndReservation() {
+        val recordA = PendingMmsRecord(
+            sim = "SIM1",
+            to = "+15550001111",
+            from = "+15551234567",
+            timestamp = "2026-12-13T12:00:00.000000000Z",
+            transactionId = "TR_A",
+            contentLocation = "http://mms/a",
+            subscriptionId = 1,
+            maxExistingMmsId = 100L,
+            receivedAtMillis = 10_000_000L,
+            accountFingerprint = "fp-1"
+        )
+        val recordB = recordA.copy(transactionId = "TR_B", contentLocation = "http://mms/b")
+        val candidateFallback = MmsInboxCandidate(
+            id = 101L,
+            transactionId = "REWRITTEN",
+            contentLocation = null,
+            dateSeconds = 10_001L,
+            from = "+15551234567",
+            subscriptionId = 1
+        )
+        val candidateExactB = MmsInboxCandidate(
+            id = 102L,
+            transactionId = "TR_B",
+            contentLocation = "http://mms/b",
+            dateSeconds = 10_002L,
+            from = "+15551234567",
+            subscriptionId = 1
+        )
+
+        val initial = listOf(recordA, recordB)
+
+        // A cannot bind B's exact-match candidate via sender fallback
+        val reservedAttempt = PendingMmsRecord.tryBindMmsId(initial, recordA.uniqueKey(), candidateExactB, usedSenderFallback = true)
+        assertNull(reservedAttempt)
+
+        // A binds fallback row 101 atomically
+        val boundA = PendingMmsRecord.tryBindMmsId(initial, recordA.uniqueKey(), candidateFallback, usedSenderFallback = true)
+        assertNotNull(boundA)
+        assertEquals(101L, boundA!!.first.matchedMmsId)
+
+        // B cannot bind row 101 because A already owns matchedMmsId=101
+        val conflictB = PendingMmsRecord.tryBindMmsId(boundA.second, recordB.uniqueKey(), candidateFallback, usedSenderFallback = true)
+        assertNull(conflictB)
+
+        // A cannot bind a different row 102 once bound to 101
+        val secondForA = PendingMmsRecord.tryBindMmsId(boundA.second, recordA.uniqueKey(), candidateExactB, usedSenderFallback = false)
+        assertNull(secondForA)
+
+        // A can re-bind its own row 101 on retry
+        val retryA = PendingMmsRecord.tryBindMmsId(boundA.second, recordA.uniqueKey(), candidateFallback, usedSenderFallback = false)
+        assertNotNull(retryA)
+        assertEquals(101L, retryA!!.first.matchedMmsId)
+    }
+
+    @Test
+    fun computePreNotificationWatermark_doesNotExcludeAlreadyDownloadedRecentMms() {
+        // Historical row 100 was older than cutoff; row 101 arrived 1s before WAP_PUSH_RECEIVED.
+        assertEquals(100L, MmsParser.computePreNotificationWatermark(preCutoffMaxId = 100L, baselineMmsId = 90L))
+        // Respects startup/login baseline floor so pre-login rows are never picked up.
+        assertEquals(105L, MmsParser.computePreNotificationWatermark(preCutoffMaxId = 100L, baselineMmsId = 105L))
+    }
+
+    @Test
     fun processedMmsLedger_retainsEntriesWithinTtlWithoutCountEviction() {
         val now = 20_000_000_000L
         var ledger = emptyMap<Long, Long>()

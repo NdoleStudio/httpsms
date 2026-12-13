@@ -163,6 +163,30 @@ data class PendingMmsRecord(
             val updated = existing.filter { it.uniqueKey() != key } + incoming
             return incoming to updated
         }
+
+        fun tryBindMmsId(
+            existing: List<PendingMmsRecord>,
+            recordKey: String,
+            candidate: MmsInboxCandidate,
+            usedSenderFallback: Boolean
+        ): Pair<PendingMmsRecord, List<PendingMmsRecord>>? {
+            val target = existing.firstOrNull { it.uniqueKey() == recordKey } ?: return null
+            if (target.matchedMmsId != null && target.matchedMmsId != candidate.id) {
+                return null
+            }
+
+            val others = existing.filter { it.uniqueKey() != recordKey }
+            if (others.any { it.matchedMmsId == candidate.id }) {
+                return null
+            }
+            if (usedSenderFallback && MmsParser.isReservedByOtherPendingRecord(candidate, others)) {
+                return null
+            }
+
+            val bound = if (target.matchedMmsId == candidate.id) target else target.copy(matchedMmsId = candidate.id)
+            val updated = existing.map { if (it.uniqueKey() == recordKey) bound else it }
+            return bound to updated
+        }
     }
 }
 
@@ -544,6 +568,10 @@ object MmsParser {
                 (otherLoc.isEmpty() || candidateLoc.isEmpty() || candidateLoc == otherLoc)
             locMatch || trMatch
         }
+    }
+
+    fun computePreNotificationWatermark(preCutoffMaxId: Long, baselineMmsId: Long): Long {
+        return maxOf(preCutoffMaxId, baselineMmsId)
     }
 
     fun recordProcessedMmsId(ledger: Map<Long, Long>, mmsId: Long, processedAtMillis: Long): Map<Long, Long> {

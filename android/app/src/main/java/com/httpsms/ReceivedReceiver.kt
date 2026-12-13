@@ -255,7 +255,7 @@ class ReceivedReceiver: BroadcastReceiver()
             val timestamp = DateTimeFormatter.ofPattern(Constants.TIMESTAMP_PATTERN)
                 .format(ZonedDateTime.now(ZoneOffset.UTC))
                 .replace("+", "Z")
-            val maxExistingMmsId = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId)
+            val maxExistingMmsId = MmsInboxReader.getPreNotificationInboxMmsId(context, subscriptionId, receivedAtMillis)
             val incomingRecord = PendingMmsRecord(
                 sim = sim,
                 to = owner,
@@ -449,14 +449,12 @@ class ReceivedReceiver: BroadcastReceiver()
                             processedIds = processedIds,
                             inFlightIds = inFlightIds,
                             otherPendingRecords = otherPending,
-                            allowSenderFallback = true
+                            // Give exact tr_id/ct_l matches first shot before allowing sender-only fallback.
+                            allowSenderFallback = attempt > 0 || runAttemptCount > 0
                         )
                     ) {
                         is MmsLookupResult.Found -> {
-                            if (MmsInboxReader.tryClaimMmsId(applicationContext, lookup.mms.id)) {
-                                // Persist the record-to-MMS-ID binding before uploading so retries or
-                                // process restarts can never bind a different MMS to this notification.
-                                Settings.bindPendingMmsId(applicationContext, recordKey, lookup.mms.id)
+                            if (MmsInboxReader.tryClaimAndBindMms(applicationContext, recordKey, lookup.candidate, lookup.usedSenderFallback)) {
                                 downloadedMms = lookup.mms
                                 break
                             }
@@ -593,10 +591,9 @@ class ReceivedReceiver: BroadcastReceiver()
                         when (lookup) {
                             is MmsLookupResult.Found -> {
                                 val mms = lookup.mms
-                                if (!MmsInboxReader.tryClaimMmsId(applicationContext, mms.id)) {
+                                if (!MmsInboxReader.tryClaimAndBindMms(applicationContext, recordKey, lookup.candidate, lookup.usedSenderFallback)) {
                                     continue
                                 }
-                                Settings.bindPendingMmsId(applicationContext, recordKey, mms.id)
                                 var markProcessed = false
                                 try {
                                     if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {

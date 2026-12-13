@@ -74,6 +74,7 @@ class MainActivity : AppCompatActivity() {
         createChannel()
         refreshToken(this)
 
+        MmsInboxReader.seedBaselineWatermark(this)
         startStickyNotification(this)
         scheduleHeartbeatWorker(this)
     }
