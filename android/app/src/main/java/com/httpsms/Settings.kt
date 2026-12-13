@@ -27,6 +27,8 @@ object Settings {
     private const val SETTINGS_HEARTBEAT_TIMESTAMP = "SETTINGS_HEARTBEAT_TIMESTAMP"
     private const val SETTINGS_ENCRYPTION_KEY = "SETTINGS_ENCRYPTION_KEY"
     private const val SETTINGS_ENCRYPT_RECEIVED_MESSAGES = "SETTINGS_ENCRYPT_RECEIVED_MESSAGES"
+    private const val SETTINGS_PROCESSED_MMS_IDS = "SETTINGS_PROCESSED_MMS_IDS"
+    private const val MAX_PROCESSED_MMS_IDS = 50
 
     fun getPhoneNumber(context:Context, sim: String): String {
         if (sim == Constants.SIM2) {
@@ -375,6 +377,32 @@ object Settings {
         PreferenceManager.getDefaultSharedPreferences(context)
             .edit()
             .putLong(this.SETTINGS_HEARTBEAT_TIMESTAMP, timestamp)
+            .apply()
+    }
+
+    @Synchronized
+    fun getProcessedMmsIds(context: Context): Set<Long> {
+        val raw = PreferenceManager
+            .getDefaultSharedPreferences(context)
+            .getString(this.SETTINGS_PROCESSED_MMS_IDS, null)
+            ?: return emptySet()
+
+        return raw.split(",")
+            .mapNotNull { it.trim().toLongOrNull() }
+            .toSet()
+    }
+
+    @Synchronized
+    fun markMmsProcessed(context: Context, mmsId: Long) {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val existing = prefs.getString(this.SETTINGS_PROCESSED_MMS_IDS, null)
+            ?.split(",")
+            ?.mapNotNull { it.trim().toLongOrNull() }
+            ?: emptyList()
+
+        val updated = (existing.filter { it != mmsId } + mmsId).takeLast(MAX_PROCESSED_MMS_IDS)
+        prefs.edit()
+            .putString(this.SETTINGS_PROCESSED_MMS_IDS, updated.joinToString(","))
             .apply()
     }
 }
