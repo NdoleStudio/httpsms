@@ -1,5 +1,6 @@
 package com.httpsms
 
+import com.beust.klaxon.Klaxon
 import com.google.android.mms.pdu_alt.CharacterSets
 import com.google.android.mms.pdu_alt.NotificationInd
 import com.google.android.mms.pdu_alt.PduHeaders
@@ -7,6 +8,7 @@ import com.google.android.mms.pdu_alt.PduParser
 import com.google.android.mms.pdu_alt.RetrieveConf
 import timber.log.Timber
 import java.nio.charset.Charset
+import java.security.MessageDigest
 
 sealed class ParsedMmsPdu {
     data class Notification(
@@ -28,7 +30,20 @@ data class MmsAttachmentData(
     val name: String,
     val contentType: String,
     val data: ByteArray
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MmsAttachmentData) return false
+        return name == other.name && contentType == other.contentType && data.contentEquals(other.data)
+    }
+
+    override fun hashCode(): Int {
+        var result = name.hashCode()
+        result = 31 * result + contentType.hashCode()
+        result = 31 * result + data.contentHashCode()
+        return result
+    }
+}
 
 data class MmsPartInput(
     val contentType: String?,
@@ -38,12 +53,41 @@ data class MmsPartInput(
     val name: String?,
     val fileName: String?,
     val contentLocation: String?,
-    val contentId: String?
-)
+    val contentId: String?,
+    val readFailed: Boolean = false
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MmsPartInput) return false
+        return contentType == other.contentType &&
+            text == other.text &&
+            (data?.contentEquals(other.data) ?: (other.data == null)) &&
+            charset == other.charset &&
+            name == other.name &&
+            fileName == other.fileName &&
+            contentLocation == other.contentLocation &&
+            contentId == other.contentId &&
+            readFailed == other.readFailed
+    }
+
+    override fun hashCode(): Int {
+        var result = contentType?.hashCode() ?: 0
+        result = 31 * result + (text?.hashCode() ?: 0)
+        result = 31 * result + (data?.contentHashCode() ?: 0)
+        result = 31 * result + charset
+        result = 31 * result + (name?.hashCode() ?: 0)
+        result = 31 * result + (fileName?.hashCode() ?: 0)
+        result = 31 * result + (contentLocation?.hashCode() ?: 0)
+        result = 31 * result + (contentId?.hashCode() ?: 0)
+        result = 31 * result + readFailed.hashCode()
+        return result
+    }
+}
 
 data class MmsContentResult(
     val content: String,
-    val attachments: List<MmsAttachmentData>
+    val attachments: List<MmsAttachmentData>,
+    val hasReadError: Boolean = false
 )
 
 data class MmsInboxCandidate(
@@ -51,8 +95,51 @@ data class MmsInboxCandidate(
     val transactionId: String?,
     val contentLocation: String?,
     val dateSeconds: Long,
-    val from: String?
+    val from: String?,
+    val subscriptionId: Int? = null
 )
+
+data class PendingMmsRecord(
+    val sim: String,
+    val to: String,
+    val from: String,
+    val timestamp: String,
+    val transactionId: String,
+    val contentLocation: String,
+    val subscriptionId: Int,
+    val maxExistingMmsId: Long,
+    val receivedAtMillis: Long
+) {
+    fun uniqueKey(): String = MmsParser.buildUniqueWorkName(
+        sim = sim,
+        subscriptionId = subscriptionId,
+        transactionId = transactionId,
+        contentLocation = contentLocation,
+        receivedAtMillis = receivedAtMillis
+    )
+
+    companion object {
+        fun serializeList(records: List<PendingMmsRecord>): String {
+            return Klaxon().toJsonString(records)
+        }
+
+        fun deserializeList(json: String?): List<PendingMmsRecord> {
+            if (json.isNullOrBlank()) {
+                return emptyList()
+            }
+            return try {
+                Klaxon().parseArray<PendingMmsRecord>(json) ?: emptyList()
+            } catch (e: Exception) {
+                Timber.w(e, "Failed to deserialize pending MMS records")
+                emptyList()
+            }
+        }
+
+        fun pruneExpired(records: List<PendingMmsRecord>, nowMillis: Long): List<PendingMmsRecord> {
+            return records.filter { nowMillis - it.receivedAtMillis <= Constants.PENDING_MMS_TTL_MS }
+        }
+    }
+}
 
 object MmsParser {
     private const val FALLBACK_DATE_SKEW_SECONDS = 120L
@@ -171,6 +258,7 @@ object MmsParser {
         val textParts = mutableListOf<String>()
         val attachments = mutableListOf<MmsAttachmentData>()
         var totalAttachmentSize = 0L
+        var hasReadError = false
 
         for ((index, part) in parts.withIndex()) {
             val contentType = normalizeContentType(part.contentType)
@@ -179,6 +267,10 @@ object MmsParser {
             }
 
             if (contentType == "text/plain") {
+                if (part.readFailed) {
+                    hasReadError = true
+                    continue
+                }
                 val decoded = when {
                     part.data != null && part.data.isNotEmpty() -> String(part.data, resolveCharset(part.charset))
                     !part.text.isNullOrEmpty() -> part.text
@@ -192,6 +284,11 @@ object MmsParser {
 
             if (!isAllowedAttachmentType(contentType)) {
                 Timber.d("Skipping unsupported MMS part with content type [$contentType]")
+                continue
+            }
+
+            if (part.readFailed) {
+                hasReadError = true
                 continue
             }
 
@@ -230,7 +327,8 @@ object MmsParser {
 
         return MmsContentResult(
             content = textParts.joinToString("\n"),
-            attachments = attachments
+            attachments = attachments,
+            hasReadError = hasReadError
         )
     }
 
@@ -239,17 +337,20 @@ object MmsParser {
         transactionId: String,
         contentLocation: String,
         expectedFrom: String,
+        expectedSubscriptionId: Int = -1,
         maxExistingMmsId: Long,
         receivedAtMillis: Long,
         processedIds: Set<Long>
     ): MmsInboxCandidate? {
-        val unprocessed = candidates.filter { it.id !in processedIds }
-        if (unprocessed.isEmpty()) {
+        val eligible = candidates.filter { candidate ->
+            candidate.id !in processedIds && matchesSubscription(candidate.subscriptionId, expectedSubscriptionId)
+        }
+        if (eligible.isEmpty()) {
             return null
         }
 
         if (transactionId.isNotBlank()) {
-            val byTransactionId = unprocessed
+            val byTransactionId = eligible
                 .filter { it.transactionId?.trim() == transactionId }
                 .maxByOrNull { it.id }
             if (byTransactionId != null) {
@@ -258,7 +359,7 @@ object MmsParser {
         }
 
         if (contentLocation.isNotBlank()) {
-            val byContentLocation = unprocessed
+            val byContentLocation = eligible
                 .filter { it.contentLocation?.trim() == contentLocation }
                 .maxByOrNull { it.id }
             if (byContentLocation != null) {
@@ -266,8 +367,14 @@ object MmsParser {
             }
         }
 
+        // Without a known sender, never fall back to an arbitrary row whose identifiers did not match.
+        val cleanExpectedFrom = cleanAddress(expectedFrom)
+        if (cleanExpectedFrom.isBlank()) {
+            return null
+        }
+
         val minDateSeconds = (receivedAtMillis / 1000L) - FALLBACK_DATE_SKEW_SECONDS
-        val newlyInserted = unprocessed
+        val newlyInserted = eligible
             .filter { candidate ->
                 if (maxExistingMmsId >= 0L) {
                     candidate.id > maxExistingMmsId
@@ -281,21 +388,20 @@ object MmsParser {
             return null
         }
 
-        val cleanExpectedFrom = cleanAddress(expectedFrom)
-        if (cleanExpectedFrom.isBlank()) {
-            return newlyInserted.first()
-        }
-
-        val bySender = newlyInserted.firstOrNull { candidate ->
+        return newlyInserted.firstOrNull { candidate ->
             val candidateFrom = cleanAddress(candidate.from)
             candidateFrom.isNotBlank() && phoneNumbersMatch(cleanExpectedFrom, candidateFrom)
         }
-        if (bySender != null) {
-            return bySender
-        }
+    }
 
-        // Only match a newly inserted row with missing sender address; never steal another sender's MMS.
-        return newlyInserted.firstOrNull { cleanAddress(it.from).isBlank() }
+    private fun matchesSubscription(candidateSubscriptionId: Int?, expectedSubscriptionId: Int): Boolean {
+        if (expectedSubscriptionId < 0) {
+            return true
+        }
+        if (candidateSubscriptionId == null || candidateSubscriptionId < 0) {
+            return true
+        }
+        return candidateSubscriptionId == expectedSubscriptionId
     }
 
     fun resolveSenderAddress(providerFrom: String?, notificationFrom: String): String {
@@ -344,12 +450,28 @@ object MmsParser {
         return digitsA.endsWith(digitsB) || digitsB.endsWith(digitsA)
     }
 
-    fun buildUniqueWorkName(transactionId: String, contentLocation: String, receivedAtMillis: Long): String {
+    fun buildUniqueWorkName(
+        sim: String,
+        subscriptionId: Int,
+        transactionId: String,
+        contentLocation: String,
+        receivedAtMillis: Long
+    ): String {
+        val scope = "${sim}_sub$subscriptionId"
+        val trimmedTr = transactionId.trim()
+        val trimmedLoc = contentLocation.trim()
         return when {
-            transactionId.isNotBlank() -> "mms_tr_$transactionId"
-            contentLocation.isNotBlank() -> "mms_cl_${contentLocation.hashCode()}"
-            else -> "mms_ts_$receivedAtMillis"
+            trimmedTr.isNotBlank() || trimmedLoc.isNotBlank() -> {
+                val digest = sha256Hex("$scope|$trimmedTr|$trimmedLoc").take(24)
+                "mms_${scope}_$digest"
+            }
+            else -> "mms_${scope}_ts_$receivedAtMillis"
         }
+    }
+
+    private fun sha256Hex(value: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 
     private fun resolveAttachmentName(part: MmsPartInput, contentType: String, index: Int): String {

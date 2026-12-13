@@ -13,6 +13,7 @@ class Constants {
         const val KEY_MESSAGE_ATTACHMENTS = "KEY_MESSAGE_ATTACHMENTS"
         const val KEY_MMS_TRANSACTION_ID = "KEY_MMS_TRANSACTION_ID"
         const val KEY_MMS_CONTENT_LOCATION = "KEY_MMS_CONTENT_LOCATION"
+        const val KEY_MMS_SUBSCRIPTION_ID = "KEY_MMS_SUBSCRIPTION_ID"
         const val KEY_MMS_MAX_EXISTING_ID = "KEY_MMS_MAX_EXISTING_ID"
         const val KEY_MMS_RECEIVED_AT_MS = "KEY_MMS_RECEIVED_AT_MS"
 
@@ -27,5 +28,6 @@ class Constants {
         const val MAX_MMS_ATTACHMENT_COUNT = 10
         const val MAX_MMS_ATTACHMENT_SIZE: Long = (3L * 1024 * 1024) / 2
         const val MAX_MMS_TOTAL_ATTACHMENT_SIZE: Long = 3L * 1024 * 1024
+        const val PENDING_MMS_TTL_MS: Long = 7L * 24 * 60 * 60 * 1000
     }
 }

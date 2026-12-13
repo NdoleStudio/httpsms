@@ -17,23 +17,40 @@ data class DownloadedMms(
     val attachments: List<MmsAttachmentData>
 )
 
+sealed class MmsLookupResult {
+    data class Found(val mms: DownloadedMms) : MmsLookupResult()
+    object NotReady : MmsLookupResult()
+    object ReadError : MmsLookupResult()
+}
+
+private sealed class PartReadResult {
+    data class Success(val bytes: ByteArray) : PartReadResult()
+    object Oversized : PartReadResult()
+    object ReadError : PartReadResult()
+}
+
+private data class PartsQueryResult(
+    val parts: List<MmsPartInput>,
+    val queryFailed: Boolean
+)
+
 object MmsInboxReader {
     private const val MAX_CANDIDATES_TO_SCAN = 20
+    private const val FALLBACK_DATE_SKEW_SECONDS = 120L
     private val MMS_PART_CONTENT_URI: Uri = Uri.parse("content://mms/part")
 
     fun hasReadSmsPermission(context: Context): Boolean {
         return ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun getLatestInboxMmsId(context: Context): Long {
+    fun getLatestInboxMmsId(context: Context, subscriptionId: Int = -1): Long {
         if (!hasReadSmsPermission(context)) {
             Timber.w("READ_SMS permission not granted; cannot snapshot latest MMS inbox ID")
             return -1L
         }
 
         val projection = arrayOf(Telephony.Mms._ID)
-        val selection = "${Telephony.Mms.MESSAGE_TYPE} = ?"
-        val selectionArgs = arrayOf(PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF.toString())
+        val (selection, selectionArgs) = buildBaseSelection(subscriptionId)
 
         return try {
             context.contentResolver.query(
@@ -80,55 +97,173 @@ object MmsInboxReader {
         transactionId: String,
         contentLocation: String,
         expectedFrom: String,
+        expectedSubscriptionId: Int,
         maxExistingMmsId: Long,
         receivedAtMillis: Long,
         processedIds: Set<Long>
-    ): DownloadedMms? {
+    ): MmsLookupResult {
         if (!hasReadSmsPermission(context)) {
             Timber.w("READ_SMS permission not granted; cannot query MMS inbox")
-            return null
+            return MmsLookupResult.NotReady
         }
 
-        val candidates = queryRecentInboxCandidates(context, processedIds)
-        if (candidates.isEmpty()) {
-            return null
-        }
-
-        val matched = MmsParser.selectMatchingCandidate(
-            candidates = candidates,
+        val matched = findMatchingCandidate(
+            context = context,
             transactionId = transactionId,
             contentLocation = contentLocation,
             expectedFrom = expectedFrom,
+            expectedSubscriptionId = expectedSubscriptionId,
             maxExistingMmsId = maxExistingMmsId,
             receivedAtMillis = receivedAtMillis,
-            processedIds = processedIds
-        ) ?: return null
+            excludedIds = processedIds
+        ) ?: return MmsLookupResult.NotReady
 
-        val parts = readMmsParts(context, matched.id)
-        val extracted = MmsParser.extractContentAndAttachments(parts)
+        val partsQuery = readMmsParts(context, matched.id)
+        if (partsQuery.queryFailed) {
+            Timber.w("Transient error querying parts for MMS [${matched.id}]; will retry")
+            return MmsLookupResult.ReadError
+        }
+
+        val extracted = MmsParser.extractContentAndAttachments(partsQuery.parts)
+        if (extracted.hasReadError) {
+            Timber.w("Transient I/O error reading one or more parts for MMS [${matched.id}]; will retry")
+            return MmsLookupResult.ReadError
+        }
+
         if (extracted.content.isEmpty() && extracted.attachments.isEmpty()) {
             Timber.d("Matched MMS [${matched.id}] has no text or supported attachments yet; waiting for parts")
-            return null
+            return MmsLookupResult.NotReady
         }
 
         val from = MmsParser.resolveSenderAddress(matched.from, expectedFrom)
-        return DownloadedMms(
-            id = matched.id,
-            from = from,
-            content = extracted.content,
-            attachments = extracted.attachments
+        return MmsLookupResult.Found(
+            DownloadedMms(
+                id = matched.id,
+                from = from,
+                content = extracted.content,
+                attachments = extracted.attachments
+            )
         )
     }
 
-    private fun queryRecentInboxCandidates(context: Context, excludedIds: Set<Long>): List<MmsInboxCandidate> {
+    private fun findMatchingCandidate(
+        context: Context,
+        transactionId: String,
+        contentLocation: String,
+        expectedFrom: String,
+        expectedSubscriptionId: Int,
+        maxExistingMmsId: Long,
+        receivedAtMillis: Long,
+        excludedIds: Set<Long>
+    ): MmsInboxCandidate? {
+        if (transactionId.isNotBlank()) {
+            val byTrId = queryInboxCandidates(
+                context = context,
+                subscriptionId = expectedSubscriptionId,
+                extraSelection = "${Telephony.Mms.TRANSACTION_ID} = ?",
+                extraArgs = arrayOf(transactionId),
+                excludedIds = excludedIds,
+                sortOrder = "${Telephony.Mms._ID} DESC"
+            )
+            val matched = MmsParser.selectMatchingCandidate(
+                candidates = byTrId,
+                transactionId = transactionId,
+                contentLocation = contentLocation,
+                expectedFrom = expectedFrom,
+                expectedSubscriptionId = expectedSubscriptionId,
+                maxExistingMmsId = maxExistingMmsId,
+                receivedAtMillis = receivedAtMillis,
+                processedIds = excludedIds
+            )
+            if (matched != null) {
+                return matched
+            }
+        }
+
+        if (contentLocation.isNotBlank()) {
+            val byCtLoc = queryInboxCandidates(
+                context = context,
+                subscriptionId = expectedSubscriptionId,
+                extraSelection = "${Telephony.Mms.CONTENT_LOCATION} = ?",
+                extraArgs = arrayOf(contentLocation),
+                excludedIds = excludedIds,
+                sortOrder = "${Telephony.Mms._ID} DESC"
+            )
+            val matched = MmsParser.selectMatchingCandidate(
+                candidates = byCtLoc,
+                transactionId = transactionId,
+                contentLocation = contentLocation,
+                expectedFrom = expectedFrom,
+                expectedSubscriptionId = expectedSubscriptionId,
+                maxExistingMmsId = maxExistingMmsId,
+                receivedAtMillis = receivedAtMillis,
+                processedIds = excludedIds
+            )
+            if (matched != null) {
+                return matched
+            }
+        }
+
+        if (MmsParser.cleanAddress(expectedFrom).isBlank()) {
+            return null
+        }
+
+        val (boundSelection, boundArgs) = if (maxExistingMmsId >= 0L) {
+            "${Telephony.Mms._ID} > ?" to arrayOf(maxExistingMmsId.toString())
+        } else {
+            val minDateSec = (receivedAtMillis / 1000L) - FALLBACK_DATE_SKEW_SECONDS
+            "${Telephony.Mms.DATE} >= ?" to arrayOf(minDateSec.toString())
+        }
+
+        val recent = queryInboxCandidates(
+            context = context,
+            subscriptionId = expectedSubscriptionId,
+            extraSelection = boundSelection,
+            extraArgs = boundArgs,
+            excludedIds = excludedIds,
+            sortOrder = "${Telephony.Mms._ID} ASC"
+        )
+
+        return MmsParser.selectMatchingCandidate(
+            candidates = recent,
+            transactionId = transactionId,
+            contentLocation = contentLocation,
+            expectedFrom = expectedFrom,
+            expectedSubscriptionId = expectedSubscriptionId,
+            maxExistingMmsId = maxExistingMmsId,
+            receivedAtMillis = receivedAtMillis,
+            processedIds = excludedIds
+        )
+    }
+
+    private fun buildBaseSelection(subscriptionId: Int): Pair<String, Array<String>> {
+        val mTypeArg = PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF.toString()
+        if (subscriptionId >= 0) {
+            val selection =
+                "${Telephony.Mms.MESSAGE_TYPE} = ? AND (${Telephony.Mms.SUBSCRIPTION_ID} = ? OR ${Telephony.Mms.SUBSCRIPTION_ID} IS NULL OR ${Telephony.Mms.SUBSCRIPTION_ID} < 0)"
+            return selection to arrayOf(mTypeArg, subscriptionId.toString())
+        }
+        return "${Telephony.Mms.MESSAGE_TYPE} = ?" to arrayOf(mTypeArg)
+    }
+
+    private fun queryInboxCandidates(
+        context: Context,
+        subscriptionId: Int,
+        extraSelection: String,
+        extraArgs: Array<String>,
+        excludedIds: Set<Long>,
+        sortOrder: String
+    ): List<MmsInboxCandidate> {
         val projection = arrayOf(
             Telephony.Mms._ID,
             Telephony.Mms.TRANSACTION_ID,
             Telephony.Mms.CONTENT_LOCATION,
-            Telephony.Mms.DATE
+            Telephony.Mms.DATE,
+            Telephony.Mms.SUBSCRIPTION_ID
         )
-        val selection = "${Telephony.Mms.MESSAGE_TYPE} = ?"
-        val selectionArgs = arrayOf(PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF.toString())
+        val (baseSelection, baseArgs) = buildBaseSelection(subscriptionId)
+        val selection = "$baseSelection AND ($extraSelection)"
+        val selectionArgs = baseArgs + extraArgs
 
         val results = mutableListOf<MmsInboxCandidate>()
         try {
@@ -137,16 +272,15 @@ object MmsInboxReader {
                 projection,
                 selection,
                 selectionArgs,
-                "${Telephony.Mms._ID} DESC"
+                sortOrder
             )?.use { cursor ->
                 val idIdx = cursor.getColumnIndex(Telephony.Mms._ID)
                 val trIdIdx = cursor.getColumnIndex(Telephony.Mms.TRANSACTION_ID)
                 val ctLocIdx = cursor.getColumnIndex(Telephony.Mms.CONTENT_LOCATION)
                 val dateIdx = cursor.getColumnIndex(Telephony.Mms.DATE)
+                val subIdIdx = cursor.getColumnIndex(Telephony.Mms.SUBSCRIPTION_ID)
 
-                var scanned = 0
-                while (cursor.moveToNext() && scanned < MAX_CANDIDATES_TO_SCAN) {
-                    scanned++
+                while (cursor.moveToNext() && results.size < MAX_CANDIDATES_TO_SCAN) {
                     val mmsId = if (idIdx >= 0) cursor.getLong(idIdx) else continue
                     if (mmsId in excludedIds) {
                         continue
@@ -154,6 +288,7 @@ object MmsInboxReader {
                     val trId = if (trIdIdx >= 0) cursor.getString(trIdIdx) else null
                     val ctLoc = if (ctLocIdx >= 0) cursor.getString(ctLocIdx) else null
                     val dateSec = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                    val subId = if (subIdIdx >= 0 && !cursor.isNull(subIdIdx)) cursor.getInt(subIdIdx) else null
                     val from = readSenderAddress(context, mmsId)
 
                     results.add(
@@ -162,7 +297,8 @@ object MmsInboxReader {
                             transactionId = trId,
                             contentLocation = ctLoc,
                             dateSeconds = dateSec,
-                            from = from
+                            from = from,
+                            subscriptionId = subId
                         )
                     )
                 }
@@ -205,7 +341,7 @@ object MmsInboxReader {
         }
     }
 
-    private fun readMmsParts(context: Context, mmsId: Long): List<MmsPartInput> {
+    private fun readMmsParts(context: Context, mmsId: Long): PartsQueryResult {
         val projection = arrayOf(
             Telephony.Mms.Part._ID,
             Telephony.Mms.Part.CONTENT_TYPE,
@@ -221,7 +357,7 @@ object MmsInboxReader {
         val selectionArgs = arrayOf(mmsId.toString())
 
         val parts = mutableListOf<MmsPartInput>()
-        try {
+        return try {
             context.contentResolver.query(
                 MMS_PART_CONTENT_URI,
                 projection,
@@ -252,10 +388,14 @@ object MmsInboxReader {
                     val contentId = if (cidIdx >= 0) cursor.getString(cidIdx) else null
 
                     val shouldReadStream = dataPath != null && (normalizedCt == "text/plain" || MmsParser.isAllowedAttachmentType(normalizedCt))
-                    val bytes = if (shouldReadStream) {
-                        readPartBytesWithLimit(context, partId, Constants.MAX_MMS_ATTACHMENT_SIZE)
-                    } else {
-                        null
+                    var bytes: ByteArray? = null
+                    var readFailed = false
+                    if (shouldReadStream) {
+                        when (val readResult = readPartBytesWithLimit(context, partId, Constants.MAX_MMS_ATTACHMENT_SIZE)) {
+                            is PartReadResult.Success -> bytes = readResult.bytes
+                            is PartReadResult.Oversized -> bytes = null
+                            is PartReadResult.ReadError -> readFailed = true
+                        }
                     }
 
                     parts.add(
@@ -267,22 +407,28 @@ object MmsInboxReader {
                             name = name,
                             fileName = fileName,
                             contentLocation = contentLocation,
-                            contentId = contentId
+                            contentId = contentId,
+                            readFailed = readFailed
                         )
                     )
                 }
             }
+            PartsQueryResult(parts = parts, queryFailed = false)
         } catch (e: Exception) {
             Timber.e(e, "Failed to read parts for MMS [$mmsId]")
+            PartsQueryResult(parts = emptyList(), queryFailed = true)
         }
-
-        return parts
     }
 
-    private fun readPartBytesWithLimit(context: Context, partId: String, maxBytes: Long): ByteArray? {
+    private fun readPartBytesWithLimit(context: Context, partId: String, maxBytes: Long): PartReadResult {
         val partUri = Uri.withAppendedPath(MMS_PART_CONTENT_URI, partId)
         return try {
-            context.contentResolver.openInputStream(partUri)?.use { input ->
+            val stream = context.contentResolver.openInputStream(partUri)
+            if (stream == null) {
+                Timber.w("Null InputStream when opening MMS part [$partId]")
+                return PartReadResult.ReadError
+            }
+            stream.use { input ->
                 val out = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 var total = 0L
@@ -291,16 +437,16 @@ object MmsInboxReader {
                     total += read
                     if (total > maxBytes) {
                         Timber.w("MMS part [$partId] exceeds maximum size [$maxBytes] bytes; skipping")
-                        return null
+                        return PartReadResult.Oversized
                     }
                     out.write(buffer, 0, read)
                     read = input.read(buffer)
                 }
-                out.toByteArray()
+                PartReadResult.Success(out.toByteArray())
             }
         } catch (e: Exception) {
             Timber.w(e, "Failed to read binary data for MMS part [$partId]")
-            null
+            PartReadResult.ReadError
         }
     }
 }

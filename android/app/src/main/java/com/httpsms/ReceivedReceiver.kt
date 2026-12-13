@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
+import android.telephony.SubscriptionManager
 import android.util.Base64
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -29,6 +30,85 @@ class ReceivedReceiver: BroadcastReceiver()
         private const val MMS_POLL_ITERATIONS = 15
         private const val MMS_POLL_INTERVAL_MS = 2000L
         private const val MAX_MMS_POLL_RETRIES = 6
+        private const val MMS_PROVIDER_OBSERVER_WORK_NAME = "mms_provider_sync_observer"
+        private const val MMS_PROVIDER_IMMEDIATE_WORK_NAME = "mms_provider_sync_immediate"
+
+        fun schedulePendingMmsSyncIfNeeded(context: Context, checkImmediately: Boolean = false) {
+            val pending = Settings.getPendingMmsRecords(context)
+            if (pending.isEmpty()) {
+                return
+            }
+
+            if (checkImmediately) {
+                val immediateConstraints = Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+                val immediateWork = OneTimeWorkRequest
+                    .Builder(MmsProviderSyncWorker::class.java)
+                    .setConstraints(immediateConstraints)
+                    .build()
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                    MMS_PROVIDER_IMMEDIATE_WORK_NAME,
+                    ExistingWorkPolicy.KEEP,
+                    immediateWork
+                )
+            }
+
+            val observerConstraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .addContentUriTrigger(Telephony.Mms.CONTENT_URI, true)
+                .setTriggerContentUpdateDelay(5, TimeUnit.SECONDS)
+                .setTriggerContentMaxDelay(30, TimeUnit.SECONDS)
+                .build()
+
+            val observerWork = OneTimeWorkRequest
+                .Builder(MmsProviderSyncWorker::class.java)
+                .setConstraints(observerConstraints)
+                .build()
+
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                MMS_PROVIDER_OBSERVER_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                observerWork
+            )
+            Timber.d("Scheduled MMS provider sync observer for [${pending.size}] pending MMS record(s)")
+        }
+
+        internal fun uploadDownloadedMms(
+            context: Context,
+            record: PendingMmsRecord,
+            downloadedMms: DownloadedMms
+        ): ReceiveResult {
+            val encryptionKey = Settings.getEncryptionKey(context)
+            val encrypted = Settings.encryptReceivedMessages(context) && !encryptionKey.isNullOrEmpty()
+            val body = if (encrypted) {
+                Encrypter.encrypt(encryptionKey, downloadedMms.content)
+            } else {
+                downloadedMms.content
+            }
+
+            val attachments = downloadedMms.attachments.map { attachment ->
+                ReceivedAttachment(
+                    name = attachment.name,
+                    contentType = attachment.contentType,
+                    content = Base64.encodeToString(attachment.data, Base64.NO_WRAP)
+                )
+            }
+
+            Timber.i("[${record.sim}] forwarding downloaded MMS [${downloadedMms.id}] from [${downloadedMms.from}] to [${record.to}] with [${attachments.size}] attachment(s)")
+
+            val request = ReceivedMessageRequest(
+                sim = record.sim,
+                from = downloadedMms.from,
+                to = record.to,
+                content = body,
+                encrypted = encrypted,
+                timestamp = record.timestamp,
+                attachments = attachments.ifEmpty { null }
+            )
+
+            return HttpSmsApiService.create(context).receiveWithResult(request)
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -111,7 +191,8 @@ class ReceivedReceiver: BroadcastReceiver()
             }
 
             is ParsedMmsPdu.Notification -> {
-                enqueuePendingMmsWorker(context, sim, owner, parsed)
+                val subscriptionId = getSubscriptionId(intent)
+                enqueuePendingMmsWorker(context, sim, owner, subscriptionId, parsed)
             }
 
             is ParsedMmsPdu.Unsupported -> {
@@ -128,27 +209,42 @@ class ReceivedReceiver: BroadcastReceiver()
         context: Context,
         sim: String,
         owner: String,
+        subscriptionId: Int,
         notification: ParsedMmsPdu.Notification
     ) {
         val receivedAtMillis = System.currentTimeMillis()
         val timestamp = DateTimeFormatter.ofPattern(Constants.TIMESTAMP_PATTERN)
             .format(ZonedDateTime.now(ZoneOffset.UTC))
             .replace("+", "Z")
-        val maxExistingMmsId = MmsInboxReader.getLatestInboxMmsId(context)
+        val maxExistingMmsId = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId)
+
+        val record = PendingMmsRecord(
+            sim = sim,
+            to = owner,
+            from = notification.from,
+            timestamp = timestamp,
+            transactionId = notification.transactionId,
+            contentLocation = notification.contentLocation,
+            subscriptionId = subscriptionId,
+            maxExistingMmsId = maxExistingMmsId,
+            receivedAtMillis = receivedAtMillis
+        )
+        Settings.addPendingMmsRecord(context, record, receivedAtMillis)
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
         val inputData: Data = workDataOf(
-            Constants.KEY_MESSAGE_SIM to sim,
-            Constants.KEY_MESSAGE_TO to owner,
-            Constants.KEY_MESSAGE_FROM to notification.from,
-            Constants.KEY_MESSAGE_TIMESTAMP to timestamp,
-            Constants.KEY_MMS_TRANSACTION_ID to notification.transactionId,
-            Constants.KEY_MMS_CONTENT_LOCATION to notification.contentLocation,
-            Constants.KEY_MMS_MAX_EXISTING_ID to maxExistingMmsId,
-            Constants.KEY_MMS_RECEIVED_AT_MS to receivedAtMillis
+            Constants.KEY_MESSAGE_SIM to record.sim,
+            Constants.KEY_MESSAGE_TO to record.to,
+            Constants.KEY_MESSAGE_FROM to record.from,
+            Constants.KEY_MESSAGE_TIMESTAMP to record.timestamp,
+            Constants.KEY_MMS_TRANSACTION_ID to record.transactionId,
+            Constants.KEY_MMS_CONTENT_LOCATION to record.contentLocation,
+            Constants.KEY_MMS_SUBSCRIPTION_ID to record.subscriptionId,
+            Constants.KEY_MMS_MAX_EXISTING_ID to record.maxExistingMmsId,
+            Constants.KEY_MMS_RECEIVED_AT_MS to record.receivedAtMillis
         )
 
         val work = OneTimeWorkRequest
@@ -158,17 +254,24 @@ class ReceivedReceiver: BroadcastReceiver()
             .setInputData(inputData)
             .build()
 
-        val uniqueName = MmsParser.buildUniqueWorkName(
-            notification.transactionId,
-            notification.contentLocation,
-            receivedAtMillis
-        )
+        val uniqueName = record.uniqueKey()
 
         WorkManager
             .getInstance(context)
             .enqueueUniqueWork(uniqueName, ExistingWorkPolicy.KEEP, work)
 
-        Timber.d("pending MMS work enqueued with ID [${work.id}] name [$uniqueName] from [${notification.from}] to [$owner]")
+        Timber.d("pending MMS work enqueued with ID [${work.id}] name [$uniqueName] subId [$subscriptionId] from [${notification.from}] to [$owner]")
+    }
+
+    private fun getSubscriptionId(intent: Intent): Int {
+        val subIndex = intent.getIntExtra(
+            SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
+            SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        )
+        if (subIndex != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            return subIndex
+        }
+        return intent.getIntExtra("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID)
     }
 
     private fun getSimAndOwner(context: Context, intent: Intent): Pair<String, String> {
@@ -194,9 +297,11 @@ class ReceivedReceiver: BroadcastReceiver()
             return
         }
 
-        var body = content;
-        if (Settings.encryptReceivedMessages(context)) {
-            body = Encrypter.encrypt(Settings.getEncryptionKey(context)!!, content)
+        var body = content
+        val encryptionKey = Settings.getEncryptionKey(context)
+        val encrypted = Settings.encryptReceivedMessages(context) && !encryptionKey.isNullOrEmpty()
+        if (encrypted) {
+            body = Encrypter.encrypt(encryptionKey, content)
         }
 
         val constraints = Constraints.Builder()
@@ -208,7 +313,7 @@ class ReceivedReceiver: BroadcastReceiver()
             Constants.KEY_MESSAGE_TO to to,
             Constants.KEY_MESSAGE_SIM to sim,
             Constants.KEY_MESSAGE_CONTENT to body,
-            Constants.KEY_MESSAGE_ENCRYPTED to Settings.encryptReceivedMessages(context),
+            Constants.KEY_MESSAGE_ENCRYPTED to encrypted,
             Constants.KEY_MESSAGE_TIMESTAMP to DateTimeFormatter.ofPattern(Constants.TIMESTAMP_PATTERN).format(timestamp).replace("+", "Z"),
             Constants.KEY_MESSAGE_ATTACHMENTS to attachments
         )
@@ -234,8 +339,21 @@ class ReceivedReceiver: BroadcastReceiver()
             val timestamp = inputData.getString(Constants.KEY_MESSAGE_TIMESTAMP) ?: Settings.currentTimestamp()
             val transactionId = inputData.getString(Constants.KEY_MMS_TRANSACTION_ID) ?: ""
             val contentLocation = inputData.getString(Constants.KEY_MMS_CONTENT_LOCATION) ?: ""
+            val subscriptionId = inputData.getInt(Constants.KEY_MMS_SUBSCRIPTION_ID, SubscriptionManager.INVALID_SUBSCRIPTION_ID)
             val maxExistingMmsId = inputData.getLong(Constants.KEY_MMS_MAX_EXISTING_ID, -1L)
             val receivedAtMillis = inputData.getLong(Constants.KEY_MMS_RECEIVED_AT_MS, System.currentTimeMillis())
+
+            val record = PendingMmsRecord(
+                sim = sim,
+                to = to,
+                from = expectedFrom,
+                timestamp = timestamp,
+                transactionId = transactionId,
+                contentLocation = contentLocation,
+                subscriptionId = subscriptionId,
+                maxExistingMmsId = maxExistingMmsId,
+                receivedAtMillis = receivedAtMillis
+            )
 
             if (!Settings.isLoggedIn(applicationContext)) {
                 Timber.w("[$sim] user is not logged in, aborting pending MMS upload")
@@ -244,6 +362,7 @@ class ReceivedReceiver: BroadcastReceiver()
 
             if (!Settings.getActiveStatus(applicationContext, sim) || !Settings.isIncomingMessageEnabled(applicationContext, sim)) {
                 Timber.w("[$sim] incoming messages are not active, aborting pending MMS upload")
+                Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
                 return Result.failure()
             }
 
@@ -253,23 +372,38 @@ class ReceivedReceiver: BroadcastReceiver()
             }
 
             var downloadedMms: DownloadedMms? = null
+            var encounteredReadError = false
             for (attempt in 0 until MMS_POLL_ITERATIONS) {
                 if (isStopped) {
                     return Result.retry()
                 }
                 val unavailableIds = MmsInboxReader.getUnavailableMmsIds(applicationContext)
-                val candidate = MmsInboxReader.findDownloadedMms(
-                    context = applicationContext,
-                    transactionId = transactionId,
-                    contentLocation = contentLocation,
-                    expectedFrom = expectedFrom,
-                    maxExistingMmsId = maxExistingMmsId,
-                    receivedAtMillis = receivedAtMillis,
-                    processedIds = unavailableIds
-                )
-                if (candidate != null && MmsInboxReader.tryClaimMmsId(applicationContext, candidate.id)) {
-                    downloadedMms = candidate
-                    break
+                when (
+                    val lookup = MmsInboxReader.findDownloadedMms(
+                        context = applicationContext,
+                        transactionId = transactionId,
+                        contentLocation = contentLocation,
+                        expectedFrom = expectedFrom,
+                        expectedSubscriptionId = subscriptionId,
+                        maxExistingMmsId = maxExistingMmsId,
+                        receivedAtMillis = receivedAtMillis,
+                        processedIds = unavailableIds
+                    )
+                ) {
+                    is MmsLookupResult.Found -> {
+                        if (MmsInboxReader.tryClaimMmsId(applicationContext, lookup.mms.id)) {
+                            downloadedMms = lookup.mms
+                            break
+                        }
+                    }
+
+                    is MmsLookupResult.ReadError -> {
+                        encounteredReadError = true
+                    }
+
+                    is MmsLookupResult.NotReady -> {
+                        // Keep polling until the default Messages app writes the downloaded MMS.
+                    }
                 }
                 if (attempt < MMS_POLL_ITERATIONS - 1) {
                     try {
@@ -283,52 +417,122 @@ class ReceivedReceiver: BroadcastReceiver()
 
             if (downloadedMms == null) {
                 if (runAttemptCount < MAX_MMS_POLL_RETRIES) {
-                    Timber.d("[$sim] downloaded MMS not in provider yet (runAttempt=$runAttemptCount), retrying")
+                    Timber.d("[$sim] downloaded MMS not ready yet (runAttempt=$runAttemptCount, readError=$encounteredReadError), retrying")
                     return Result.retry()
                 }
-                Timber.w("[$sim] timed out waiting for downloaded MMS (tr_id=[$transactionId]) in system provider")
-                return Result.failure()
+                Timber.i("[$sim] fast poll window elapsed for MMS (tr_id=[$transactionId]); keeping durable pending record and arming MMS provider observer")
+                Settings.addPendingMmsRecord(applicationContext, record)
+                schedulePendingMmsSyncIfNeeded(applicationContext)
+                return Result.success()
             }
 
-            var uploaded = false
+            var markProcessed = false
             return try {
                 if (downloadedMms.from.isBlank()) {
                     Timber.w("[$sim] downloaded MMS [${downloadedMms.id}] has empty sender address, aborting")
+                    Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
                     return Result.failure()
                 }
 
-                val encrypted = Settings.encryptReceivedMessages(applicationContext)
-                val body = if (encrypted) {
-                    Encrypter.encrypt(Settings.getEncryptionKey(applicationContext)!!, downloadedMms.content)
-                } else {
-                    downloadedMms.content
+                when (uploadDownloadedMms(applicationContext, record, downloadedMms)) {
+                    ReceiveResult.SUCCESS -> {
+                        markProcessed = true
+                        Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                        Result.success()
+                    }
+
+                    ReceiveResult.CLIENT_ERROR -> {
+                        Timber.e("[$sim] API rejected MMS [${downloadedMms.id}] with 4xx client error; not marking MMS ID as processed")
+                        Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                        Result.failure()
+                    }
+
+                    ReceiveResult.RETRYABLE_ERROR -> Result.retry()
+                }
+            } finally {
+                MmsInboxReader.releaseMmsId(applicationContext, downloadedMms.id, markProcessed = markProcessed)
+            }
+        }
+    }
+
+    internal class MmsProviderSyncWorker(appContext: Context, workerParams: WorkerParameters) : Worker(appContext, workerParams) {
+        override fun doWork(): Result {
+            if (!Settings.isLoggedIn(applicationContext) || !MmsInboxReader.hasReadSmsPermission(applicationContext)) {
+                return Result.success()
+            }
+
+            val pendingRecords = Settings.getPendingMmsRecords(applicationContext)
+            if (pendingRecords.isEmpty()) {
+                return Result.success()
+            }
+
+            var hasRetryableFailure = false
+            for (record in pendingRecords) {
+                if (isStopped) {
+                    break
+                }
+                if (!Settings.getActiveStatus(applicationContext, record.sim) || !Settings.isIncomingMessageEnabled(applicationContext, record.sim)) {
+                    Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                    continue
                 }
 
-                val attachments = downloadedMms.attachments.map { attachment ->
-                    ReceivedAttachment(
-                        name = attachment.name,
-                        contentType = attachment.contentType,
-                        content = Base64.encodeToString(attachment.data, Base64.NO_WRAP)
-                    )
-                }
-
-                Timber.i("[$sim] forwarding downloaded MMS [${downloadedMms.id}] from [${downloadedMms.from}] to [$to] with [${attachments.size}] attachment(s)")
-
-                val request = ReceivedMessageRequest(
-                    sim = sim,
-                    from = downloadedMms.from,
-                    to = to,
-                    content = body,
-                    encrypted = encrypted,
-                    timestamp = timestamp,
-                    attachments = attachments.ifEmpty { null }
+                val unavailableIds = MmsInboxReader.getUnavailableMmsIds(applicationContext)
+                val lookup = MmsInboxReader.findDownloadedMms(
+                    context = applicationContext,
+                    transactionId = record.transactionId,
+                    contentLocation = record.contentLocation,
+                    expectedFrom = record.from,
+                    expectedSubscriptionId = record.subscriptionId,
+                    maxExistingMmsId = record.maxExistingMmsId,
+                    receivedAtMillis = record.receivedAtMillis,
+                    processedIds = unavailableIds
                 )
 
-                uploaded = HttpSmsApiService.create(applicationContext).receive(request)
-                if (uploaded) Result.success() else Result.retry()
-            } finally {
-                MmsInboxReader.releaseMmsId(applicationContext, downloadedMms.id, markProcessed = uploaded)
+                when (lookup) {
+                    is MmsLookupResult.Found -> {
+                        val mms = lookup.mms
+                        if (!MmsInboxReader.tryClaimMmsId(applicationContext, mms.id)) {
+                            continue
+                        }
+                        var markProcessed = false
+                        try {
+                            if (mms.from.isBlank()) {
+                                Timber.w("[${record.sim}] deferred MMS [${mms.id}] has empty sender address, dropping pending record")
+                                Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                            } else {
+                                when (uploadDownloadedMms(applicationContext, record, mms)) {
+                                    ReceiveResult.SUCCESS -> {
+                                        markProcessed = true
+                                        Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                                    }
+
+                                    ReceiveResult.CLIENT_ERROR -> {
+                                        Timber.e("[${record.sim}] API rejected deferred MMS [${mms.id}] with 4xx client error; not marking MMS ID as processed")
+                                        Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                                    }
+
+                                    ReceiveResult.RETRYABLE_ERROR -> {
+                                        hasRetryableFailure = true
+                                    }
+                                }
+                            }
+                        } finally {
+                            MmsInboxReader.releaseMmsId(applicationContext, mms.id, markProcessed = markProcessed)
+                        }
+                    }
+
+                    is MmsLookupResult.ReadError -> {
+                        hasRetryableFailure = true
+                    }
+
+                    is MmsLookupResult.NotReady -> {
+                        // Still waiting for user/carrier download.
+                    }
+                }
             }
+
+            schedulePendingMmsSyncIfNeeded(applicationContext)
+            return if (hasRetryableFailure) Result.retry() else Result.success()
         }
     }
 
@@ -373,21 +577,29 @@ class ReceivedReceiver: BroadcastReceiver()
                 attachments = attachments?.ifEmpty { null }
             )
 
-            val success = HttpSmsApiService.create(applicationContext).receive(request)
-
-            if (success) {
-                // Only clean up temp files after a successful upload so retries retain attachments.
-                attachmentsData?.forEach {
-                    val path = it.split("|", limit = 3)[0]
-                    val file = File(path)
-                    if (file.exists()) {
-                        file.delete()
-                    }
+            return when (HttpSmsApiService.create(applicationContext).receiveWithResult(request)) {
+                ReceiveResult.SUCCESS -> {
+                    cleanupTempAttachments(attachmentsData)
+                    Result.success()
                 }
-                return Result.success()
-            }
 
-            return Result.retry()
+                ReceiveResult.CLIENT_ERROR -> {
+                    cleanupTempAttachments(attachmentsData)
+                    Result.failure()
+                }
+
+                ReceiveResult.RETRYABLE_ERROR -> Result.retry()
+            }
+        }
+
+        private fun cleanupTempAttachments(attachmentsData: Array<String>?) {
+            attachmentsData?.forEach {
+                val path = it.split("|", limit = 3)[0]
+                val file = File(path)
+                if (file.exists()) {
+                    file.delete()
+                }
+            }
         }
     }
 }

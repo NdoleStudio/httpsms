@@ -5,6 +5,7 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.httpsms.Constants
 import com.httpsms.HttpSmsApiService
+import com.httpsms.ReceivedReceiver
 import com.httpsms.Settings
 import timber.log.Timber
 
@@ -15,6 +16,8 @@ class HeartbeatWorker(appContext: Context, workerParams: WorkerParameters) : Wor
             Timber.w("user is not logged in, stopping processing")
             return Result.failure()
         }
+
+        ReceivedReceiver.schedulePendingMmsSyncIfNeeded(applicationContext, checkImmediately = true)
 
         val phoneNumbers = mutableListOf<String>()
         if (Settings.getActiveStatus(applicationContext, Constants.SIM1)) {

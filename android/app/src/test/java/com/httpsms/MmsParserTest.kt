@@ -123,8 +123,8 @@ class MmsParserTest {
     @Test
     fun selectMatchingCandidate_matchesByTransactionIdFirst() {
         val candidates = listOf(
-            MmsInboxCandidate(id = 10, transactionId = "OLD", contentLocation = null, dateSeconds = 1000, from = "+15551234567"),
-            MmsInboxCandidate(id = 11, transactionId = "T123", contentLocation = null, dateSeconds = 1005, from = "+15551234567")
+            MmsInboxCandidate(id = 10, transactionId = "OLD", contentLocation = null, dateSeconds = 1000, from = "+15551234567", subscriptionId = 1),
+            MmsInboxCandidate(id = 11, transactionId = "T123", contentLocation = null, dateSeconds = 1005, from = "+15551234567", subscriptionId = 1)
         )
 
         val matched = MmsParser.selectMatchingCandidate(
@@ -132,6 +132,7 @@ class MmsParserTest {
             transactionId = "T123",
             contentLocation = "http://mms.example/1",
             expectedFrom = "+15551234567",
+            expectedSubscriptionId = 1,
             maxExistingMmsId = 11, // even if inserted right before snapshot
             receivedAtMillis = 1005_000L,
             processedIds = emptySet()
@@ -144,7 +145,7 @@ class MmsParserTest {
     @Test
     fun selectMatchingCandidate_matchesByContentLocationWhenTransactionIdDiffers() {
         val candidates = listOf(
-            MmsInboxCandidate(id = 20, transactionId = "CARRIER_NEW_TR", contentLocation = "http://mms.example/abc", dateSeconds = 2000, from = "+15559990000")
+            MmsInboxCandidate(id = 20, transactionId = "CARRIER_NEW_TR", contentLocation = "http://mms.example/abc", dateSeconds = 2000, from = "+15559990000", subscriptionId = 2)
         )
 
         val matched = MmsParser.selectMatchingCandidate(
@@ -152,6 +153,7 @@ class MmsParserTest {
             transactionId = "NOTIF_TR",
             contentLocation = "http://mms.example/abc",
             expectedFrom = "+15559990000",
+            expectedSubscriptionId = 2,
             maxExistingMmsId = 19,
             receivedAtMillis = 2000_000L,
             processedIds = emptySet()
@@ -164,9 +166,9 @@ class MmsParserTest {
     @Test
     fun selectMatchingCandidate_fallsBackToNewerRowMatchingNormalizedSender() {
         val candidates = listOf(
-            MmsInboxCandidate(id = 30, transactionId = "OLD_TR", contentLocation = null, dateSeconds = 3000, from = "5551234567"),
-            MmsInboxCandidate(id = 31, transactionId = "OTHER_TR", contentLocation = null, dateSeconds = 3010, from = "+15550009999"),
-            MmsInboxCandidate(id = 32, transactionId = "RETR_TR", contentLocation = null, dateSeconds = 3011, from = "(555) 123-4567")
+            MmsInboxCandidate(id = 30, transactionId = "OLD_TR", contentLocation = null, dateSeconds = 3000, from = "5551234567", subscriptionId = 1),
+            MmsInboxCandidate(id = 31, transactionId = "OTHER_TR", contentLocation = null, dateSeconds = 3010, from = "+15550009999", subscriptionId = 1),
+            MmsInboxCandidate(id = 32, transactionId = "RETR_TR", contentLocation = null, dateSeconds = 3011, from = "(555) 123-4567", subscriptionId = 1)
         )
 
         val matched = MmsParser.selectMatchingCandidate(
@@ -174,6 +176,7 @@ class MmsParserTest {
             transactionId = "NOTIF_TR",
             contentLocation = "http://mms.example/xyz",
             expectedFrom = "+15551234567",
+            expectedSubscriptionId = 1,
             maxExistingMmsId = 30,
             receivedAtMillis = 3010_000L,
             processedIds = emptySet()
@@ -186,8 +189,9 @@ class MmsParserTest {
     @Test
     fun selectMatchingCandidate_doesNotMatchOlderRowOrDifferentSender() {
         val candidates = listOf(
-            MmsInboxCandidate(id = 30, transactionId = "OLD_TR", contentLocation = null, dateSeconds = 3000, from = "+15551234567"),
-            MmsInboxCandidate(id = 31, transactionId = "OTHER_TR", contentLocation = null, dateSeconds = 3010, from = "+15559998888")
+            MmsInboxCandidate(id = 30, transactionId = "OLD_TR", contentLocation = null, dateSeconds = 3000, from = "+15551234567", subscriptionId = 1),
+            MmsInboxCandidate(id = 31, transactionId = "OTHER_TR", contentLocation = null, dateSeconds = 3010, from = "+15559998888", subscriptionId = 1),
+            MmsInboxCandidate(id = 32, transactionId = "BLANK_TR", contentLocation = null, dateSeconds = 3012, from = "", subscriptionId = 1)
         )
 
         val matched = MmsParser.selectMatchingCandidate(
@@ -195,6 +199,7 @@ class MmsParserTest {
             transactionId = "NOTIF_TR",
             contentLocation = "http://mms.example/xyz",
             expectedFrom = "+15551234567",
+            expectedSubscriptionId = 1,
             maxExistingMmsId = 30,
             receivedAtMillis = 3010_000L,
             processedIds = emptySet()
@@ -206,7 +211,7 @@ class MmsParserTest {
     @Test
     fun selectMatchingCandidate_skipsAlreadyProcessedIds() {
         val candidates = listOf(
-            MmsInboxCandidate(id = 40, transactionId = "T40", contentLocation = "http://mms.example/40", dateSeconds = 4000, from = "+15551234567")
+            MmsInboxCandidate(id = 40, transactionId = "T40", contentLocation = "http://mms.example/40", dateSeconds = 4000, from = "+15551234567", subscriptionId = 1)
         )
 
         val matched = MmsParser.selectMatchingCandidate(
@@ -214,12 +219,138 @@ class MmsParserTest {
             transactionId = "T40",
             contentLocation = "http://mms.example/40",
             expectedFrom = "+15551234567",
+            expectedSubscriptionId = 1,
             maxExistingMmsId = 39,
             receivedAtMillis = 4000_000L,
             processedIds = setOf(40L)
         )
 
         assertNull(matched)
+    }
+
+    @Test
+    fun selectMatchingCandidate_filtersBySubscriptionIdAcrossDualSims() {
+        val candidates = listOf(
+            MmsInboxCandidate(id = 51, transactionId = "SHARED_TR", contentLocation = "http://mms.sim2/1", dateSeconds = 5000, from = "+15551234567", subscriptionId = 2)
+        )
+
+        val wrongSim = MmsParser.selectMatchingCandidate(
+            candidates = candidates,
+            transactionId = "SHARED_TR",
+            contentLocation = "http://mms.sim1/1",
+            expectedFrom = "+15551234567",
+            expectedSubscriptionId = 1,
+            maxExistingMmsId = 50,
+            receivedAtMillis = 5000_000L,
+            processedIds = emptySet()
+        )
+        assertNull(wrongSim)
+
+        val unsetSubCandidates = listOf(
+            MmsInboxCandidate(id = 52, transactionId = "T52", contentLocation = null, dateSeconds = 5005, from = "+15551234567", subscriptionId = -1)
+        )
+        val matchedSingleSim = MmsParser.selectMatchingCandidate(
+            candidates = unsetSubCandidates,
+            transactionId = "T52",
+            contentLocation = "",
+            expectedFrom = "+15551234567",
+            expectedSubscriptionId = 1,
+            maxExistingMmsId = 50,
+            receivedAtMillis = 5005_000L,
+            processedIds = emptySet()
+        )
+        assertNotNull(matchedSingleSim)
+        assertEquals(52L, matchedSingleSim!!.id)
+    }
+
+    @Test
+    fun selectMatchingCandidate_requiresIdentifierMatchWhenExpectedSenderIsUnknown() {
+        val candidates = listOf(
+            MmsInboxCandidate(id = 61, transactionId = "UNRELATED_TR", contentLocation = "http://mms/other", dateSeconds = 6005, from = "+15559998888", subscriptionId = 1)
+        )
+
+        val noIdMatch = MmsParser.selectMatchingCandidate(
+            candidates = candidates,
+            transactionId = "NOTIF_TR",
+            contentLocation = "http://mms/mine",
+            expectedFrom = "",
+            expectedSubscriptionId = 1,
+            maxExistingMmsId = 60,
+            receivedAtMillis = 6005_000L,
+            processedIds = emptySet()
+        )
+        assertNull(noIdMatch)
+
+        val exactIdMatch = MmsParser.selectMatchingCandidate(
+            candidates = candidates,
+            transactionId = "UNRELATED_TR",
+            contentLocation = "http://mms/mine",
+            expectedFrom = "",
+            expectedSubscriptionId = 1,
+            maxExistingMmsId = 60,
+            receivedAtMillis = 6005_000L,
+            processedIds = emptySet()
+        )
+        assertNotNull(exactIdMatch)
+        assertEquals(61L, exactIdMatch!!.id)
+    }
+
+    @Test
+    fun extractContentAndAttachments_flagsRetryableReadErrorWithoutDroppingMessage() {
+        val parts = listOf(
+            MmsPartInput("text/plain", "Caption", null, 0, null, null, null, null, readFailed = false),
+            MmsPartInput("image/jpeg", null, null, 0, "photo.jpg", null, null, null, readFailed = true)
+        )
+
+        val result = MmsParser.extractContentAndAttachments(parts)
+
+        assertTrue(result.hasReadError)
+    }
+
+    @Test
+    fun buildUniqueWorkName_distinguishesSimSubscriptionAndContentLocation() {
+        val sim1 = MmsParser.buildUniqueWorkName("SIM1", 1, "T123", "http://mms.carrier1/1", 100L)
+        val sim2 = MmsParser.buildUniqueWorkName("SIM2", 2, "T123", "http://mms.carrier2/1", 100L)
+        val sameSimDiffLoc = MmsParser.buildUniqueWorkName("SIM1", 1, "T123", "http://mms.carrier1/2", 100L)
+        val sameAll = MmsParser.buildUniqueWorkName("SIM1", 1, "T123", "http://mms.carrier1/1", 999L)
+
+        assertFalse(sim1 == sim2)
+        assertFalse(sim1 == sameSimDiffLoc)
+        assertEquals(sim1, sameAll)
+    }
+
+    @Test
+    fun pendingMmsRecord_roundTripsAndPrunesExpiredRecords() {
+        val now = 10_000_000L
+        val fresh = PendingMmsRecord(
+            sim = "SIM1",
+            to = "+15550001111",
+            from = "+15552223333",
+            timestamp = "2026-12-13T12:00:00.000000000Z",
+            transactionId = "TR1",
+            contentLocation = "http://mms/1",
+            subscriptionId = 1,
+            maxExistingMmsId = 42L,
+            receivedAtMillis = now - 60_000L
+        )
+        val expired = fresh.copy(transactionId = "OLD", receivedAtMillis = now - Constants.PENDING_MMS_TTL_MS - 1L)
+
+        val serialized = PendingMmsRecord.serializeList(listOf(expired, fresh))
+        val parsed = PendingMmsRecord.deserializeList(serialized)
+        val active = PendingMmsRecord.pruneExpired(parsed, now)
+
+        assertEquals(listOf(fresh), active)
+    }
+
+    @Test
+    fun classifyReceiveStatusCode_distinguishesSuccessClientErrorAndRetryable() {
+        assertEquals(ReceiveResult.SUCCESS, HttpSmsApiService.classifyReceiveStatusCode(200))
+        assertEquals(ReceiveResult.SUCCESS, HttpSmsApiService.classifyReceiveStatusCode(201))
+        assertEquals(ReceiveResult.CLIENT_ERROR, HttpSmsApiService.classifyReceiveStatusCode(401))
+        assertEquals(ReceiveResult.CLIENT_ERROR, HttpSmsApiService.classifyReceiveStatusCode(402))
+        assertEquals(ReceiveResult.CLIENT_ERROR, HttpSmsApiService.classifyReceiveStatusCode(422))
+        assertEquals(ReceiveResult.RETRYABLE_ERROR, HttpSmsApiService.classifyReceiveStatusCode(500))
+        assertEquals(ReceiveResult.RETRYABLE_ERROR, HttpSmsApiService.classifyReceiveStatusCode(503))
     }
 
     @Test
@@ -272,13 +403,6 @@ class MmsParserTest {
     fun encrypter_roundTripsEmptyContentForPictureOnlyMms() {
         val encrypted = Encrypter.encrypt("secret-key", "")
         assertEquals("", Encrypter.decrypt("secret-key", encrypted))
-    }
-
-    @Test
-    fun buildUniqueWorkName_usesTransactionIdThenContentLocationThenTimestamp() {
-        assertEquals("mms_tr_T123", MmsParser.buildUniqueWorkName("T123", "http://mms/1", 100L))
-        assertTrue(MmsParser.buildUniqueWorkName("", "http://mms/1", 100L).startsWith("mms_cl_"))
-        assertEquals("mms_ts_100", MmsParser.buildUniqueWorkName("", "", 100L))
     }
 
     /**
