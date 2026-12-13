@@ -148,7 +148,9 @@ export default defineNuxtConfig({
 
   nitro: {
     prerender: {
-      routes: [],
+      // Both routes write index.html. Generate it from the homepage, not the SPA fallback.
+      routes: ['/'],
+      ignore: ['/index.html'],
       failOnError: false,
     },
   },
