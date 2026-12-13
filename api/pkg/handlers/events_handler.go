@@ -5,6 +5,7 @@ import (
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 
+	"github.com/NdoleStudio/httpsms/pkg/events"
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/stacktrace"
@@ -63,6 +64,8 @@ func (h *EventsHandler) Dispatch(c fiber.Ctx) error {
 		return h.responseForbidden(c)
 	}
 
+	h.setQueueTaskID(&request, c.Get("X-CloudTasks-TaskName"))
+
 	ctxLogger.Info(fmt.Sprintf("handling [%s] event with ID [%s]", request.Type(), request.ID()))
 	err := h.service.DispatchSync(ctx, request)
 	if err != nil {
@@ -71,4 +74,12 @@ func (h *EventsHandler) Dispatch(c fiber.Ctx) error {
 	}
 
 	return h.responseNoContent(c, "event dispatched successfully")
+}
+
+func (h *EventsHandler) setQueueTaskID(event *cloudevents.Event, taskName string) {
+	if taskName == "" {
+		event.SetExtension(events.ExtensionQueueTaskID, nil)
+		return
+	}
+	event.SetExtension(events.ExtensionQueueTaskID, fmt.Sprintf("%s/tasks/%s", h.queueConfig.Name, taskName))
 }

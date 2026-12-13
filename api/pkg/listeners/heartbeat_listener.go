@@ -35,9 +35,12 @@ func NewHeartbeatListener(
 	return l, map[string]events.EventListener{
 		events.EventTypePhoneUpdated:          l.onPhoneUpdated,
 		events.EventTypePhoneDeleted:          l.onPhoneDeleted,
-		events.EventTypePhoneHeartbeatCheck:   l.onPhoneHeartbeatCheck,
 		events.EventTypePhoneHeartbeatOffline: l.onPhoneHeartbeatOffline,
 		events.UserAccountDeleted:             l.onUserAccountDeleted,
+		events.EventTypePhoneHeartbeatCheck: func(ctx context.Context, event cloudevents.Event) error {
+			queueTaskID, _ := event.Extensions()[events.ExtensionQueueTaskID].(string)
+			return l.onPhoneHeartbeatCheck(ctx, event, queueTaskID)
+		},
 	}
 }
 
@@ -83,7 +86,7 @@ func (listener *HeartbeatListener) onPhoneDeleted(ctx context.Context, event clo
 }
 
 // onPhoneHeartbeatCheck handles the events.EventTypePhoneHeartbeatCheck event
-func (listener *HeartbeatListener) onPhoneHeartbeatCheck(ctx context.Context, event cloudevents.Event) error {
+func (listener *HeartbeatListener) onPhoneHeartbeatCheck(ctx context.Context, event cloudevents.Event, queueTaskID string) error {
 	ctx, span := listener.tracer.Start(ctx)
 	defer span.End()
 
@@ -98,6 +101,7 @@ func (listener *HeartbeatListener) onPhoneHeartbeatCheck(ctx context.Context, ev
 		MonitorID: payload.MonitorID,
 		UserID:    payload.UserID,
 		Source:    event.Source(),
+		QueueID:   queueTaskID,
 	}
 
 	if err := listener.service.Monitor(ctx, monitorParams); err != nil {
