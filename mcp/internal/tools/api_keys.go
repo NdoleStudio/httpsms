@@ -168,7 +168,7 @@ func newRotateUserAPIKeyHandler(keys *auth.KeySet, api httpsms.Client, apiTokenT
 				return nil, nil, err
 			}
 			elicitation := rotateConfirmationElicitParams()
-			if req.ProtocolVersion() == "2025-11-25" {
+			if version := req.ProtocolVersion(); version != "" && version < "2026-07-28" {
 				// Stateless legacy clients cannot receive server-initiated elicitation.
 				return nil, &RotateUserAPIKeyOutput{
 					ConfirmationHandle: handle,

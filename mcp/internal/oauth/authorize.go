@@ -238,14 +238,7 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	retryAfter, err := s.store.AdmitAuthorization(r.Context())
-	if err != nil {
-		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authorization temporarily unavailable")
-		return
-	}
-	if retryAfter > 0 {
-		seconds := (retryAfter + time.Second - 1) / time.Second
-		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many authorization requests")
+	if !grantBudgetAvailable(w, retryAfter, err) {
 		return
 	}
 
@@ -584,6 +577,20 @@ func (s *Server) redirectError(w http.ResponseWriter, r *http.Request, redirectU
 		"iss":               s.config.Issuer,
 	})
 	s.redirect(w, r, target)
+}
+
+func grantBudgetAvailable(w http.ResponseWriter, retryAfter time.Duration, err error) bool {
+	if err != nil {
+		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "OAuth service temporarily unavailable")
+		return false
+	}
+	if retryAfter > 0 {
+		seconds := (retryAfter + time.Second - 1) / time.Second
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many requests; retry later")
+		return false
+	}
+	return true
 }
 
 // parseFormRequest enforces the form-encoding contract shared by POST

@@ -231,12 +231,12 @@ func New(cfg config.Config, deps Dependencies) (http.Handler, error) {
 	// per-"client-IP" budget would bound nothing. The budget is global
 	// and fails closed (see oauth.RedisRegistrationLimiter).
 	registrationLimiter := oauth.NewRedisRegistrationLimiter(deps.RedisClient, oauth.DefaultRegistrationsPerMinute)
-	mux.Handle("POST "+registerPath, oauth.NewRegistrationHandler(deps.OAuthStore, registrationLimiter))
+	mux.Handle(registerPath, withBrowserPOST(oauth.NewRegistrationHandler(deps.OAuthStore, registrationLimiter)))
 	mux.HandleFunc("GET "+authorizePath, deps.OAuthServer.HandleAuthorize)
 	mux.HandleFunc("POST "+firebaseCompletePath, deps.OAuthServer.HandleFirebaseComplete)
-	mux.HandleFunc("POST "+tokenPath, deps.OAuthServer.HandleToken)
+	mux.Handle(tokenPath, withBrowserPOST(http.HandlerFunc(deps.OAuthServer.HandleToken)))
 
-	mux.Handle(mcpPath, withNoStore(protectedMCPHandler(deps)))
+	mux.Handle(mcpPath, withNoStore(withBrowserPOST(protectedMCPHandler(deps))))
 
 	return withBaseMiddleware(deps.Logger, cfg.Environment == config.EnvironmentProduction, mux), nil
 }
@@ -682,6 +682,27 @@ func (w *statusCapturingWriter) Flush() {
 	}
 	//nolint:errcheck // flushing is best-effort, matching the MCP SDK.
 	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Only endpoints authenticated by explicitly supplied OAuth grants or bearer
+// headers use this policy. Never apply it to browser login or consent.
+func withBrowserPOST(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, Retry-After, MCP-Protocol-Version, MCP-Session-Id, X-Request-Id")
+		switch r.Method {
+		case http.MethodOptions:
+			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id, MCP-Method, MCP-Name")
+			w.Header().Set("Access-Control-Max-Age", publicCORSMaxAgeSeconds)
+			w.WriteHeader(http.StatusNoContent)
+		case http.MethodPost:
+			next.ServeHTTP(w, r)
+		default:
+			w.Header().Set("Allow", "POST, OPTIONS")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
 }
 
 // withPublicCORS wraps next with a permissive but non-credentialed CORS
