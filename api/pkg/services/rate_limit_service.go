@@ -14,6 +14,7 @@ import (
 
 const (
 	rateLimitKeyPrefix    = "user_rate_limit:hourly:"
+	minHourlyAPIBudget    = 1000
 	rateLimitWindow       = time.Hour
 	rateLimitRedisTimeout = time.Second
 )
@@ -52,7 +53,7 @@ func (service *RateLimitService) Allow(ctx context.Context, userID entities.User
 	ctx, cancel := context.WithTimeout(ctx, rateLimitRedisTimeout)
 	defer cancel()
 	result, err := service.client.Eval(ctx, rateLimitAllowScript, []string{rateLimitKeyPrefix + string(userID)},
-		plan.Limit(), cost, rateLimitWindow.Milliseconds()).Int64Slice()
+		max(minHourlyAPIBudget, plan.Limit()), cost, rateLimitWindow.Milliseconds()).Int64Slice()
 	if err != nil {
 		return true, 0, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot check hourly rate limit for user [%s]", userID))
 	}

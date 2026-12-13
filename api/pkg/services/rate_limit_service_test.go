@@ -30,8 +30,8 @@ func newTestRateLimitService(t *testing.T, server *miniredis.Miniredis) *RateLim
 func TestRateLimitService_FreeHourlyBudget(t *testing.T) {
 	server := miniredis.RunT(t)
 	service := newTestRateLimitService(t, server)
-	for range 200 {
-		allowed, retryAfter, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 1)
+	for range 5 {
+		allowed, retryAfter, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 200)
 		require.NoError(t, err)
 		require.True(t, allowed)
 		require.Zero(t, retryAfter)
@@ -44,7 +44,7 @@ func TestRateLimitService_FreeHourlyBudget(t *testing.T) {
 	}
 	count, err := server.Get("user_rate_limit:hourly:user")
 	require.NoError(t, err)
-	assert.Equal(t, "200", count)
+	assert.Equal(t, "1000", count)
 }
 
 func TestRateLimitService_WeightedDenialDoesNotSpendRemainingBudget(t *testing.T) {
@@ -55,10 +55,10 @@ func TestRateLimitService_WeightedDenialDoesNotSpendRemainingBudget(t *testing.T
 		allowed bool
 		total   string
 	}{
-		{190, true, "190"},
-		{11, false, "190"},
-		{10, true, "200"},
-		{1, false, "200"},
+		{990, true, "990"},
+		{11, false, "990"},
+		{10, true, "1000"},
+		{1, false, "1000"},
 	} {
 		allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, test.cost)
 		require.NoError(t, err)
@@ -72,12 +72,12 @@ func TestRateLimitService_WeightedDenialDoesNotSpendRemainingBudget(t *testing.T
 func TestRateLimitService_FirstDeniedRequestDoesNotStartWindow(t *testing.T) {
 	server := miniredis.RunT(t)
 	service := newTestRateLimitService(t, server)
-	allowed, retryAfter, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 201)
+	allowed, retryAfter, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 1001)
 	require.NoError(t, err)
 	assert.False(t, allowed)
 	assert.Zero(t, retryAfter)
 	assert.False(t, server.Exists("user_rate_limit:hourly:user"))
-	allowed, _, err = service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 200)
+	allowed, _, err = service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 1000)
 	require.NoError(t, err)
 	assert.True(t, allowed)
 	assert.Equal(t, time.Hour, server.TTL("user_rate_limit:hourly:user"))
@@ -92,7 +92,7 @@ func TestRateLimitService_ConcurrentInstancesNeverOversubscribe(t *testing.T) {
 		service := newTestRateLimitService(t, server)
 		workers.Go(func() {
 			for range 100 {
-				allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 1)
+				allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 5)
 				if err != nil {
 					failures <- err
 				} else if allowed {
@@ -109,13 +109,13 @@ func TestRateLimitService_ConcurrentInstancesNeverOversubscribe(t *testing.T) {
 	assert.Equal(t, int64(200), admitted.Load())
 	count, err := server.Get("user_rate_limit:hourly:user")
 	require.NoError(t, err)
-	assert.Equal(t, "200", count)
+	assert.Equal(t, "1000", count)
 }
 
 func TestRateLimitService_RestartSeesSharedBudget(t *testing.T) {
 	server := miniredis.RunT(t)
 	first := newTestRateLimitService(t, server)
-	allowed, _, err := first.Allow(context.Background(), "user", entities.SubscriptionNameFree, 199)
+	allowed, _, err := first.Allow(context.Background(), "user", entities.SubscriptionNameFree, 999)
 	require.NoError(t, err)
 	require.True(t, allowed)
 	second := newTestRateLimitService(t, server)
@@ -130,7 +130,7 @@ func TestRateLimitService_RestartSeesSharedBudget(t *testing.T) {
 func TestRateLimitService_AdmitsAndDenialsNeverExtendWindow(t *testing.T) {
 	server := miniredis.RunT(t)
 	service := newTestRateLimitService(t, server)
-	allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 100)
+	allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 900)
 	require.NoError(t, err)
 	require.True(t, allowed)
 	server.FastForward(30*time.Minute + 500*time.Millisecond)
@@ -148,7 +148,7 @@ func TestRateLimitService_AdmitsAndDenialsNeverExtendWindow(t *testing.T) {
 func TestRateLimitService_WindowResetsAfterExactlyOneHour(t *testing.T) {
 	server := miniredis.RunT(t)
 	service := newTestRateLimitService(t, server)
-	allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 200)
+	allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 1000)
 	require.NoError(t, err)
 	require.True(t, allowed)
 	server.FastForward(3599 * time.Second)
@@ -157,7 +157,7 @@ func TestRateLimitService_WindowResetsAfterExactlyOneHour(t *testing.T) {
 	assert.False(t, allowed)
 	assert.Equal(t, time.Second, retryAfter)
 	server.FastForward(time.Second)
-	allowed, _, err = service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 200)
+	allowed, _, err = service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 1000)
 	require.NoError(t, err)
 	assert.True(t, allowed)
 	assert.Equal(t, time.Hour, server.TTL("user_rate_limit:hourly:user"))
@@ -168,7 +168,8 @@ func TestRateLimitService_SubscriptionHourlyBudgets(t *testing.T) {
 		plan  entities.SubscriptionName
 		limit int
 	}{
-		{entities.SubscriptionNameFree, 200},
+		{"", 1000},
+		{entities.SubscriptionNameFree, 1000},
 		{entities.SubscriptionNameProMonthly, 5000},
 		{entities.SubscriptionNameProYearly, 5000},
 		{entities.SubscriptionNameProLifetime, 5000},
@@ -293,7 +294,7 @@ func TestRateLimitService_OneRedisOperationPreservesTraceCorrelation(t *testing.
 func TestRateLimitService_InvalidCostCannotReduceUsage(t *testing.T) {
 	server := miniredis.RunT(t)
 	service := newTestRateLimitService(t, server)
-	allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 200)
+	allowed, _, err := service.Allow(context.Background(), "user", entities.SubscriptionNameFree, 1000)
 	require.NoError(t, err)
 	require.True(t, allowed)
 	for _, cost := range []int{0, -1} {
@@ -310,7 +311,7 @@ func TestRateLimitService_UserBudgetsAreIndependent(t *testing.T) {
 	server := miniredis.RunT(t)
 	service := newTestRateLimitService(t, server)
 	for _, user := range []entities.UserID{"first", "second"} {
-		allowed, _, err := service.Allow(context.Background(), user, entities.SubscriptionNameFree, 200)
+		allowed, _, err := service.Allow(context.Background(), user, entities.SubscriptionNameFree, 1000)
 		require.NoError(t, err)
 		assert.True(t, allowed)
 	}

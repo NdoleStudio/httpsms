@@ -161,6 +161,10 @@ func TestRateLimitMiddleware_HourlyEnforcementAcrossRequests(t *testing.T) {
 		path   string
 		status int
 	}{
+		{"/v1/messages/search?limit=200", http.StatusOK},
+		{"/v1/messages/search?limit=200", http.StatusOK},
+		{"/v1/messages/search?limit=200", http.StatusOK},
+		{"/v1/messages/search?limit=200", http.StatusOK},
 		{"/v1/messages/search?limit=199", http.StatusOK},
 		{"/v1/messages/search?limit=2", http.StatusTooManyRequests},
 		{"/v1/messages/search?limit=1", http.StatusOK},
