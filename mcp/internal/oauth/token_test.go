@@ -28,7 +28,7 @@ func issueTestAuthorizationCode(t *testing.T, server *Server, verifier string, s
 		scopes = []string{"phones:read", "messages:send"}
 	}
 
-	extra := url.Values{"code_challenge": {pkceChallengeFor(verifier)}}
+	extra := url.Values{"code_challenge": {pkceChallengeFor(testVerifier(verifier))}}
 	extra.Set("scope", strings.Join(scopes, " "))
 	transactionID := startAuthorization(t, server, extra)
 
@@ -57,10 +57,18 @@ func authorizationCodeGrantValues(code, verifier string) url.Values {
 	return url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
-		"code_verifier": {verifier},
+		"code_verifier": {testVerifier(verifier)},
 		"client_id":     {testClientID},
 		"redirect_uri":  {testRedirect},
 		"resource":      {testResource},
+	}
+}
+
+func testVerifier(label string) string { return label + strings.Repeat("-", 43) }
+
+func TestPKCERejectsMalformedVerifierEvenWhenHashMatches(t *testing.T) {
+	for _, invalid := range []string{"short", strings.Repeat("x", 129), strings.Repeat("a", 42) + "+"} {
+		assert.False(t, verifyPKCE(pkceChallengeFor(invalid), "S256", invalid))
 	}
 }
 
@@ -486,6 +494,37 @@ func TestTokenEndpointRefreshAllowsScopeNarrowing(t *testing.T) {
 	})
 	require.Equal(t, http.StatusOK, response.Code)
 	assert.Equal(t, "phones:read", decodeTokenResponse(t, response).Scope)
+	next := postToken(t, server, url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {decodeTokenResponse(t, response).RefreshToken},
+		"client_id": {testClientID}, "scope": {"messages:send"},
+	})
+	require.Equal(t, http.StatusOK, next.Code, "a narrow access token must not narrow the underlying refresh grant")
+	assert.Equal(t, "messages:send", decodeTokenResponse(t, next).Scope)
+}
+
+func TestRefreshCannotTransferGrantToAnotherResource(t *testing.T) {
+	store := newClientsTestStore(t)
+	server := newTestOAuthServer(t, store, approvingVerifier())
+	require.NoError(t, store.PutRefreshToken(context.Background(), RefreshGrant{
+		Token: "old", UserID: testFirebaseID, ClientID: testClientID, Scopes: []string{"phones:read"},
+		Resource: "https://previous.example/mcp", FamilyID: "previous",
+	}, time.Hour))
+	rec := postToken(t, server, url.Values{"grant_type": {"refresh_token"}, "client_id": {testClientID}, "refresh_token": {"old"}})
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "invalid_target", decodeOAuthError(t, rec).Error)
+}
+
+func TestCodeOnlyClientDoesNotGetRefreshToken(t *testing.T) {
+	store := newClientsTestStore(t)
+	client := validTestClient(testClientID, []string{testRedirect})
+	client.GrantTypes = []string{"authorization_code"}
+	require.NoError(t, store.PutDynamicClient(context.Background(), client, time.Hour))
+	server := newTestOAuthServer(t, store, approvingVerifier())
+	code := issueTestAuthorizationCode(t, server, "verifier", nil)
+	rec := postToken(t, server, authorizationCodeGrantValues(code, "verifier"))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.NotEmpty(t, decodeTokenResponse(t, rec).AccessToken)
+	assert.NotContains(t, rec.Body.String(), `"refresh_token"`)
 }
 
 // TestTokenEndpointRefreshRejectsScopeExpansion asserts a refresh request

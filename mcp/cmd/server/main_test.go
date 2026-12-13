@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +51,10 @@ func setTestEnv(t *testing.T, mr *miniredis.Miniredis) {
 	for key, value := range env {
 		t.Setenv(key, value)
 	}
-	_ = os.Unsetenv("MCP_SIGNING_PRIVATE_KEY_FILE")
+	t.Setenv("MCP_SIGNING_PRIVATE_KEY_FILE", "")
+	for _, key := range []string{"AXIOM_TOKEN", "AXIOM_DATASET_EVENTS", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"} {
+		t.Setenv(key, "")
+	}
 }
 
 // TestBuildAssemblesAWorkingHandler is this package's local smoke test
@@ -108,13 +110,14 @@ func TestBuildAssemblesAWorkingHandler(t *testing.T) {
 func TestBuildFailsFastOnInvalidConfiguration(t *testing.T) {
 	mr := miniredis.RunT(t)
 	setTestEnv(t, mr)
-	t.Setenv("REDIS_URL", "not-a-valid-redis-url")
+	t.Setenv("REDIS_URL", "redis://user:must-not-log@host:invalid/")
 
 	cfg, err := config.Load()
 	require.NoError(t, err)
 
 	handler, shutdown, err := build(context.Background(), cfg, "test")
 	require.Error(t, err)
+	require.NotContains(t, err.Error(), "must-not-log")
 	require.Nil(t, handler)
 	require.Nil(t, shutdown)
 }

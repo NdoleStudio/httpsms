@@ -245,12 +245,16 @@ func (cache *firebaseCertCache) key(ctx context.Context, kid string) (*rsa.Publi
 	}
 
 	if err := cache.refreshOnce(ctx); err != nil {
-		// A rate-limited refresh must not invalidate a key we already
-		// hold: serving the (stale but still published) cached key is
-		// strictly better than failing a legitimate login because the
-		// cache TTL elapsed moments after the last fetch attempt.
-		if errors.Is(err, errFirebaseCertsRefreshThrottled) && ok {
-			return key, nil
+		if errors.Is(err, errFirebaseCertsRefreshThrottled) {
+			// A concurrent fetch might have finished after our first lookup.
+			// Recheck its result, never the stale pre-refresh snapshot.
+			cache.mu.Lock()
+			current, found := cache.keys[kid]
+			fresh := time.Since(cache.fetchedAt) < cache.cacheTTL
+			cache.mu.Unlock()
+			if fresh && found {
+				return current, nil
+			}
 		}
 		return nil, fmt.Errorf("auth: cannot refresh Firebase certificates: %w", err)
 	}

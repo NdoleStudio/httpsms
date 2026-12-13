@@ -8,9 +8,6 @@ and calls the httpSMS API (`api.httpsms.com`) on the user's behalf. It does
 not access the httpSMS database directly and never stores a user's primary
 API key or Firebase refresh token.
 
-See `docs/superpowers/specs/2026-09-03-httpsms-mcp-server-design.md` at the
-repository root for the full design.
-
 ## Environment variables
 
 `internal/config.Load()` reads all configuration from the environment and
@@ -50,7 +47,7 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | `SEND_TOOLS_PER_MINUTE` | `30` | Per-user rate limit for `send_sms`. |
 | `KEY_CREATES_PER_HOUR` | `10` | Per-user rate limit for `create_phone_api_key`. |
 | `KEY_ROTATIONS_PER_HOUR` | `3` | Per-user rate limit for `rotate_user_api_key`. |
-| `AXIOM_TOKEN` | unset | Axiom ingest token. When set with `AXIOM_DATASET_EVENTS`, structured logs and OpenTelemetry traces are sent to Axiom as well as stdout. Cloud Build maps this from the `axiom-token` Secret Manager secret. |
+| `AXIOM_TOKEN` | unset | With `AXIOM_DATASET_EVENTS`, exports logs and traces to Axiom; logs still go to stdout. Cloud Build binds the `axiom-token` secret. |
 | `AXIOM_DATASET_EVENTS` | unset | Axiom dataset for logs and traces. Configure this directly on the MCP Cloud Run service; deploys preserve it with `--update-env-vars`. |
 | `AXIOM_OTLP_ENDPOINT` | `us-east-1.aws.edge.axiom.co` | Override the Axiom OTLP/HTTP endpoint, for example for another Axiom region. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | unset | Standard OpenTelemetry trace-export destination. When either is set it takes precedence over the Axiom trace exporter; all standard OTLP/HTTP headers and TLS variables remain supported. |
@@ -71,8 +68,9 @@ Required variables must be exported first, e.g. via a local (not committed)
 throwaway signing key:
 
 ```bash
-mkdir -p .local && openssl genrsa -out .local/mcp-signing-key.pem 2048  # .local/ is gitignored; never commit
-export MCP_SIGNING_PRIVATE_KEY_FILE=.local/mcp-signing-key.pem
+install -d -m 700 "$HOME/.config/httpsms-mcp"
+export MCP_SIGNING_PRIVATE_KEY_FILE="$HOME/.config/httpsms-mcp/local-key.pem"
+(umask 077; openssl genrsa -out "$MCP_SIGNING_PRIVATE_KEY_FILE" 2048)
 export MCP_SIGNING_KEY_ID=local-dev-1
 ```
 
@@ -86,6 +84,9 @@ cd mcp
 go test -race ./...
 go build ./cmd/server
 ```
+
+Set `CHROME_BIN` to a local Chromium executable to also exercise the OAuth
+consent callback across two origins with browser CSP enforcement.
 
 The unit suite is hermetic: Redis is faked with `miniredis`, and every HTTP
 dependency (the httpSMS API, Firebase certificates, Client ID Metadata
@@ -103,13 +104,19 @@ test therefore blocks the deploy.
 
 | Path | Purpose |
 | --- | --- |
-| `GET /healthz`, `GET /health` | Unauthenticated liveness/readiness check used by Cloud Run. Reports process readiness only; it does not probe Redis or the API, by design (see design doc, "Rate Limiting and Reliability"). |
+| `GET /healthz`, `GET /health` | Unauthenticated process health. It does not probe Redis or the API. |
 | `POST /mcp` | The MCP Streamable HTTP endpoint. Requires a valid MCP access token. |
 | `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/mcp` | OAuth protected-resource metadata. |
 | `GET /.well-known/oauth-authorization-server` | OAuth authorization-server metadata. |
 | `GET /.well-known/jwks.json` | This service's public signing key(s), consumed by MCP clients and by the httpSMS API's delegated-auth middleware. |
 | `POST /oauth/register` | Legacy Dynamic Client Registration (compatibility only; Client ID Metadata Documents are preferred). |
 | `GET /oauth/authorize`, `POST /oauth/firebase/complete`, `POST /oauth/token` | OAuth authorization-code + PKCE flow. |
+
+Authorization starts are limited across instances to 120 per minute and a
+16 KiB query string. A full budget returns `429` with `Retry-After`; Redis
+unavailability returns `503` without creating a transaction. The browser
+posts consent and the Firebase ID token only to this origin. The completion
+page then navigates to the registered callback with the code or error.
 
 Cloud Run supplies the listen port through `PORT`; the container's `EXPOSE
 8080` documents the default used both locally and by Cloud Build's
@@ -264,11 +271,10 @@ set (in `api`'s own deployment, not here):
 | `MCP_AUTH_AUDIENCE` | This service's `API_AUDIENCE` (defaults to `HTTPSMS_API_URL`). |
 | `MCP_AUTH_JWKS_URL` | `https://mcp.httpsms.com/.well-known/jwks.json`. |
 
-The API's JWKS cache (`api/pkg/auth/mcp_jwks.go`) refreshes automatically,
-at most once per request, whenever it sees a `kid` it doesn't already have
-cached, and otherwise every 15 minutes. **No manual API restart or cache
-flush is required after this service rotates its signing key** — the API
-self-heals on the next delegated request that carries the new `kid`.
+The API's JWKS cache (`api/pkg/auth/mcp_jwks.go`) refreshes on demand for
+an unknown `kid` or after a 15-minute TTL. Fetches are limited to one per
+minute per instance, so an initial request after rotation may fail even
+when the correct key is published. No API restart is required.
 
 ## Signing-key rotation
 
@@ -282,10 +288,13 @@ JWKS. Rotation therefore works like this, in order:
    Secret Manager with the new values (add new versions; do not delete the
    old versions until the rollout below is confirmed healthy, so you can roll
    back).
-3. Redeploy this service (`gcloud builds submit --config=mcp/cloudbuild.yaml
-   .`, or `gcloud run services update http-sms-mcp
-   --update-secrets=...:latest`). The new revision immediately signs with,
-   and publishes, only the new key.
+3. Set `_SIGNING_KEY_VERSION` and `_SIGNING_KID_VERSION` together to the
+   matching numeric Secret Manager versions in the build configuration used
+   for **every** subsequent deploy (including manual builds; defaults start
+   at `1`). Redeploy with the Cloud Build command above. Do not bind the
+   signing pair to `latest`: Cloud Run resolves secret environment values at
+   instance startup, not once per revision. Avoid traffic splitting between
+   revisions using different signing keys.
 4. Confirm `/.well-known/jwks.json` now serves the new `kid` and that the API
    picks it up (its cache self-heals; see above). Watch API logs for
    delegated-auth failures during the rollout window.
@@ -306,13 +315,13 @@ Rotate on a schedule and immediately, out of band, if the private key or its
 
 ## Redis constraint: standalone only
 
-`REDIS_URL` **must** point at a standalone Redis instance (e.g. Memorystore
-Basic tier, or a single `redis-server`) — never a Redis Cluster or Ring
-endpoint. `internal/oauth.NewRedisStore` **panics at startup** if given a
-cluster/ring client, because refresh-token rotation runs a Lua script that
-touches multiple related keys and cannot execute across cluster hash slots.
-This is enforced in code, not just documentation, so a misconfigured cluster
-URL fails fast at boot instead of silently corrupting refresh-token state.
+`REDIS_URL` must point at standalone Redis **6.2 or newer** (`GETDEL` and
+Lua scripting are required). A sharded Redis Cluster cannot execute the
+multi-key token scripts. Startup constructs a standalone client; it does
+not probe the actual server version or topology. For a private Memorystore
+address, configure Cloud Run Direct VPC egress or a Serverless VPC Access
+connector and firewall access to Redis. Check connectivity independently of
+`/healthz` before sending traffic.
 
 ## Removing `2025-11-25` compatibility
 
@@ -336,7 +345,7 @@ environment variable that disables `2025-11-25` today.
 Deploy:
 
 ```bash
-gcloud builds submit --config=mcp/cloudbuild.yaml .
+gcloud builds submit --config=mcp/cloudbuild.yaml --substitutions="SHORT_SHA=$(git rev-parse --short HEAD)" .
 ```
 
 Each deploy publishes both `:$SHORT_SHA` and `:latest` image tags. To roll
@@ -356,9 +365,10 @@ gcloud run services update-traffic http-sms-mcp \
   --region=us-east1 --to-revisions=<previous-revision-name>=100
 ```
 
-Prefer `update-traffic` for a fast rollback (no rebuild, seconds) and the
-`--image=<previous-sha>` redeploy when you also need to restore a previous
-secret binding.
+Prefer `update-traffic` to restore the prior revision and its pinned signing
+key bindings. Redeploying only an older image retains the current service
+configuration; explicitly supply the prior numeric key and `kid` versions
+if you need to restore those bindings too.
 
 ## Secrets and redaction
 
@@ -366,7 +376,7 @@ secret binding.
   into `cloudbuild.yaml`, `Dockerfile`, or any other tracked file (enforced
   by `mcp/.dockerignore` for image layers; enforce it for source control with
   your usual pre-commit/secret-scanning tooling).
-- Secrets are injected only via Cloud Run `--set-secrets` from Google Secret
+- Secrets are injected only via Cloud Run `--update-secrets` from Google Secret
   Manager, per the [Cloud Build invocation](#cloud-build-invocation) table.
 - The following must never appear in logs, traces, metrics, or error
   messages: MCP and downstream bearer tokens, Firebase ID tokens,

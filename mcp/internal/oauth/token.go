@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,7 +29,7 @@ type tokenResponse struct {
 	AccessToken  string `json:"access_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int64  `json:"expires_in"`
-	RefreshToken string `json:"refresh_token"`
+	RefreshToken string `json:"refresh_token,omitempty"`
 	Scope        string `json:"scope"`
 }
 
@@ -105,7 +106,7 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if record.ClientID != clientID || record.RedirectURI != redirectURI || record.Resource != resource {
+	if record.ClientID != clientID || record.RedirectURI != redirectURI || record.Resource != resource || resource != s.config.Resource {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the authorization code does not match the supplied client_id, redirect_uri, or resource")
 		return
 	}
@@ -116,7 +117,11 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 	}
 
 	principal := auth.Principal{UserID: record.UserID, Email: record.Email}
-	s.issueTokens(w, r.Context(), principal, record.ClientID, record.Scopes, record.Resource, "", "")
+	var refreshScopes []string
+	if record.AllowRefresh {
+		refreshScopes = record.Scopes
+	}
+	s.issueTokens(w, r.Context(), principal, record.ClientID, record.Scopes, refreshScopes, record.Resource, "", "")
 }
 
 // handleRefreshTokenGrant rotates refreshToken for a new access/refresh
@@ -156,7 +161,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	}
 
 	resource := grant.Resource
-	if requested := r.PostFormValue("resource"); requested != "" && requested != grant.Resource {
+	if requested := r.PostFormValue("resource"); resource != s.config.Resource || (requested != "" && requested != grant.Resource) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource does not match the original grant")
 		return
 	}
@@ -172,7 +177,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	}
 
 	principal := auth.Principal{UserID: grant.UserID, Email: grant.Email}
-	s.issueTokens(w, r.Context(), principal, grant.ClientID, scopes, resource, refreshToken, grant.FamilyID)
+	s.issueTokens(w, r.Context(), principal, grant.ClientID, scopes, grant.Scopes, resource, refreshToken, grant.FamilyID)
 }
 
 // issueTokens mints an MCP access token for principal/clientID/scopes and
@@ -180,13 +185,23 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 // (rotateOldToken != "") an opaque refresh token, then writes the RFC
 // 6749-shaped success response. familyID is reused across rotations of
 // the same refresh-token lineage and is freshly generated on first issue.
-func (s *Server) issueTokens(w http.ResponseWriter, ctx context.Context, principal auth.Principal, clientID string, scopes []string, resource string, rotateOldToken string, familyID string) {
+func (s *Server) issueTokens(w http.ResponseWriter, ctx context.Context, principal auth.Principal, clientID string, scopes, refreshScopes []string, resource string, rotateOldToken string, familyID string) {
 	accessToken, err := s.keys.SignMCPAccessToken(principal, clientID, scopes, s.config.AccessTokenTTL)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "cannot mint an access token")
 		return
 	}
 
+	response := tokenResponse{
+		AccessToken: accessToken,
+		TokenType:   "Bearer",
+		ExpiresIn:   int64(s.config.AccessTokenTTL.Seconds()),
+		Scope:       strings.Join(scopes, " "),
+	}
+	if len(refreshScopes) == 0 {
+		writeJSON(w, http.StatusOK, response)
+		return
+	}
 	newRefreshToken, err := newRandomToken(refreshTokenBytes)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "cannot issue a refresh token")
@@ -206,7 +221,7 @@ func (s *Server) issueTokens(w http.ResponseWriter, ctx context.Context, princip
 		UserID:    principal.UserID,
 		Email:     principal.Email,
 		ClientID:  clientID,
-		Scopes:    scopes,
+		Scopes:    refreshScopes,
 		Resource:  resource,
 		FamilyID:  familyID,
 		CreatedAt: time.Now().UTC(),
@@ -235,13 +250,8 @@ func (s *Server) issueTokens(w http.ResponseWriter, ctx context.Context, princip
 		return
 	}
 
-	writeJSON(w, http.StatusOK, tokenResponse{
-		AccessToken:  accessToken,
-		TokenType:    "Bearer",
-		ExpiresIn:    int64(s.config.AccessTokenTTL.Seconds()),
-		RefreshToken: newRefreshToken,
-		Scope:        strings.Join(scopes, " "),
-	})
+	response.RefreshToken = newRefreshToken
+	writeJSON(w, http.StatusOK, response)
 }
 
 // revokeReusedRefreshTokenFamily is called when a presented refresh token
@@ -265,11 +275,13 @@ func (s *Server) revokeReusedRefreshTokenFamily(w http.ResponseWriter, ctx conte
 	writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the refresh token is invalid, expired, or already used")
 }
 
+var verifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
+
 // verifyPKCE reports whether verifier is the correct RFC 7636 S256 PKCE
 // code verifier for challenge. Only the "S256" method is supported; any
 // other (or missing) method fails closed.
 func verifyPKCE(challenge, method, verifier string) bool {
-	if method != "S256" || challenge == "" || verifier == "" {
+	if method != "S256" || challenge == "" || !verifierPattern.MatchString(verifier) {
 		return false
 	}
 

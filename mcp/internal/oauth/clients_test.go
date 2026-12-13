@@ -116,6 +116,26 @@ func TestClientResolverRejectsPrivateDNSResult(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnsafeClientMetadataURL)
 }
 
+func TestClientResolverDeadlineIncludesDNS(t *testing.T) {
+	resolver := NewClientResolver(&http.Client{Timeout: time.Second}, nil)
+	resolver.lookupIP = func(ctx context.Context, _ string) ([]net.IP, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > time.Second {
+			t.Error("DNS resolution must be within the configured outbound timeout")
+		}
+		return nil, context.DeadlineExceeded
+	}
+	_, err := resolver.Resolve(context.Background(), "https://client.example/client.json")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestMetadataUsesPublicCodeFlowDefaults(t *testing.T) {
+	client, err := parseClientDocument([]byte(`{"client_name":"Desktop","redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"authorization_code"}, client.GrantTypes)
+	assert.Equal(t, []string{"code"}, client.ResponseTypes)
+}
+
 func TestClientResolverRejectsLinkLocalDNSResult(t *testing.T) {
 	resolver := NewClientResolver(http.DefaultClient, newClientsTestStore(t))
 	resolver.lookupIP = func(context.Context, string) ([]net.IP, error) {
@@ -124,6 +144,17 @@ func TestClientResolverRejectsLinkLocalDNSResult(t *testing.T) {
 
 	_, err := resolver.Resolve(context.Background(), "https://link-local.example/client.json")
 	require.ErrorIs(t, err, ErrUnsafeClientMetadataURL)
+}
+
+func TestOnlyNativeLoopbackPortMayVary(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "[::1]"} {
+		uris := []string{"http://" + host + "/callback"}
+		assert.True(t, registeredRedirect(uris, "http://"+host+":53742/callback"))
+		assert.False(t, registeredRedirect(uris, "http://"+host+":53742/other"))
+		assert.False(t, registeredRedirect(uris, "http://"+host+":53742/callback?other=1"))
+	}
+	assert.False(t, registeredRedirect([]string{"https://client.example/callback"}, "https://client.example:8443/callback"))
+	assert.ErrorIs(t, validateRedirectURI("https://client.example/callback#fragment"), ErrInvalidRedirectURI)
 }
 
 // TestClientResolverPinsConnectionToValidatedIPPreventingDNSRebinding is a

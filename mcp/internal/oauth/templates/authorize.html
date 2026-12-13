@@ -10,6 +10,7 @@
 </head>
 <body>
   <h1>{{.ClientName}} wants to access your httpSMS account</h1>
+  <p>After authorization you will return to <code>{{.RedirectURI}}</code>. Only continue if you recognize this destination.</p>
   <p>Signing in will let {{.ClientName}} do the following:</p>
   <ul>
     {{range .Scopes}}<li>{{.Description}}</li>{{end}}
@@ -23,6 +24,7 @@
     reach this server.
   -->
   <form id="httpsms-authorize-form" method="POST" action="/oauth/firebase/complete">
+    <input type="hidden" name="browser_completion" value="1">
     <input type="hidden" name="transaction_id" value="{{.TransactionID}}">
     <input type="hidden" name="id_token" id="httpsms-id-token" value="">
     {{range .Scopes}}<input type="hidden" name="approved_scopes" value="{{.Value}}">{{end}}
@@ -44,6 +46,7 @@
   <p id="httpsms-error" role="alert"></p>
 
   <form method="POST" action="/oauth/firebase/complete">
+    <input type="hidden" name="browser_completion" value="1">
     <input type="hidden" name="transaction_id" value="{{.TransactionID}}">
     <input type="hidden" name="denied" value="1">
     <button type="submit" id="httpsms-deny-button">Deny</button>
@@ -103,3 +106,7 @@
   </script>
 </body>
 </html>
+{{define "callback"}}<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Return to your application</title>
+<meta http-equiv="refresh" content="0;url={{.}}"></head>
+<body><a href="{{.}}" rel="noreferrer">Continue to your application</a></body></html>{{end}}
