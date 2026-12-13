@@ -11,36 +11,20 @@ export function isUrlNotificationToken(
   return fcmToken.trim().toLowerCase().startsWith('https://')
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;')
-}
+export type WhatsappToken =
+  | string
+  | { type: 'code'; text: string }
+  | { type: 'link'; text: string; href: string }
+  | { type: 'strong' | 'em' | 's' | 'quote'; children: WhatsappToken[] }
 
-// Character class (as a regex source string) that is treated as a valid
-// boundary around a formatting marker: whitespace, common punctuation, or
-// the start/end of the string.
-// Other formatting markers and generated tags (<>) also count so that nested
-// formatting such as `_*text*_` works.
-const BOUNDARY_CHARS = String.raw`\s.,!?;:'"()\[\]{}<>*_~-`
+const OBJECT = '\uFFFC'
+// Delimiters must sit at a word boundary (whitespace or punctuation, including
+// another delimiter for nested formatting). Code and URLs are scanned first.
+const LITERALS =
+  /(?<=^|[\s.,!?;:'"()[\]{}<>*_~-])(?:```[^`]+```|`(?=\S)[^`\n]+(?<=\S)`)(?=$|[\s.,!?;:'"()[\]{}<>*_~-])|(?:https?:\/\/|www\.)[^\s<>]+|\uFFFC/gi
+const INLINE_PATTERN =
+  /(?<=^|[\s.,!?;:'"()[\]{}<>*_~-])(?:\*(?=\S)[^*\n]+(?<=\S)\*|_(?=\S)[^_\n]+(?<=\S)_|~(?=\S)[^~\n]+(?<=\S)~)(?=$|[\s.,!?;:'"()[\]{}<>*_~-])|\uFFFC/g
 
-function withBoundaries(pattern: string): RegExp {
-  return new RegExp(
-    `(?<=^|[${BOUNDARY_CHARS}])${pattern}(?=$|[${BOUNDARY_CHARS}])`,
-    'g',
-  )
-}
-
-const CODE_BLOCK_PATTERN = withBoundaries('```([^`]+)```')
-const INLINE_CODE_PATTERN = withBoundaries('`(\\S(?:[^`\\n]*\\S)?)`')
-const BOLD_PATTERN = withBoundaries('\\*(\\S(?:[^*\\n]*\\S)?)\\*')
-const ITALIC_PATTERN = withBoundaries('_(\\S(?:[^_\\n]*\\S)?)_')
-const STRIKE_PATTERN = withBoundaries('~(\\S(?:[^~\\n]*\\S)?)~')
-
-// Characters that are stripped off the end of a matched URL because they are
 // Sentence punctuation that is always treated as trailing text, never part
 // of a URL (balanced closing parentheses are handled separately below).
 const URL_TRAILING_PUNCTUATION = new Set([
@@ -70,14 +54,15 @@ const URL_TRAILING_MARKERS = new Set(['*', '_', '~', '`'])
  */
 function splitTrailingPunctuation(
   raw: string,
-  precedingChar: string | undefined,
+  text: string,
+  offset: number,
 ): {
   url: string
   trailing: string
 } {
   let end = raw.length
   while (end > 0) {
-    const char = raw[end - 1] as string
+    const char = raw.charAt(end - 1)
     if (char === ')') {
       const opens = (raw.slice(0, end).match(/\(/g) ?? []).length
       const closes = (raw.slice(0, end).match(/\)/g) ?? []).length
@@ -89,112 +74,71 @@ function splitTrailingPunctuation(
     end--
   }
 
-  if (end > 0) {
-    const char = raw[end - 1] as string
-    if (URL_TRAILING_MARKERS.has(char) && precedingChar === char) {
-      end--
-    }
+  let start = offset
+  while (URL_TRAILING_MARKERS.has(text.charAt(start - 1))) start--
+  for (let i = start; i < offset; i++) {
+    if (text.charAt(i) === raw.charAt(end - 1)) end--
   }
 
   return { url: raw.slice(0, end), trailing: raw.slice(end) }
 }
 
-/**
- * Stores HTML fragments (links, code spans) behind unique placeholder
- * tokens so that the markdown replacements that run afterwards don't touch
- * them. Each store instance uses a random per-call nonce so that literal
- * text in the message can never collide with a placeholder token.
- */
-function createPlaceholderStore() {
-  const nonce = Math.random().toString(36).slice(2)
-  const open = `\uE000${nonce}:`
-  const close = `:${nonce}\uE000`
-  const store: string[] = []
-  const pattern = new RegExp(`${open}(\\d+)${close}`, 'g')
-
-  return {
-    protect(html: string): string {
-      store.push(html)
-      return `${open}${store.length - 1}${close}`
-    },
-    restore(text: string): string {
-      return text.replace(pattern, (_, idx: string) => store[Number(idx)] ?? '')
-    },
-  }
-}
-
-type PlaceholderStore = ReturnType<typeof createPlaceholderStore>
-
-/**
- * Replaces raw URLs with anchor tags, protecting them behind placeholder
- * tokens so that markdown characters are not misinterpreted as formatting.
- */
-function linkifyUrls(text: string, placeholders: PlaceholderStore): string {
-  return text.replace(
-    /(https?:\/\/[^\s<]+|www\.[^\s<]+)/gi,
-    (match, _group, offset: number, full: string) => {
-      const precedingChar = offset > 0 ? full[offset - 1] : undefined
-      const { url, trailing } = splitTrailingPunctuation(match, precedingChar)
-      const href = /^www\./i.test(url) ? `https://${url}` : url
-      const anchor = `<a href="${href}" target="_blank" rel="noopener noreferrer">${url}</a>`
-      return placeholders.protect(anchor) + trailing
-    },
-  )
-}
-
-/**
- * Replaces code blocks/spans with placeholder tokens so that bold, italic
- * and strikethrough markers inside code are rendered literally instead of
- * being interpreted as formatting.
- */
-function extractCodeSpans(
+function tokenizeInline(
   text: string,
-  placeholders: PlaceholderStore,
-): string {
-  return text
-    .replace(CODE_BLOCK_PATTERN, (_, content: string) =>
-      placeholders.protect(`<code>${content}</code>`),
-    )
-    .replace(INLINE_CODE_PATTERN, (_, content: string) =>
-      placeholders.protect(`<code>${content}</code>`),
-    )
+  literals: ArrayIterator<WhatsappToken>,
+): WhatsappToken[] {
+  const tokens: WhatsappToken[] = []
+  let cursor = 0
+  for (const match of text.matchAll(INLINE_PATTERN)) {
+    if (match.index > cursor) tokens.push(text.slice(cursor, match.index))
+    const raw = match[0]
+    cursor = match.index + raw.length
+    if (raw === OBJECT) {
+      const literal = literals.next()
+      if (literal.done) throw new Error('Missing WhatsApp formatting literal')
+      tokens.push(literal.value)
+    } else {
+      const type = raw.startsWith('*')
+        ? 'strong'
+        : raw.startsWith('_')
+          ? 'em'
+          : 's'
+      tokens.push({
+        type,
+        children: tokenizeInline(raw.slice(1, -1), literals),
+      })
+    }
+  }
+  if (cursor < text.length) tokens.push(text.slice(cursor))
+  return tokens
 }
 
-/**
- * Converts WhatsApp-style formatted text into sanitized HTML.
- * Supported syntax (each marker pair must be surrounded by whitespace,
- * punctuation, or the start/end of the string, and must not have internal
- * leading/trailing whitespace, matching WhatsApp's own formatting rules):
- *  - *bold*
- *  - _italic_
- *  - ~strikethrough~
- *  - `code` / ```code block``` (code content is never re-formatted)
- *  - "> " quoted lines (the space after ">" is required)
- *  - raw URLs, turned into clickable links
- */
-export function formatWhatsappText(text: string): string {
-  const escaped = escapeHtml(text ?? '')
-  const placeholders = createPlaceholderStore()
-
-  const withLinks = linkifyUrls(escaped, placeholders)
-
-  const withQuotes = withLinks
-    .split('\n')
-    .map((line) => {
-      const quoteMatch = line.match(/^&gt; (.*)$/)
-      if (quoteMatch) {
-        return `<span class="d-block pl-2" style="border-left: 3px solid currentColor; opacity: 0.8;">${quoteMatch[1]}</span>`
-      }
-      return line
-    })
-    .join('\n')
-
-  const withCode = extractCodeSpans(withQuotes, placeholders)
-
-  const formatted = withCode
-    .replace(BOLD_PATTERN, '<strong>$1</strong>')
-    .replace(ITALIC_PATTERN, '<em>$1</em>')
-    .replace(STRIKE_PATTERN, '<s>$1</s>')
-
-  return placeholders.restore(formatted)
+export function formatWhatsappText(text: string): WhatsappToken[] {
+  // Keep URLs and code opaque while pairing formatting markers. Each OBJECT
+  // (including one in the original message) consumes one literal in order.
+  const literals: WhatsappToken[] = []
+  const masked = text.replace(LITERALS, (raw, offset: number) => {
+    if (raw === OBJECT) {
+      literals.push(raw)
+    } else if (raw.startsWith('`')) {
+      const n = raw.startsWith('```') ? 3 : 1
+      literals.push({ type: 'code', text: raw.slice(n, -n) })
+    } else {
+      const { url, trailing } = splitTrailingPunctuation(raw, text, offset)
+      literals.push({
+        type: 'link',
+        text: url,
+        href: /^www\./i.test(url) ? `https://${url}` : url,
+      })
+      return OBJECT + trailing
+    }
+    return OBJECT
+  })
+  const remaining = literals.values()
+  return masked.split(/^(> .*)/m).flatMap((part): WhatsappToken[] => {
+    if (!part.startsWith('> ')) return tokenizeInline(part, remaining)
+    return [
+      { type: 'quote', children: tokenizeInline(part.slice(2), remaining) },
+    ]
+  })
 }

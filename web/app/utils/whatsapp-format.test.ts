@@ -3,7 +3,7 @@ import { test } from 'node:test'
 
 import { formatWhatsappText, isUrlNotificationToken } from './whatsapp-format'
 
-test('isUrlNotificationToken', async (t) => {
+await test('isUrlNotificationToken', async (t) => {
   await t.test('returns true for an https:// token', () => {
     assert.equal(isUrlNotificationToken('https://example.com/notify'), true)
   })
@@ -27,91 +27,113 @@ test('isUrlNotificationToken', async (t) => {
   })
 })
 
-test('formatWhatsappText - boundaries', async (t) => {
+await test('formatWhatsappText - boundaries', async (t) => {
   await t.test('bolds text surrounded by whitespace', () => {
-    assert.equal(
-      formatWhatsappText('*boldme* test'),
-      '<strong>boldme</strong> test',
-    )
+    assert.deepEqual(formatWhatsappText('*boldme* test'), [
+      { type: 'strong', children: ['boldme'] },
+      ' test',
+    ])
   })
 
   await t.test('does not bold a marker with no boundary at the end', () => {
-    assert.equal(
+    assert.deepEqual(
       formatWhatsappText('*donotboldme*no space or end of string'),
-      '*donotboldme*no space or end of string',
+      ['*donotboldme*no space or end of string'],
     )
   })
 
   await t.test('bolds text bounded by punctuation', () => {
-    assert.equal(
-      formatWhatsappText('your *IUC/Smartcard number*.'),
-      'your <strong>IUC/Smartcard number</strong>.',
-    )
+    assert.deepEqual(formatWhatsappText('your *IUC/Smartcard number*.'), [
+      'your ',
+      { type: 'strong', children: ['IUC/Smartcard number'] },
+      '.',
+    ])
   })
 
   await t.test('does not format a marker embedded mid-word', () => {
-    assert.equal(
-      formatWhatsappText('(parenthesis*bold*test)'),
+    assert.deepEqual(formatWhatsappText('(parenthesis*bold*test)'), [
       '(parenthesis*bold*test)',
-    )
+    ])
   })
 
   await t.test('formats italic and strikethrough', () => {
-    assert.equal(formatWhatsappText('_it_ and ~s~'), '<em>it</em> and <s>s</s>')
+    assert.deepEqual(formatWhatsappText('_it_ and ~s~'), [
+      { type: 'em', children: ['it'] },
+      ' and ',
+      { type: 's', children: ['s'] },
+    ])
   })
+
+  await t.test(
+    'formats a single character but not empty or padded spans',
+    () => {
+      assert.deepEqual(formatWhatsappText('*x* _ pad_ ~pad ~ ``'), [
+        { type: 'strong', children: ['x'] },
+        ' _ pad_ ~pad ~ ``',
+      ])
+    },
+  )
 })
 
-test('formatWhatsappText - quotes', async (t) => {
-  await t.test('wraps "> " prefixed lines in a quote span', () => {
-    assert.equal(
-      formatWhatsappText('> quoted text'),
-      '<span class="d-block pl-2" style="border-left: 3px solid currentColor; opacity: 0.8;">quoted text</span>',
-    )
+await test('formatWhatsappText - quotes', async (t) => {
+  await t.test('recognizes "> " prefixed lines as quotes', () => {
+    assert.deepEqual(formatWhatsappText('> quoted text\nnext'), [
+      { type: 'quote', children: ['quoted text'] },
+      '\nnext',
+    ])
   })
 
   await t.test('leaves a bare ">" with no following space untouched', () => {
-    assert.equal(formatWhatsappText('>threshold'), '&gt;threshold')
+    assert.deepEqual(formatWhatsappText('>threshold'), ['>threshold'])
   })
 })
 
-test('formatWhatsappText - code', async (t) => {
+await test('formatWhatsappText - code', async (t) => {
   await t.test('wraps inline code', () => {
-    assert.equal(formatWhatsappText('`code`'), '<code>code</code>')
+    assert.deepEqual(formatWhatsappText('`code`'), [
+      { type: 'code', text: 'code' },
+    ])
   })
 
   await t.test('wraps multiline triple-backtick code blocks', () => {
-    assert.equal(
-      formatWhatsappText('```\nline one\nline two\n```'),
-      '<code>\nline one\nline two\n</code>',
-    )
+    assert.deepEqual(formatWhatsappText('```\nline one\nline two\n```'), [
+      { type: 'code', text: '\nline one\nline two\n' },
+    ])
   })
 
   await t.test('does not reformat markdown characters inside code', () => {
-    assert.equal(formatWhatsappText('`a *b* c`'), '<code>a *b* c</code>')
+    assert.deepEqual(formatWhatsappText('`a *b* https://example.com`'), [
+      { type: 'code', text: 'a *b* https://example.com' },
+    ])
   })
 })
 
-test('formatWhatsappText - links', async (t) => {
+function link(text: string, href = text) {
+  return { type: 'link', text, href }
+}
+
+await test('formatWhatsappText - links', async (t) => {
   await t.test('linkifies a raw URL', () => {
-    assert.equal(
-      formatWhatsappText('visit https://example.com today'),
-      'visit <a href="https://example.com" target="_blank" rel="noopener noreferrer">https://example.com</a> today',
-    )
+    assert.deepEqual(formatWhatsappText('visit https://example.com today'), [
+      'visit ',
+      link('https://example.com'),
+      ' today',
+    ])
   })
 
   await t.test('strips unbalanced trailing punctuation from a URL', () => {
-    assert.equal(
+    assert.deepEqual(
       formatWhatsappText('Check this out (https://example.com).'),
-      'Check this out (<a href="https://example.com" target="_blank" rel="noopener noreferrer">https://example.com</a>).',
+      ['Check this out (', link('https://example.com'), ').'],
     )
   })
 
   await t.test(
     'keeps a balanced trailing parenthesis as part of the URL',
     () => {
-      assert.equal(
+      assert.deepEqual(
         formatWhatsappText('See https://example.com/page_(v2) for details.'),
-        'See <a href="https://example.com/page_(v2)" target="_blank" rel="noopener noreferrer">https://example.com/page_(v2)</a> for details.',
+        ['See ', link('https://example.com/page_(v2)'), ' for details.'],
       )
     },
   )
@@ -119,42 +141,50 @@ test('formatWhatsappText - links', async (t) => {
   await t.test(
     'preserves a legitimate trailing marker character that is part of the URL',
     () => {
-      assert.equal(
+      assert.deepEqual(
         formatWhatsappText('Download https://example.com/file_name_ now'),
-        'Download <a href="https://example.com/file_name_" target="_blank" rel="noopener noreferrer">https://example.com/file_name_</a> now',
+        ['Download ', link('https://example.com/file_name_'), ' now'],
       )
     },
   )
 
   await t.test('bolds a URL wrapped in asterisks', () => {
-    assert.equal(
-      formatWhatsappText('*https://example.com*'),
-      '<strong><a href="https://example.com" target="_blank" rel="noopener noreferrer">https://example.com</a></strong>',
-    )
-  })
-})
-
-test('formatWhatsappText - escaping and placeholders', async (t) => {
-  await t.test('escapes HTML special characters', () => {
-    assert.equal(
-      formatWhatsappText('<script>alert(1)</script>'),
-      '&lt;script&gt;alert(1)&lt;/script&gt;',
-    )
+    assert.deepEqual(formatWhatsappText('*https://example.com*'), [
+      { type: 'strong', children: [link('https://example.com')] },
+    ])
   })
 
   await t.test(
-    'does not let literal placeholder-like text leak a link into the output',
+    'ignores delimiters inside URLs and code when formatting surrounding text',
     () => {
-      const input = 'no links here, just text'
-      assert.equal(formatWhatsappText(input), input)
+      assert.deepEqual(
+        formatWhatsappText('_https://example.com/my_file_ *a `b*c` z*'),
+        [
+          { type: 'em', children: [link('https://example.com/my_file')] },
+          ' ',
+          {
+            type: 'strong',
+            children: ['a ', { type: 'code', text: 'b*c' }, ' z'],
+          },
+        ],
+      )
     },
   )
+})
 
-  await t.test('two calls do not interfere with each other', () => {
-    const first = formatWhatsappText('visit https://a.example today')
-    const second = formatWhatsappText('visit https://b.example today')
-    assert.match(first, /href="https:\/\/a\.example"/)
-    assert.match(second, /href="https:\/\/b\.example"/)
-    assert.doesNotMatch(first, /https:\/\/b\.example/)
-  })
+await test('linkifies www with HTTPS and leaves non-web schemes as text', () => {
+  assert.deepEqual(formatWhatsappText('mailto:a@example.com www.example.com'), [
+    'mailto:a@example.com ',
+    link('www.example.com', 'https://www.example.com'),
+  ])
+})
+
+await test('literal object markers do not replace links or code in the message', () => {
+  assert.deepEqual(formatWhatsappText('*\uFFFC* www.example.com `\uFFFC`'), [
+    { type: 'strong', children: ['\uFFFC'] },
+    ' ',
+    link('www.example.com', 'https://www.example.com'),
+    ' ',
+    { type: 'code', text: '\uFFFC' },
+  ])
 })
