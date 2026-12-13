@@ -59,4 +59,10 @@ func TestValidateMessageIncomingRejectsNumericPaginationOutsideBounds(t *testing
 
 	assert.NotEmpty(t, errors.Get("limit"))
 	assert.NotEmpty(t, errors.Get("skip"))
+
+	request.Limit = "18446744073709551616"
+	request.Skip = request.Limit
+	errors = validator.ValidateMessageIncoming(context.Background(), request.Sanitize())
+	assert.NotEmpty(t, errors.Get("limit"))
+	assert.NotEmpty(t, errors.Get("skip"))
 }

@@ -576,18 +576,18 @@ func (h *MessageHandler) Incoming(c fiber.Ctx) error {
 
 	var request requests.MessageIncoming
 	if err := c.Bind().Query(&request); err != nil {
-		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params in [%s] into [%T]", c.OriginalURL(), request))
+		ctxLogger.Warn(stacktrace.NewErrorf("cannot bind incoming message query (%T)", err))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateMessageIncoming(ctx, request.Sanitize()); len(errors) != 0 {
-		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while fetching incoming messages [%+#v]", spew.Sdump(errors), request))
+		ctxLogger.Warn(stacktrace.NewError("invalid incoming message filters"))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching incoming messages")
 	}
 
 	messages, err := h.service.SearchMessages(ctx, request.ToSearchParams(h.userIDFomContext(c)))
 	if err != nil {
-		ctxLogger.Error(stacktrace.Propagatef(err, "cannot fetch incoming messages with params [%+#v]", request))
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot fetch incoming messages"))
 		return h.responseInternalServerError(c)
 	}
 
