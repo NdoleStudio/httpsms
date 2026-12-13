@@ -6,6 +6,7 @@ import com.google.android.mms.pdu_alt.NotificationInd
 import com.google.android.mms.pdu_alt.PduHeaders
 import com.google.android.mms.pdu_alt.PduParser
 import com.google.android.mms.pdu_alt.RetrieveConf
+import com.google.i18n.phonenumbers.PhoneNumberUtil
 import timber.log.Timber
 import java.nio.charset.Charset
 import java.security.MessageDigest
@@ -116,7 +117,8 @@ data class PendingMmsRecord(
     val subscriptionId: Int,
     val maxExistingMmsId: Long,
     val receivedAtMillis: Long,
-    val accountFingerprint: String = ""
+    val accountFingerprint: String = "",
+    val matchedMmsId: Long? = null
 ) {
     fun uniqueKey(): String = MmsParser.buildUniqueWorkName(
         sim = sim,
@@ -149,8 +151,7 @@ data class PendingMmsRecord(
 
         fun upsertPreservingExisting(
             existing: List<PendingMmsRecord>,
-            incoming: PendingMmsRecord,
-            maxRecords: Int
+            incoming: PendingMmsRecord
         ): Pair<PendingMmsRecord, List<PendingMmsRecord>> {
             val key = incoming.uniqueKey()
             val match = existing.firstOrNull {
@@ -159,7 +160,7 @@ data class PendingMmsRecord(
             if (match != null) {
                 return match to existing
             }
-            val updated = (existing.filter { it.uniqueKey() != key } + incoming).takeLast(maxRecords)
+            val updated = existing.filter { it.uniqueKey() != key } + incoming
             return incoming to updated
         }
     }
@@ -466,7 +467,9 @@ object MmsParser {
         expectedSubscriptionId: Int = -1,
         maxExistingMmsId: Long,
         receivedAtMillis: Long,
-        processedIds: Set<Long>
+        processedIds: Set<Long>,
+        ownerPhoneNumber: String = "",
+        otherPendingRecords: List<PendingMmsRecord> = emptyList()
     ): MmsInboxCandidate? {
         val eligible = candidates.filter { candidate ->
             candidate.id !in processedIds && matchesSubscription(candidate.subscriptionId, expectedSubscriptionId)
@@ -502,11 +505,12 @@ object MmsParser {
         val minDateSeconds = (receivedAtMillis / 1000L) - FALLBACK_DATE_SKEW_SECONDS
         val newlyInserted = eligible
             .filter { candidate ->
-                if (maxExistingMmsId >= 0L) {
+                val inWindow = if (maxExistingMmsId >= 0L) {
                     candidate.id > maxExistingMmsId
                 } else {
                     candidate.dateSeconds >= minDateSeconds
                 }
+                inWindow && !isReservedByOtherPendingRecord(candidate, otherPendingRecords)
             }
             .sortedBy { it.id }
 
@@ -516,8 +520,80 @@ object MmsParser {
 
         return newlyInserted.firstOrNull { candidate ->
             val candidateFrom = cleanAddress(candidate.from)
-            candidateFrom.isNotBlank() && phoneNumbersMatch(cleanExpectedFrom, candidateFrom)
+            candidateFrom.isNotBlank() && phoneNumbersMatch(cleanExpectedFrom, candidateFrom, ownerPhoneNumber)
         }
+    }
+
+    fun isReservedByOtherPendingRecord(
+        candidate: MmsInboxCandidate,
+        otherPendingRecords: List<PendingMmsRecord>
+    ): Boolean {
+        val candidateTr = candidate.transactionId?.trim().orEmpty()
+        val candidateLoc = candidate.contentLocation?.trim().orEmpty()
+        return otherPendingRecords.any { other ->
+            if (!matchesSubscription(candidate.subscriptionId, other.subscriptionId)) {
+                return@any false
+            }
+            if (other.matchedMmsId != null && other.matchedMmsId == candidate.id) {
+                return@any true
+            }
+            val otherTr = other.transactionId.trim()
+            val otherLoc = other.contentLocation.trim()
+            val locMatch = otherLoc.isNotEmpty() && candidateLoc == otherLoc
+            val trMatch = otherTr.isNotEmpty() && candidateTr == otherTr &&
+                (otherLoc.isEmpty() || candidateLoc.isEmpty() || candidateLoc == otherLoc)
+            locMatch || trMatch
+        }
+    }
+
+    fun recordProcessedMmsId(ledger: Map<Long, Long>, mmsId: Long, processedAtMillis: Long): Map<Long, Long> {
+        return ledger + (mmsId to processedAtMillis)
+    }
+
+    fun serializeProcessedMmsLedger(ledger: Map<Long, Long>): String {
+        return ledger.entries.joinToString(",") { "${it.key}:${it.value}" }
+    }
+
+    fun deserializeProcessedMmsLedger(raw: String?, nowMillis: Long): Map<Long, Long> {
+        if (raw.isNullOrBlank()) {
+            return emptyMap()
+        }
+        val result = linkedMapOf<Long, Long>()
+        for (entry in raw.split(",")) {
+            val trimmed = entry.trim()
+            if (trimmed.isEmpty()) continue
+            val parts = trimmed.split(":")
+            val id = parts[0].trim().toLongOrNull() ?: continue
+            // Legacy entries without timestamp are treated as recorded now so they expire after one TTL.
+            val recordedAt = if (parts.size >= 2) parts[1].trim().toLongOrNull() ?: nowMillis else nowMillis
+            if (nowMillis - recordedAt <= Constants.PENDING_MMS_TTL_MS) {
+                result[id] = recordedAt
+            }
+        }
+        return result
+    }
+
+    fun serializeProcessedKeys(ledger: Map<String, Long>): String {
+        return ledger.entries.joinToString(",") { "${it.key}:${it.value}" }
+    }
+
+    fun deserializeProcessedKeys(raw: String?, nowMillis: Long): Map<String, Long> {
+        if (raw.isNullOrBlank()) {
+            return emptyMap()
+        }
+        val result = linkedMapOf<String, Long>()
+        for (entry in raw.split(",")) {
+            val trimmed = entry.trim()
+            if (trimmed.isEmpty()) continue
+            val sep = trimmed.lastIndexOf(':')
+            if (sep <= 0) continue
+            val key = trimmed.substring(0, sep)
+            val recordedAt = trimmed.substring(sep + 1).toLongOrNull() ?: continue
+            if (nowMillis - recordedAt <= Constants.PENDING_MMS_TTL_MS) {
+                result[key] = recordedAt
+            }
+        }
+        return result
     }
 
     private fun matchesSubscription(candidateSubscriptionId: Int?, expectedSubscriptionId: Int): Boolean {
@@ -530,11 +606,11 @@ object MmsParser {
         return candidateSubscriptionId == expectedSubscriptionId
     }
 
-    fun resolveSenderAddress(providerFrom: String?, notificationFrom: String): String {
+    fun resolveSenderAddress(providerFrom: String?, notificationFrom: String, ownerPhoneNumber: String = ""): String {
         val cleanProvider = cleanAddress(providerFrom)
         val cleanNotification = cleanAddress(notificationFrom)
 
-        if (cleanNotification.startsWith("+") && cleanProvider.isNotBlank() && phoneNumbersMatch(cleanNotification, cleanProvider)) {
+        if (cleanNotification.startsWith("+") && cleanProvider.isNotBlank() && phoneNumbersMatch(cleanNotification, cleanProvider, ownerPhoneNumber)) {
             return cleanNotification
         }
         if (cleanProvider.isNotBlank()) {
@@ -552,7 +628,7 @@ object MmsParser {
         return if (typeIndex >= 0) trimmed.substring(0, typeIndex).trim() else trimmed
     }
 
-    fun phoneNumbersMatch(a: String?, b: String?): Boolean {
+    fun phoneNumbersMatch(a: String?, b: String?, ownerPhoneNumber: String = ""): Boolean {
         val cleanA = cleanAddress(a)
         val cleanB = cleanAddress(b)
         if (cleanA.isEmpty() || cleanB.isEmpty()) {
@@ -567,6 +643,14 @@ object MmsParser {
         ) {
             return false
         }
+
+        val phoneUtil = PhoneNumberUtil.getInstance()
+        val defaultRegion = resolveRegionFromOwner(phoneUtil, ownerPhoneNumber)
+        val parsedMatch = tryLibPhoneNumberMatch(phoneUtil, cleanA, cleanB, defaultRegion)
+        if (parsedMatch != null) {
+            return parsedMatch
+        }
+
         val digitsA = cleanA.filter { it.isDigit() }
         val digitsB = cleanB.filter { it.isDigit() }
         if (digitsA.isEmpty() || digitsB.isEmpty()) {
@@ -580,6 +664,49 @@ object MmsParser {
             return false
         }
         return digitsA.endsWith(digitsB) || digitsB.endsWith(digitsA)
+    }
+
+    private fun resolveRegionFromOwner(phoneUtil: PhoneNumberUtil, ownerPhoneNumber: String): String? {
+        val cleanOwner = cleanAddress(ownerPhoneNumber)
+        if (!cleanOwner.startsWith("+")) {
+            return null
+        }
+        return try {
+            val parsed = phoneUtil.parse(cleanOwner, null)
+            phoneUtil.getRegionCodeForNumber(parsed)?.takeIf { it != "ZZ" }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun tryLibPhoneNumberMatch(
+        phoneUtil: PhoneNumberUtil,
+        a: String,
+        b: String,
+        defaultRegion: String?
+    ): Boolean? {
+        return try {
+            val matchType = if (defaultRegion != null) {
+                val parsedA = phoneUtil.parse(a, defaultRegion)
+                val parsedB = phoneUtil.parse(b, defaultRegion)
+                phoneUtil.isNumberMatch(parsedA, parsedB)
+            } else {
+                phoneUtil.isNumberMatch(a, b)
+            }
+            when (matchType) {
+                PhoneNumberUtil.MatchType.EXACT_MATCH,
+                PhoneNumberUtil.MatchType.NSN_MATCH -> true
+                PhoneNumberUtil.MatchType.SHORT_NSN_MATCH -> {
+                    val digitsA = a.filter { it.isDigit() }
+                    val digitsB = b.filter { it.isDigit() }
+                    minOf(digitsA.length, digitsB.length) >= 7
+                }
+                PhoneNumberUtil.MatchType.NO_MATCH -> false
+                PhoneNumberUtil.MatchType.NOT_A_NUMBER -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun buildUniqueWorkName(

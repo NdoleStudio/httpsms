@@ -508,28 +508,93 @@ class MmsParserTest {
     }
 
     @Test
-    fun pendingMmsRecord_upsertPreservesOriginalSnapshotOnRepeatNotification() {
+    fun phoneNumbersMatch_normalizesNationalTrunkPrefixesWithLibphonenumber() {
+        assertTrue(MmsParser.phoneNumbersMatch("+447700900123", "07700900123", ownerPhoneNumber = "+447700900000"))
+        assertTrue(MmsParser.phoneNumbersMatch("+447700900123", "07700900123"))
+        assertTrue(MmsParser.phoneNumbersMatch("+33612345678", "06 12 34 56 78"))
+        assertFalse(MmsParser.phoneNumbersMatch("+447700900123", "+447700900124"))
+    }
+
+    @Test
+    fun isReservedByOtherPendingRecord_preventsSenderFallbackFromStealingExactMatch() {
+        val candidateB = MmsInboxCandidate(
+            id = 202L,
+            transactionId = "TR_B",
+            contentLocation = "http://mms/b",
+            dateSeconds = 2000L,
+            from = "+15551234567",
+            subscriptionId = 1
+        )
+        val pendingB = PendingMmsRecord(
+            sim = "SIM1",
+            to = "+15550001111",
+            from = "+15551234567",
+            timestamp = "2026-12-13T12:00:00.000000000Z",
+            transactionId = "TR_B",
+            contentLocation = "http://mms/b",
+            subscriptionId = 1,
+            maxExistingMmsId = 200L,
+            receivedAtMillis = 2_000_000L,
+            accountFingerprint = "fp-1"
+        )
+        val pendingOtherSim = pendingB.copy(sim = "SIM2", subscriptionId = 2)
+
+        assertTrue(MmsParser.isReservedByOtherPendingRecord(candidateB, listOf(pendingB)))
+        assertFalse(MmsParser.isReservedByOtherPendingRecord(candidateB, listOf(pendingOtherSim)))
+    }
+
+    @Test
+    fun pendingMmsRecord_upsertPreservesOriginalSnapshotAndDoesNotEvictUnfinishedRecords() {
         val original = PendingMmsRecord(
             sim = "SIM1",
             to = "+15550001111",
             from = "+15552223333",
             timestamp = "2026-12-13T12:00:00.000000000Z",
-            transactionId = "TR1",
-            contentLocation = "http://mms/1",
+            transactionId = "TR0",
+            contentLocation = "http://mms/0",
             subscriptionId = 1,
             maxExistingMmsId = 100L,
             receivedAtMillis = 1000L,
-            accountFingerprint = "fp-1"
+            accountFingerprint = "fp-1",
+            matchedMmsId = 101L
         )
         val duplicate = original.copy(
             timestamp = "2026-12-13T12:01:00.000000000Z",
             maxExistingMmsId = 101L,
-            receivedAtMillis = 61_000L
+            receivedAtMillis = 61_000L,
+            matchedMmsId = null
         )
 
-        val (effective, updatedList) = PendingMmsRecord.upsertPreservingExisting(listOf(original), duplicate, maxRecords = 20)
+        val (effective, updatedList) = PendingMmsRecord.upsertPreservingExisting(listOf(original), duplicate)
         assertEquals(original, effective)
         assertEquals(listOf(original), updatedList)
+
+        var list = listOf(original)
+        for (i in 1..25) {
+            val next = original.copy(transactionId = "TR$i", contentLocation = "http://mms/$i", matchedMmsId = null)
+            list = PendingMmsRecord.upsertPreservingExisting(list, next).second
+        }
+        assertEquals(26, list.size)
+        assertEquals(101L, PendingMmsRecord.deserializeList(PendingMmsRecord.serializeList(list)).first().matchedMmsId)
+    }
+
+    @Test
+    fun processedMmsLedger_retainsEntriesWithinTtlWithoutCountEviction() {
+        val now = 20_000_000_000L
+        var ledger = emptyMap<Long, Long>()
+        for (id in 1L..60L) {
+            ledger = MmsParser.recordProcessedMmsId(ledger, id, now - 1000L)
+        }
+        // Add an expired entry older than PENDING_MMS_TTL_MS
+        ledger = MmsParser.recordProcessedMmsId(ledger, 999L, now - Constants.PENDING_MMS_TTL_MS - 5000L)
+
+        val serialized = MmsParser.serializeProcessedMmsLedger(ledger)
+        val parsed = MmsParser.deserializeProcessedMmsLedger(serialized, now)
+
+        assertEquals(60, parsed.size)
+        assertTrue(1L in parsed)
+        assertTrue(60L in parsed)
+        assertFalse(999L in parsed)
     }
 
     @Test

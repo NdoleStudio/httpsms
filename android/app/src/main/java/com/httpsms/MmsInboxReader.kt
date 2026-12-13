@@ -123,37 +123,48 @@ object MmsInboxReader {
 
     fun findDownloadedMms(
         context: Context,
-        transactionId: String,
-        contentLocation: String,
-        expectedFrom: String,
-        expectedSubscriptionId: Int,
-        maxExistingMmsId: Long,
-        receivedAtMillis: Long,
+        record: PendingMmsRecord,
         processedIds: Set<Long>,
-        inFlightIds: Set<Long> = emptySet()
+        inFlightIds: Set<Long> = emptySet(),
+        otherPendingRecords: List<PendingMmsRecord> = emptyList(),
+        allowSenderFallback: Boolean = true
     ): MmsLookupResult {
         if (!hasReadSmsPermission(context)) {
             Timber.w("READ_SMS permission not granted; cannot query MMS inbox")
             return MmsLookupResult.NotReady
         }
 
-        val matched = when (
-            val search = findMatchingCandidate(
-                context = context,
-                transactionId = transactionId,
-                contentLocation = contentLocation,
-                expectedFrom = expectedFrom,
-                expectedSubscriptionId = expectedSubscriptionId,
-                maxExistingMmsId = maxExistingMmsId,
-                receivedAtMillis = receivedAtMillis,
-                processedIds = processedIds,
-                inFlightIds = inFlightIds
-            )
-        ) {
-            is CandidateSearchResult.Found -> search.candidate
-            is CandidateSearchResult.AlreadyProcessed -> return MmsLookupResult.AlreadyProcessed
-            is CandidateSearchResult.Deferred, is CandidateSearchResult.NotFound -> return MmsLookupResult.NotReady
-            is CandidateSearchResult.ReadError -> return MmsLookupResult.ReadError
+        val boundId = record.matchedMmsId
+        val matched = if (boundId != null) {
+            if (boundId in processedIds) {
+                return MmsLookupResult.AlreadyProcessed
+            }
+            if (boundId in inFlightIds) {
+                return MmsLookupResult.NotReady
+            }
+            when (val bound = findCandidateById(context, boundId, record.subscriptionId)) {
+                is CandidateSearchResult.Found -> bound.candidate
+                is CandidateSearchResult.NotFound -> return MmsLookupResult.NotReady
+                is CandidateSearchResult.ReadError -> return MmsLookupResult.ReadError
+                is CandidateSearchResult.AlreadyProcessed -> return MmsLookupResult.AlreadyProcessed
+                is CandidateSearchResult.Deferred -> return MmsLookupResult.NotReady
+            }
+        } else {
+            when (
+                val search = findMatchingCandidate(
+                    context = context,
+                    record = record,
+                    processedIds = processedIds,
+                    inFlightIds = inFlightIds,
+                    otherPendingRecords = otherPendingRecords,
+                    allowSenderFallback = allowSenderFallback
+                )
+            ) {
+                is CandidateSearchResult.Found -> search.candidate
+                is CandidateSearchResult.AlreadyProcessed -> return MmsLookupResult.AlreadyProcessed
+                is CandidateSearchResult.Deferred, is CandidateSearchResult.NotFound -> return MmsLookupResult.NotReady
+                is CandidateSearchResult.ReadError -> return MmsLookupResult.ReadError
+            }
         }
 
         val partsQuery = readMmsParts(context, matched.id)
@@ -173,7 +184,7 @@ object MmsInboxReader {
             return MmsLookupResult.NotReady
         }
 
-        val from = MmsParser.resolveSenderAddress(matched.from, expectedFrom)
+        val from = MmsParser.resolveSenderAddress(matched.from, record.from, ownerPhoneNumber = record.to)
         return MmsLookupResult.Found(
             DownloadedMms(
                 id = matched.id,
@@ -184,23 +195,34 @@ object MmsInboxReader {
         )
     }
 
+    private fun findCandidateById(context: Context, mmsId: Long, subscriptionId: Int): CandidateSearchResult {
+        val byId = queryExactInboxCandidates(
+            context = context,
+            subscriptionId = subscriptionId,
+            extraSelection = "${Telephony.Mms._ID} = ?",
+            extraArgs = arrayOf(mmsId.toString())
+        )
+        if (byId.queryFailed) {
+            return CandidateSearchResult.ReadError
+        }
+        val candidate = byId.candidates.firstOrNull() ?: return CandidateSearchResult.NotFound
+        return resolveCandidateWithSender(context, candidate)
+    }
+
     private fun findMatchingCandidate(
         context: Context,
-        transactionId: String,
-        contentLocation: String,
-        expectedFrom: String,
-        expectedSubscriptionId: Int,
-        maxExistingMmsId: Long,
-        receivedAtMillis: Long,
+        record: PendingMmsRecord,
         processedIds: Set<Long>,
-        inFlightIds: Set<Long>
+        inFlightIds: Set<Long>,
+        otherPendingRecords: List<PendingMmsRecord>,
+        allowSenderFallback: Boolean
     ): CandidateSearchResult {
-        if (transactionId.isNotBlank()) {
+        if (record.transactionId.isNotBlank()) {
             val byTrId = queryExactInboxCandidates(
                 context = context,
-                subscriptionId = expectedSubscriptionId,
+                subscriptionId = record.subscriptionId,
                 extraSelection = "${Telephony.Mms.TRANSACTION_ID} = ?",
-                extraArgs = arrayOf(transactionId)
+                extraArgs = arrayOf(record.transactionId)
             )
             if (byTrId.queryFailed) {
                 return CandidateSearchResult.ReadError
@@ -208,10 +230,10 @@ object MmsInboxReader {
             when (
                 val res = MmsParser.resolveExactCandidateMatch(
                     candidates = byTrId.candidates,
-                    expectedSubscriptionId = expectedSubscriptionId,
-                    expectedContentLocation = contentLocation,
-                    maxExistingMmsId = maxExistingMmsId,
-                    receivedAtMillis = receivedAtMillis,
+                    expectedSubscriptionId = record.subscriptionId,
+                    expectedContentLocation = record.contentLocation,
+                    maxExistingMmsId = record.maxExistingMmsId,
+                    receivedAtMillis = record.receivedAtMillis,
                     processedIds = processedIds,
                     inFlightIds = inFlightIds
                 )
@@ -223,12 +245,12 @@ object MmsInboxReader {
             }
         }
 
-        if (contentLocation.isNotBlank()) {
+        if (record.contentLocation.isNotBlank()) {
             val byCtLoc = queryExactInboxCandidates(
                 context = context,
-                subscriptionId = expectedSubscriptionId,
+                subscriptionId = record.subscriptionId,
                 extraSelection = "${Telephony.Mms.CONTENT_LOCATION} = ?",
-                extraArgs = arrayOf(contentLocation)
+                extraArgs = arrayOf(record.contentLocation)
             )
             if (byCtLoc.queryFailed) {
                 return CandidateSearchResult.ReadError
@@ -236,10 +258,10 @@ object MmsInboxReader {
             when (
                 val res = MmsParser.resolveExactCandidateMatch(
                     candidates = byCtLoc.candidates,
-                    expectedSubscriptionId = expectedSubscriptionId,
-                    expectedContentLocation = contentLocation,
-                    maxExistingMmsId = maxExistingMmsId,
-                    receivedAtMillis = receivedAtMillis,
+                    expectedSubscriptionId = record.subscriptionId,
+                    expectedContentLocation = record.contentLocation,
+                    maxExistingMmsId = record.maxExistingMmsId,
+                    receivedAtMillis = record.receivedAtMillis,
                     processedIds = processedIds,
                     inFlightIds = inFlightIds
                 )
@@ -251,7 +273,11 @@ object MmsInboxReader {
             }
         }
 
-        val cleanExpectedFrom = MmsParser.cleanAddress(expectedFrom)
+        if (!allowSenderFallback) {
+            return CandidateSearchResult.NotFound
+        }
+
+        val cleanExpectedFrom = MmsParser.cleanAddress(record.from)
         if (cleanExpectedFrom.isBlank()) {
             return CandidateSearchResult.NotFound
         }
@@ -259,10 +285,12 @@ object MmsInboxReader {
         return findFallbackCandidateBySender(
             context = context,
             expectedFrom = cleanExpectedFrom,
-            subscriptionId = expectedSubscriptionId,
-            maxExistingMmsId = maxExistingMmsId,
-            receivedAtMillis = receivedAtMillis,
-            excludedIds = processedIds + inFlightIds
+            ownerPhoneNumber = record.to,
+            subscriptionId = record.subscriptionId,
+            maxExistingMmsId = record.maxExistingMmsId,
+            receivedAtMillis = record.receivedAtMillis,
+            excludedIds = processedIds + inFlightIds,
+            otherPendingRecords = otherPendingRecords
         )
     }
 
@@ -345,10 +373,12 @@ object MmsInboxReader {
     private fun findFallbackCandidateBySender(
         context: Context,
         expectedFrom: String,
+        ownerPhoneNumber: String,
         subscriptionId: Int,
         maxExistingMmsId: Long,
         receivedAtMillis: Long,
-        excludedIds: Set<Long>
+        excludedIds: Set<Long>,
+        otherPendingRecords: List<PendingMmsRecord>
     ): CandidateSearchResult {
         val projection = arrayOf(
             Telephony.Mms._ID,
@@ -394,20 +424,25 @@ object MmsInboxReader {
                     val dateSec = if (dateIdx >= 0) it.getLong(dateIdx) else 0L
                     val subId = if (subIdIdx >= 0 && !it.isNull(subIdIdx)) it.getInt(subIdIdx) else null
 
+                    val prelimCandidate = MmsInboxCandidate(
+                        id = mmsId,
+                        transactionId = trId,
+                        contentLocation = ctLoc,
+                        dateSeconds = dateSec,
+                        from = null,
+                        subscriptionId = subId
+                    )
+                    if (MmsParser.isReservedByOtherPendingRecord(prelimCandidate, otherPendingRecords)) {
+                        continue
+                    }
+
                     when (val addrResult = readSenderAddress(context, mmsId)) {
                         is AddressReadResult.ReadError -> {
                             sawAddressReadError = true
                         }
 
                         is AddressReadResult.Success -> {
-                            val candidate = MmsInboxCandidate(
-                                id = mmsId,
-                                transactionId = trId,
-                                contentLocation = ctLoc,
-                                dateSeconds = dateSec,
-                                from = addrResult.address,
-                                subscriptionId = subId
-                            )
+                            val candidate = prelimCandidate.copy(from = addrResult.address)
                             val matched = MmsParser.selectMatchingCandidate(
                                 candidates = listOf(candidate),
                                 transactionId = "",
@@ -416,7 +451,9 @@ object MmsInboxReader {
                                 expectedSubscriptionId = subscriptionId,
                                 maxExistingMmsId = maxExistingMmsId,
                                 receivedAtMillis = receivedAtMillis,
-                                processedIds = excludedIds
+                                processedIds = excludedIds,
+                                ownerPhoneNumber = ownerPhoneNumber,
+                                otherPendingRecords = otherPendingRecords
                             )
                             if (matched != null) {
                                 return CandidateSearchResult.Found(matched)

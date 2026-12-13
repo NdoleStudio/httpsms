@@ -233,27 +233,43 @@ class ReceivedReceiver: BroadcastReceiver()
         notification: ParsedMmsPdu.Notification
     ) {
         val receivedAtMillis = System.currentTimeMillis()
-        val timestamp = DateTimeFormatter.ofPattern(Constants.TIMESTAMP_PATTERN)
-            .format(ZonedDateTime.now(ZoneOffset.UTC))
-            .replace("+", "Z")
-        val maxExistingMmsId = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId)
         val accountFingerprint = Settings.getAccountFingerprint(context)
-
-        val incomingRecord = PendingMmsRecord(
+        val incomingKey = MmsParser.buildUniqueWorkName(
             sim = sim,
-            to = owner,
-            from = notification.from,
-            timestamp = timestamp,
+            subscriptionId = subscriptionId,
             transactionId = notification.transactionId,
             contentLocation = notification.contentLocation,
-            subscriptionId = subscriptionId,
-            maxExistingMmsId = maxExistingMmsId,
-            receivedAtMillis = receivedAtMillis,
-            accountFingerprint = accountFingerprint
+            receivedAtMillis = receivedAtMillis
         )
+
+        if (Settings.isNotificationKeyProcessed(context, incomingKey, receivedAtMillis)) {
+            Timber.d("[$sim] duplicate MMS notification [$incomingKey] already completed; ignoring")
+            return
+        }
+
         // Reuse any existing active record for the same notification key/account so repeat pushes
-        // preserve the original inbox snapshot and timestamp.
-        val record = Settings.addPendingMmsRecord(context, incomingRecord, receivedAtMillis)
+        // preserve the original inbox snapshot and timestamp without querying a newer snapshot.
+        val existing = Settings.getPendingMmsRecord(context, incomingKey, receivedAtMillis)
+            ?.takeIf { it.accountFingerprint == accountFingerprint }
+        val record = existing ?: run {
+            val timestamp = DateTimeFormatter.ofPattern(Constants.TIMESTAMP_PATTERN)
+                .format(ZonedDateTime.now(ZoneOffset.UTC))
+                .replace("+", "Z")
+            val maxExistingMmsId = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId)
+            val incomingRecord = PendingMmsRecord(
+                sim = sim,
+                to = owner,
+                from = notification.from,
+                timestamp = timestamp,
+                transactionId = notification.transactionId,
+                contentLocation = notification.contentLocation,
+                subscriptionId = subscriptionId,
+                maxExistingMmsId = maxExistingMmsId,
+                receivedAtMillis = receivedAtMillis,
+                accountFingerprint = accountFingerprint
+            )
+            Settings.addPendingMmsRecord(context, incomingRecord, receivedAtMillis)
+        }
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -367,7 +383,7 @@ class ReceivedReceiver: BroadcastReceiver()
             val receivedAtMillis = inputData.getLong(Constants.KEY_MMS_RECEIVED_AT_MS, System.currentTimeMillis())
             val accountFingerprint = inputData.getString(Constants.KEY_MMS_ACCOUNT_FINGERPRINT) ?: ""
 
-            val record = PendingMmsRecord(
+            val initialRecord = PendingMmsRecord(
                 sim = sim,
                 to = to,
                 from = expectedFrom,
@@ -382,13 +398,13 @@ class ReceivedReceiver: BroadcastReceiver()
 
             if (!Settings.isLoggedIn(applicationContext) || !matchesCurrentAccount(applicationContext, accountFingerprint)) {
                 Timber.w("[$sim] account changed or logged out, dropping pending MMS record")
-                Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                Settings.removePendingMmsRecord(applicationContext, initialRecord.uniqueKey())
                 return Result.failure()
             }
 
             if (!Settings.getActiveStatus(applicationContext, sim) || !Settings.isIncomingMessageEnabled(applicationContext, sim)) {
                 Timber.w("[$sim] incoming messages are not active, aborting pending MMS upload")
-                Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                Settings.removePendingMmsRecord(applicationContext, initialRecord.uniqueKey())
                 return Result.failure()
             }
 
@@ -397,16 +413,23 @@ class ReceivedReceiver: BroadcastReceiver()
                 return Result.failure()
             }
 
-            val recordKey = record.uniqueKey()
+            val recordKey = initialRecord.uniqueKey()
             if (!MmsInboxReader.tryClaimPendingKey(recordKey)) {
                 Timber.d("[$sim] pending MMS key [$recordKey] is already being processed by another worker, deferring")
                 return Result.retry()
             }
 
             return try {
-                if (!Settings.hasPendingMmsRecord(applicationContext, recordKey)) {
+                // Always reload the persisted record so retries see any bound matchedMmsId and original snapshot.
+                val record = Settings.getPendingMmsRecord(applicationContext, recordKey)
+                if (record == null) {
                     Timber.d("[$sim] pending MMS key [$recordKey] was already completed by another worker")
                     return Result.success()
+                }
+                if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {
+                    Timber.w("[$sim] account changed for pending MMS key [$recordKey], dropping record")
+                    Settings.removePendingMmsRecord(applicationContext, recordKey)
+                    return Result.failure()
                 }
 
                 var downloadedMms: DownloadedMms? = null
@@ -417,28 +440,31 @@ class ReceivedReceiver: BroadcastReceiver()
                     }
                     val processedIds = Settings.getProcessedMmsIds(applicationContext)
                     val inFlightIds = MmsInboxReader.getInFlightMmsIds()
+                    val otherPending = Settings.getPendingMmsRecords(applicationContext)
+                        .filter { it.uniqueKey() != recordKey }
                     when (
                         val lookup = MmsInboxReader.findDownloadedMms(
                             context = applicationContext,
-                            transactionId = transactionId,
-                            contentLocation = contentLocation,
-                            expectedFrom = expectedFrom,
-                            expectedSubscriptionId = subscriptionId,
-                            maxExistingMmsId = maxExistingMmsId,
-                            receivedAtMillis = receivedAtMillis,
+                            record = record,
                             processedIds = processedIds,
-                            inFlightIds = inFlightIds
+                            inFlightIds = inFlightIds,
+                            otherPendingRecords = otherPending,
+                            allowSenderFallback = true
                         )
                     ) {
                         is MmsLookupResult.Found -> {
                             if (MmsInboxReader.tryClaimMmsId(applicationContext, lookup.mms.id)) {
+                                // Persist the record-to-MMS-ID binding before uploading so retries or
+                                // process restarts can never bind a different MMS to this notification.
+                                Settings.bindPendingMmsId(applicationContext, recordKey, lookup.mms.id)
                                 downloadedMms = lookup.mms
                                 break
                             }
                         }
 
                         is MmsLookupResult.AlreadyProcessed -> {
-                            Timber.d("[$sim] exact MMS match (tr_id=[$transactionId]) was already processed; retiring pending record")
+                            Timber.d("[$sim] exact MMS match (tr_id=[${record.transactionId}]) was already processed; retiring pending record")
+                            Settings.markNotificationKeyProcessed(applicationContext, recordKey)
                             Settings.removePendingMmsRecord(applicationContext, recordKey)
                             return Result.success()
                         }
@@ -466,8 +492,7 @@ class ReceivedReceiver: BroadcastReceiver()
                         Timber.d("[$sim] downloaded MMS not ready yet (runAttempt=$runAttemptCount, readError=$encounteredReadError), retrying")
                         return Result.retry()
                     }
-                    Timber.i("[$sim] fast poll window elapsed for MMS (tr_id=[$transactionId]); keeping durable pending record and arming MMS provider observer")
-                    Settings.addPendingMmsRecord(applicationContext, record)
+                    Timber.i("[$sim] fast poll window elapsed for MMS (tr_id=[${record.transactionId}]); keeping durable pending record and arming MMS provider observer")
                     schedulePendingMmsSyncIfNeeded(
                         context = applicationContext,
                         checkImmediately = encounteredReadError,
@@ -478,7 +503,7 @@ class ReceivedReceiver: BroadcastReceiver()
 
                 var markProcessed = false
                 try {
-                    if (!matchesCurrentAccount(applicationContext, accountFingerprint)) {
+                    if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {
                         Timber.w("[$sim] account changed before upload, dropping pending MMS [${downloadedMms.id}]")
                         Settings.removePendingMmsRecord(applicationContext, recordKey)
                         return Result.failure()
@@ -493,6 +518,7 @@ class ReceivedReceiver: BroadcastReceiver()
                     when (uploadDownloadedMms(applicationContext, record, downloadedMms)) {
                         ReceiveResult.SUCCESS -> {
                             markProcessed = true
+                            Settings.markNotificationKeyProcessed(applicationContext, recordKey)
                             Settings.removePendingMmsRecord(applicationContext, recordKey)
                             Result.success()
                         }
@@ -522,98 +548,102 @@ class ReceivedReceiver: BroadcastReceiver()
                 return Result.success()
             }
 
-            val pendingRecords = Settings.getPendingMmsRecords(applicationContext)
-            if (pendingRecords.isEmpty()) {
+            if (Settings.getPendingMmsRecords(applicationContext).isEmpty()) {
                 return Result.success()
             }
 
             var hasRetryableFailure = false
-            for (record in pendingRecords) {
-                if (isStopped) {
-                    break
-                }
-                if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {
-                    Timber.w("[${record.sim}] pending MMS belongs to a different account, dropping record")
-                    Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
-                    continue
-                }
-                if (!Settings.getActiveStatus(applicationContext, record.sim) || !Settings.isIncomingMessageEnabled(applicationContext, record.sim)) {
-                    Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
-                    continue
-                }
-
-                val recordKey = record.uniqueKey()
-                if (!MmsInboxReader.tryClaimPendingKey(recordKey)) {
-                    continue
-                }
-                try {
-                    if (!Settings.hasPendingMmsRecord(applicationContext, recordKey)) {
+            // Pass 1: resolve all exact tr_id/ct_l/bound matches across every pending record first,
+            // then Pass 2: allow sender-only fallback for any remaining unresolved records.
+            for (allowSenderFallback in listOf(false, true)) {
+                val pendingRecords = Settings.getPendingMmsRecords(applicationContext)
+                for (snapshotRecord in pendingRecords) {
+                    if (isStopped) {
+                        break
+                    }
+                    val recordKey = snapshotRecord.uniqueKey()
+                    if (!MmsInboxReader.tryClaimPendingKey(recordKey)) {
                         continue
                     }
-                    val processedIds = Settings.getProcessedMmsIds(applicationContext)
-                    val inFlightIds = MmsInboxReader.getInFlightMmsIds()
-                    val lookup = MmsInboxReader.findDownloadedMms(
-                        context = applicationContext,
-                        transactionId = record.transactionId,
-                        contentLocation = record.contentLocation,
-                        expectedFrom = record.from,
-                        expectedSubscriptionId = record.subscriptionId,
-                        maxExistingMmsId = record.maxExistingMmsId,
-                        receivedAtMillis = record.receivedAtMillis,
-                        processedIds = processedIds,
-                        inFlightIds = inFlightIds
-                    )
+                    try {
+                        val record = Settings.getPendingMmsRecord(applicationContext, recordKey) ?: continue
+                        if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {
+                            Timber.w("[${record.sim}] pending MMS belongs to a different account, dropping record")
+                            Settings.removePendingMmsRecord(applicationContext, recordKey)
+                            continue
+                        }
+                        if (!Settings.getActiveStatus(applicationContext, record.sim) || !Settings.isIncomingMessageEnabled(applicationContext, record.sim)) {
+                            Settings.removePendingMmsRecord(applicationContext, recordKey)
+                            continue
+                        }
 
-                    when (lookup) {
-                        is MmsLookupResult.Found -> {
-                            val mms = lookup.mms
-                            if (!MmsInboxReader.tryClaimMmsId(applicationContext, mms.id)) {
-                                continue
-                            }
-                            var markProcessed = false
-                            try {
-                                if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {
-                                    Timber.w("[${record.sim}] account changed before deferred upload, dropping record")
-                                    Settings.removePendingMmsRecord(applicationContext, recordKey)
-                                } else if (mms.from.isBlank()) {
-                                    Timber.w("[${record.sim}] deferred MMS [${mms.id}] has empty sender address, dropping pending record")
-                                    Settings.removePendingMmsRecord(applicationContext, recordKey)
-                                } else {
-                                    when (uploadDownloadedMms(applicationContext, record, mms)) {
-                                        ReceiveResult.SUCCESS -> {
-                                            markProcessed = true
-                                            Settings.removePendingMmsRecord(applicationContext, recordKey)
-                                        }
+                        val processedIds = Settings.getProcessedMmsIds(applicationContext)
+                        val inFlightIds = MmsInboxReader.getInFlightMmsIds()
+                        val otherPending = Settings.getPendingMmsRecords(applicationContext)
+                            .filter { it.uniqueKey() != recordKey }
+                        val lookup = MmsInboxReader.findDownloadedMms(
+                            context = applicationContext,
+                            record = record,
+                            processedIds = processedIds,
+                            inFlightIds = inFlightIds,
+                            otherPendingRecords = otherPending,
+                            allowSenderFallback = allowSenderFallback
+                        )
 
-                                        ReceiveResult.CLIENT_ERROR -> {
-                                            Timber.e("[${record.sim}] API rejected deferred MMS [${mms.id}] with 4xx client error; not marking MMS ID as processed")
-                                            Settings.removePendingMmsRecord(applicationContext, recordKey)
-                                        }
+                        when (lookup) {
+                            is MmsLookupResult.Found -> {
+                                val mms = lookup.mms
+                                if (!MmsInboxReader.tryClaimMmsId(applicationContext, mms.id)) {
+                                    continue
+                                }
+                                Settings.bindPendingMmsId(applicationContext, recordKey, mms.id)
+                                var markProcessed = false
+                                try {
+                                    if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {
+                                        Timber.w("[${record.sim}] account changed before deferred upload, dropping record")
+                                        Settings.removePendingMmsRecord(applicationContext, recordKey)
+                                    } else if (mms.from.isBlank()) {
+                                        Timber.w("[${record.sim}] deferred MMS [${mms.id}] has empty sender address, dropping pending record")
+                                        Settings.removePendingMmsRecord(applicationContext, recordKey)
+                                    } else {
+                                        when (uploadDownloadedMms(applicationContext, record, mms)) {
+                                            ReceiveResult.SUCCESS -> {
+                                                markProcessed = true
+                                                Settings.markNotificationKeyProcessed(applicationContext, recordKey)
+                                                Settings.removePendingMmsRecord(applicationContext, recordKey)
+                                            }
 
-                                        ReceiveResult.RETRYABLE_ERROR -> {
-                                            hasRetryableFailure = true
+                                            ReceiveResult.CLIENT_ERROR -> {
+                                                Timber.e("[${record.sim}] API rejected deferred MMS [${mms.id}] with 4xx client error; not marking MMS ID as processed")
+                                                Settings.removePendingMmsRecord(applicationContext, recordKey)
+                                            }
+
+                                            ReceiveResult.RETRYABLE_ERROR -> {
+                                                hasRetryableFailure = true
+                                            }
                                         }
                                     }
+                                } finally {
+                                    MmsInboxReader.releaseMmsId(applicationContext, mms.id, markProcessed = markProcessed)
                                 }
-                            } finally {
-                                MmsInboxReader.releaseMmsId(applicationContext, mms.id, markProcessed = markProcessed)
+                            }
+
+                            is MmsLookupResult.AlreadyProcessed -> {
+                                Settings.markNotificationKeyProcessed(applicationContext, recordKey)
+                                Settings.removePendingMmsRecord(applicationContext, recordKey)
+                            }
+
+                            is MmsLookupResult.ReadError -> {
+                                hasRetryableFailure = true
+                            }
+
+                            is MmsLookupResult.NotReady -> {
+                                // Still waiting for user/carrier download.
                             }
                         }
-
-                        is MmsLookupResult.AlreadyProcessed -> {
-                            Settings.removePendingMmsRecord(applicationContext, recordKey)
-                        }
-
-                        is MmsLookupResult.ReadError -> {
-                            hasRetryableFailure = true
-                        }
-
-                        is MmsLookupResult.NotReady -> {
-                            // Still waiting for user/carrier download.
-                        }
+                    } finally {
+                        MmsInboxReader.releasePendingKey(recordKey)
                     }
-                } finally {
-                    MmsInboxReader.releasePendingKey(recordKey)
                 }
             }
 
