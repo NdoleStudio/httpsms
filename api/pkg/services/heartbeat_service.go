@@ -231,12 +231,16 @@ func (service *HeartbeatService) phoneMonitor(ctx context.Context, params *Heart
 			UpdatedAt:   time.Now().UTC(),
 		}
 
-		if err = service.monitorRepository.Store(ctx, monitor); err != nil {
-			return nil, false, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot save heartbeat monitor for owner [%s] and user [%s]", monitor.Owner, monitor.UserID))
+		created, createErr := service.monitorRepository.CreateIfAbsent(ctx, monitor)
+		if createErr != nil {
+			return nil, false, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(createErr, "cannot save heartbeat monitor for owner [%s] and user [%s]", monitor.Owner, monitor.UserID))
+		}
+		if created {
+			ctxLogger.Info(fmt.Sprintf("heartbeat monitor saved with id [%s] for owner [%s] and user [%s]", monitor.ID, monitor.Owner, monitor.UserID))
+			return monitor, true, nil
 		}
 
-		ctxLogger.Info(fmt.Sprintf("heartbeat monitor saved with id [%s] for owner [%s] and user [%s]", monitor.ID, monitor.Owner, monitor.UserID))
-		return monitor, true, nil
+		monitor, err = service.monitorRepository.Load(ctx, params.UserID, params.Owner)
 	}
 
 	if err != nil {

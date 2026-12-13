@@ -10,8 +10,8 @@ import (
 
 // HeartbeatMonitorRepository loads and persists an entities.HeartbeatMonitor
 type HeartbeatMonitorRepository interface {
-	// Store a new entities.HeartbeatMonitor
-	Store(ctx context.Context, heartbeat *entities.HeartbeatMonitor) error
+	// CreateIfAbsent returns true if it inserted the monitor for this user and owner.
+	CreateIfAbsent(ctx context.Context, monitor *entities.HeartbeatMonitor) (bool, error)
 
 	// Load a phone by user and phone number
 	Load(ctx context.Context, userID entities.UserID, phoneNumber string) (*entities.HeartbeatMonitor, error)

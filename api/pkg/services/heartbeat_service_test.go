@@ -42,10 +42,27 @@ type heartbeatServiceMonitorRepository struct {
 	monitor        *entities.HeartbeatMonitor
 	err            error
 	updateQueueErr error
+	onMissing      func()
 }
 
 func (repository *heartbeatServiceMonitorRepository) Load(context.Context, entities.UserID, string) (*entities.HeartbeatMonitor, error) {
+	if repository.monitor == nil && repository.err == nil {
+		if repository.onMissing != nil {
+			onMissing := repository.onMissing
+			repository.onMissing = nil
+			onMissing()
+		}
+		return nil, stacktrace.NewErrorWithCode(repositories.ErrCodeNotFound, "monitor not found")
+	}
 	return repository.monitor, repository.err
+}
+
+func (repository *heartbeatServiceMonitorRepository) CreateIfAbsent(_ context.Context, monitor *entities.HeartbeatMonitor) (bool, error) {
+	if repository.monitor != nil {
+		return false, nil
+	}
+	repository.monitor = monitor
+	return true, nil
 }
 
 func (repository *heartbeatServiceMonitorRepository) UpdateQueueID(_ context.Context, _ uuid.UUID, queueID string) error {
@@ -71,6 +88,31 @@ func (queue *heartbeatServiceQueue) Enqueue(ctx context.Context, task *PushQueue
 		return "", err
 	}
 	return fmt.Sprintf("queue-%d", len(queue.events)), nil
+}
+
+func TestHeartbeatServiceStoreMonitor_OverlappingPhoneUpdatesShareFirstCheck(t *testing.T) {
+	logger := &phoneNotificationLogger{}
+	tracer := telemetry.NewOtelLogger("test", logger)
+	queue := &heartbeatServiceQueue{}
+	repository := &heartbeatServiceMonitorRepository{}
+	service := NewHeartbeatService(logger, tracer, &heartbeatServiceRepository{}, repository,
+		NewEventDispatcher(logger, tracer, nil, queue, PushQueueConfig{}))
+	params := &HeartbeatMonitorStoreParams{
+		UserID: "user-1", Owner: "+18005550199", PhoneID: uuid.New(), Source: "https://example.com",
+	}
+
+	var firstID uuid.UUID
+	// Deliver a second update between the first update's missing read and insert.
+	repository.onMissing = func() {
+		first, err := service.StoreMonitor(t.Context(), params)
+		require.NoError(t, err)
+		firstID = first.ID
+	}
+	monitor, err := service.StoreMonitor(t.Context(), params)
+	require.NoError(t, err)
+	require.Equal(t, firstID, monitor.ID)
+	require.Equal(t, "queue-1", monitor.QueueID)
+	require.Len(t, queue.events, 1)
 }
 
 func TestHeartbeatService_RestartsChecksAfterHistoryExpires(t *testing.T) {

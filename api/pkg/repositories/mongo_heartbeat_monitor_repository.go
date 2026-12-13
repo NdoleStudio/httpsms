@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
@@ -34,19 +35,20 @@ func NewMongoHeartbeatMonitorRepository(
 	}
 }
 
-func (repository *mongoHeartbeatMonitorRepository) Store(ctx context.Context, monitor *entities.HeartbeatMonitor) error {
+func (repository *mongoHeartbeatMonitorRepository) CreateIfAbsent(ctx context.Context, monitor *entities.HeartbeatMonitor) (bool, error) {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
 	ctx, cancel := context.WithTimeout(ctx, dbOperationDuration)
 	defer cancel()
 
-	_, err := repository.collection.InsertOne(ctx, monitor)
+	filter := bson.D{{Key: "user_id", Value: monitor.UserID}, {Key: "owner", Value: monitor.Owner}}
+	result, err := repository.collection.UpdateOne(ctx, filter, bson.D{{Key: "$setOnInsert", Value: monitor}}, options.UpdateOne().SetUpsert(true))
 	if err != nil {
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot save heartbeat monitor with ID [%s]", monitor.ID))
+		return false, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot create heartbeat monitor with ID [%s]", monitor.ID))
 	}
 
-	return nil
+	return result.UpsertedCount == 1, nil
 }
 
 func (repository *mongoHeartbeatMonitorRepository) Load(ctx context.Context, userID entities.UserID, phoneNumber string) (*entities.HeartbeatMonitor, error) {

@@ -13,6 +13,7 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/stacktrace"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // gormHeartbeatRepository is responsible for persisting entities.Heartbeat
@@ -123,19 +124,22 @@ func (repository *gormHeartbeatMonitorRepository) Index(ctx context.Context, use
 	return heartbeats, nil
 }
 
-// Store a new heartbeat monitor
-func (repository *gormHeartbeatMonitorRepository) Store(ctx context.Context, heartbeatMonitor *entities.HeartbeatMonitor) error {
+func (repository *gormHeartbeatMonitorRepository) CreateIfAbsent(ctx context.Context, monitor *entities.HeartbeatMonitor) (bool, error) {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
 	ctx, cancel := context.WithTimeout(ctx, dbOperationDuration)
 	defer cancel()
 
-	if err := repository.db.WithContext(ctx).Create(heartbeatMonitor).Error; err != nil {
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot save heartbeatMonitor monitor with ID [%s]", heartbeatMonitor.ID))
+	result := repository.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "user_id"}, {Name: "owner"}},
+		DoNothing: true,
+	}).Create(monitor)
+	if result.Error != nil {
+		return false, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(result.Error, "cannot create heartbeat monitor with ID [%s]", monitor.ID))
 	}
 
-	return nil
+	return result.RowsAffected == 1, nil
 }
 
 // Load a heartbeat monitor by userID and owner

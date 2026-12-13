@@ -235,6 +235,8 @@ CLOUDFLARE_TURNSTILE_SECRET_KEY=
 
 ### 6. Build and Run
 
+**Upgrading an existing heartbeat database:** If `heartbeat_monitors` contains duplicates for `(user_id, owner)`, back up the database, pause writes, and remove the duplicates before creating the unique index.
+
 - Build and run the API, the web UI, database and cache using the `docker-compose.yml` file. It takes a while for build and download all the docker images.
   When it's finished, you'll be able to access the web UI at http://localhost:3000 and the API at http://localhost:8000
 

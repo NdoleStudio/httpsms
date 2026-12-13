@@ -92,11 +92,13 @@ jobs:
           fi
           sleep 2
 
-      - name: Run Handler Integration Tests
+      - name: Run API Integration Tests
         working-directory: ./api
         env:
           USER_API_KEY: test-user-api-key
-        run: go test -tags integration -v -timeout 60s ./pkg/handlers
+          TEST_HEARTBEAT_SQL_DSN: postgresql://root@localhost:26257/httpsms?sslmode=disable
+          TEST_HEARTBEAT_MONGODB_URI: mongodb://httpsms:testpassword@localhost:27017/?authSource=admin&appName=heartbeat_monitor_test
+        run: go test -tags integration -v -timeout 60s ./pkg/handlers ./pkg/repositories
 
       - name: Run End-to-End Integration Tests
         working-directory: ./tests
