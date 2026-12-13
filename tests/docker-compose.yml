@@ -135,7 +135,7 @@ services:
     build:
       context: ../mcp
     ports:
-      - "8082:8080"
+      - "127.0.0.1:8082:8080"
     depends_on:
       api:
         condition: service_healthy

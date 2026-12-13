@@ -568,7 +568,9 @@ func (s *Server) redirect(w http.ResponseWriter, r *http.Request, target string)
 		_ = s.templates.ExecuteTemplate(w, "callback", target)
 		return
 	}
-	http.Redirect(w, r, target, http.StatusFound)
+	// target comes from a registered callback matched in HandleAuthorize,
+	// or the same callback bound to a consumed authorization transaction.
+	http.Redirect(w, r, target, http.StatusFound) // nosemgrep: go.lang.security.injection.open-redirect.open-redirect
 }
 
 // redirectError redirects to redirectURI with the given OAuth error code

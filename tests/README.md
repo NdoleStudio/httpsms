@@ -69,6 +69,8 @@ The adapter emulator's HTTPS endpoint uses a two-day throwaway CA and server cer
 
 ### MCP identity and signing keys
 
+The test runner exercises the container's HTTP listener, not Cloud Run's TLS ingress. Compose publishes the MCP port only on `127.0.0.1`, and authenticated MCP clients dial that loopback port directly without proxies or redirects. This exception is for disposable local test credentials, not remote endpoints.
+
 `generate-firebase-credentials.sh` generates every credential the stack needs, all throwaway and all git-ignored:
 
 | Artifact                                         | Used by                                                                        |

@@ -48,7 +48,9 @@ func TestBrowserFollowsCrossOriginConsentCallback(t *testing.T) {
 	defer issuer.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, browser, "--headless", "--no-first-run", "--disable-background-networking", "--disable-extensions", "--user-data-dir="+t.TempDir(), "--dump-dom", issuer.URL+"/consent")
+	// Opt-in local test: the developer selects the browser binary, no shell
+	// is involved, and all arguments originate from this test (not HTTP input).
+	cmd := exec.CommandContext(ctx, browser, "--headless", "--no-first-run", "--disable-background-networking", "--disable-extensions", "--user-data-dir="+t.TempDir(), "--dump-dom", issuer.URL+"/consent") // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command, go_subproc_rule-subproc
 	require.NoError(t, cmd.Run())
 	select {
 	case query := <-callback:
