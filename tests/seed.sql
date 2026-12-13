@@ -98,7 +98,7 @@ INSERT INTO phones (
     'a1b2c3d4-0000-4000-8000-000000000001',
     'mcp-test-user-id',
     '+18885550101',
-    60,
+    30,
     'SIM1',
     2,
     600,
@@ -124,6 +124,16 @@ INSERT INTO message_threads (
     NOW(),
     NOW(),
     NOW()
+) ON CONFLICT (id) DO NOTHING;
+
+-- Positive control for the cross-user message read tests.
+INSERT INTO messages (
+    id, user_id, owner, contact, type, status, content, sim,
+    request_received_at, created_at, updated_at, order_timestamp
+) VALUES (
+    'a1b2c3d4-0000-4000-8000-000000000003', 'mcp-test-user-id',
+    '+18885550101', '+18885550202', 'mobile-originated', 'received',
+    'Seeded MCP integration thread', 'SIM1', NOW(), NOW(), NOW(), NOW()
 ) ON CONFLICT (id) DO NOTHING;
 
 -- System user (for event queue auth)

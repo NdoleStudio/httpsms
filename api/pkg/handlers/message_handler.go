@@ -552,21 +552,22 @@ func (h *MessageHandler) Search(c fiber.Ctx) error {
 
 // Incoming returns a filtered list of mobile-originated messages of a user
 // @Summary      Search incoming messages of a user
-// @Description  This returns the list of mobile-originated messages received by the user's phones. This route is scoped to messages:read and never returns other message types
+// @Description  Returns only the authenticated user's mobile-originated messages. Accepts the usual API credentials or an operation-bound MCP delegation bearer token with the messages:read scope.
 // @Security	 ApiKeyAuth
 // @Tags         Messages
 // @Accept       json
 // @Produce      json
-// @Param        owners		query  string  	false 	"the owner's phone numbers" 		default(+18005550199,+18005550100)
-// @Param        statuses		query  string  	false 	"filter by message status"
+// @Param        owners		query  []string	false 	"owner phone numbers; omit for all of the user's phones" collectionFormat(multi)
+// @Param        statuses		query  []string	false 	"message statuses (received only)" collectionFormat(multi)
 // @Param        skip		query  int  	false	"number of messages to skip"		minimum(0)
 // @Param        query		query  string  	false 	"filter messages containing query"
-// @Param        sort_by		query  string  	false 	"field used to sort the messages"
+// @Param        sort_by		query  string  	false 	"field used to sort the messages; defaults to created_at" Enums(created_at,owner,contact,status)
 // @Param        sort_descending	query  bool  	false 	"sort messages in descending order"
-// @Param        limit		query  int  	false	"number of messages to return"		minimum(1)	maximum(200)
+// @Param        limit		query  int  	false	"number of messages to return"		minimum(1)	maximum(200) default(100)
 // @Success      200 		{object}	responses.MessagesResponse
 // @Failure      400		{object}	responses.BadRequest
 // @Failure 	 401    	{object}	responses.Unauthorized
+// @Failure      403    	"MCP token cannot access this API operation"
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /messages/incoming [get]

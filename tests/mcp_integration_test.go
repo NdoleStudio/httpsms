@@ -603,7 +603,7 @@ func TestMCPToolsThroughRealStack(t *testing.T) {
 	tokens := completeOAuthCodeFlow(t, mcpAllScopes)
 	session := newMCPClient(t, tokens.AccessToken, mcpProtocolLatest)
 
-	phone := setupPhoneForUser(ctx, t, mcpTestUserAPIKey, 60)
+	phone := setupPhoneForUser(ctx, t, mcpTestUserAPIKey, 30)
 	contact := randomPhoneNumber()
 
 	t.Run("list_phones returns the registered phone", func(t *testing.T) {
@@ -833,11 +833,14 @@ func TestMCPUserDataIsolation(t *testing.T) {
 			} `json:"messages"`
 			Count int `json:"count"`
 		}
-		decodeToolOutput(t, callMCPTool(t, isolatedSession, "list_thread_messages", map[string]any{
+		args := map[string]any{
 			"owner":   mcpSeededPhoneNumber,
 			"contact": mcpSeededThreadContact,
 			"limit":   20,
-		}), &output)
+		}
+		decodeToolOutput(t, callMCPTool(t, ownerSession, "list_thread_messages", args), &output)
+		require.NotEmpty(t, output.Messages, "isolation requires a message owned by the other user")
+		decodeToolOutput(t, callMCPTool(t, isolatedSession, "list_thread_messages", args), &output)
 
 		assert.Empty(t, output.Messages, "naming another user's thread must never disclose its messages")
 		assert.Zero(t, output.Count)
@@ -850,10 +853,14 @@ func TestMCPUserDataIsolation(t *testing.T) {
 			} `json:"messages"`
 			Count int `json:"count"`
 		}
-		decodeToolOutput(t, callMCPTool(t, isolatedSession, "list_incoming_messages", map[string]any{
+		args := map[string]any{
 			"owners": []string{mcpSeededPhoneNumber},
+			"query":  "Seeded MCP integration thread",
 			"limit":  20,
-		}), &output)
+		}
+		decodeToolOutput(t, callMCPTool(t, ownerSession, "list_incoming_messages", args), &output)
+		require.NotEmpty(t, output.Messages, "isolation requires a matching incoming message owned by the other user")
+		decodeToolOutput(t, callMCPTool(t, isolatedSession, "list_incoming_messages", args), &output)
 
 		assert.Empty(t, output.Messages, "the isolated user must never see another user's incoming messages")
 		assert.Zero(t, output.Count)
@@ -1022,7 +1029,7 @@ func TestMCPCreatePhoneAPIKey(t *testing.T) {
 	requestJSONAs(ctx, t, http.MethodPut, "/v1/phones", mcpPhoneAPIKeyUserAPIKey, map[string]any{
 		"phone_number":               phoneNumber,
 		"fcm_token":                  fcmToken,
-		"messages_per_minute":        60,
+		"messages_per_minute":        30,
 		"max_send_attempts":          2,
 		"message_expiration_seconds": 600,
 		"sim":                        "SIM1",
@@ -1172,24 +1179,37 @@ func TestMCPRotateUserAPIKeyLegacyConfirmation(t *testing.T) {
 
 	tokens := completeOAuthCodeFlowAs(t, mcpRotationUserID, mcpRotationUserEmail, []string{"user-api-key:rotate"})
 
-	previousAPIKey := establishRotationUserAPIKey(t, tokens)
+	previousAPIKey := bootstrapPrimaryAPIKey(t, mcpRotationUserID)
 
-	// MRTR is disabled so the confirmation prompt is returned to the test
-	// verbatim, which is exactly what a legacy client that cannot complete an
-	// elicitation sees.
-	session := newMCPClient(t, tokens.AccessToken, mcpProtocolLatest, func(options *mcp.ClientOptions) {
-		options.MultiRoundTrip = &mcp.MultiRoundTripOptions{Disabled: true}
-	})
+	call := func(t *testing.T, arguments map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		resp, rpc := callLegacyMCP(t, tokens.AccessToken, mcpProtocolPrevious, "tools/call", map[string]any{
+			"name": "rotate_user_api_key", "arguments": arguments,
+		})
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Nil(t, rpc.Error)
+		var result mcp.CallToolResult
+		require.NoError(t, json.Unmarshal(rpc.Result, &result))
+		return &result
+	}
 
-	prompt := callMCPTool(t, session, "rotate_user_api_key", map[string]any{})
-	require.False(t, prompt.IsError, "the first call must ask for confirmation, not fail: %s", toolResultText(prompt))
-	require.NotEmpty(t, prompt.RequestState, "the first call must return a confirmation handle")
-	require.Contains(t, prompt.InputRequests, "confirm_rotation")
-	assert.Nil(t, prompt.StructuredContent, "an unconfirmed call must never rotate anything")
+	prompt := call(t, map[string]any{})
+	require.False(t, prompt.IsError)
+	require.Empty(t, prompt.RequestState)
+	require.Empty(t, prompt.InputRequests)
 
 	assertAPIKeyAccepted(t, previousAPIKey, "the primary API key must survive an unconfirmed call")
 
-	handle := prompt.RequestState
+	var pending struct {
+		Handle  string          `json:"confirmation_handle"`
+		Warning string          `json:"warning"`
+		User    json.RawMessage `json:"user"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(prompt)), &pending))
+	require.NotEmpty(t, pending.Handle)
+	require.NotEmpty(t, pending.Warning)
+	require.True(t, len(pending.User) == 0, "an unconfirmed call must not return a user or primary key")
+	handle := pending.Handle
 
 	var rotated struct {
 		User struct {
@@ -1199,7 +1219,7 @@ func TestMCPRotateUserAPIKeyLegacyConfirmation(t *testing.T) {
 		Sensitive bool   `json:"sensitive"`
 		Warning   string `json:"warning"`
 	}
-	confirmed := callMCPTool(t, session, "rotate_user_api_key", map[string]any{"confirmation_handle": handle})
+	confirmed := call(t, map[string]any{"confirmation_handle": handle})
 	decodeToolOutput(t, confirmed, &rotated)
 
 	require.Equal(t, mcpRotationUserID, rotated.User.ID)
@@ -1213,7 +1233,7 @@ func TestMCPRotateUserAPIKeyLegacyConfirmation(t *testing.T) {
 	assertAPIKeyAccepted(t, rotated.User.APIKey, "the replacement primary API key must work")
 
 	t.Run("a redeemed confirmation handle cannot be replayed", func(t *testing.T) {
-		replay := callMCPTool(t, session, "rotate_user_api_key", map[string]any{"confirmation_handle": handle})
+		replay := call(t, map[string]any{"confirmation_handle": handle})
 		require.True(t, replay.IsError, "a redeemed confirmation handle must be refused")
 		assert.Contains(t, toolResultText(replay), "confirmation")
 
@@ -1221,7 +1241,7 @@ func TestMCPRotateUserAPIKeyLegacyConfirmation(t *testing.T) {
 	})
 
 	t.Run("an unknown confirmation handle is refused", func(t *testing.T) {
-		unknown := callMCPTool(t, session, "rotate_user_api_key", map[string]any{"confirmation_handle": uuid.NewString()})
+		unknown := call(t, map[string]any{"confirmation_handle": uuid.NewString()})
 		require.True(t, unknown.IsError)
 		assert.Contains(t, toolResultText(unknown), "confirmation")
 	})

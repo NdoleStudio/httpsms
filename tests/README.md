@@ -104,7 +104,7 @@ No secret is committed: the key, certificate, and generated mapping are listed i
 - [x] **MCP incoming vs. search** — `/v1/messages/incoming` serves a delegated token while the CAPTCHA-protected `/v1/messages/search` stays protected
 - [x] **MCP rotation confirmation** — an unconfirmed call never rotates, a legacy confirmation handle and an MRTR elicitation each rotate exactly once, the previous primary key stops working, and a redeemed handle can never be replayed
 - [x] **MCP rate limits** — an exhausted per-user/per-tool budget is rejected before the tool runs, with a structured retry hint, robustly across the UTC hour boundary the budget window is aligned to
-- [x] **MCP user-data isolation** — the MCP user sees its seeded phone and thread while a second, fully isolated user sees no phones, threads, thread messages, or incoming messages, even when naming the other user's phone number explicitly
+- [x] **MCP user-data isolation** — the MCP user sees its seeded phone, thread and incoming message. An isolated user sees none with the same filters, even when naming the other user's phone explicitly.
 - [x] **MCP secret handling** — minted API keys, access tokens, and refresh tokens never appear in the MCP server's logs (and never in a test failure message either)
 
 ## Prerequisites
@@ -147,7 +147,7 @@ docker compose up -d seed
 docker compose wait seed
 ```
 
-The seed container inserts the test users, the immutable seeded MCP phone and message thread, and their API keys into CockroachDB after the API has run its GORM migrations. It is idempotent (`ON CONFLICT ... DO NOTHING`), so re-running it against an already-seeded database is harmless.
+The seed container inserts the test users, their API keys and the immutable MCP phone, thread and incoming message into CockroachDB after the API has run its GORM migrations. It is idempotent (`ON CONFLICT ... DO NOTHING`), so re-running it against an already-seeded database is harmless.
 
 ### 4. Run Tests
 
@@ -216,7 +216,7 @@ The adapter emulator's HTTPS callback port (`9091`) is only reached over the Doc
 Integration tests run automatically in the `integration-tests` job of [`.github/workflows/ci.yaml`](../.github/workflows/ci.yaml):
 
 - **Trigger**: Push to `main` or pull request targeting `main`
-- **Flow**: Generates credentials (including the MCP signing key, certificate, and WireMock certificate mapping) and the adapter CA/server certificates → Builds the API, MCP, and adapter emulator images → Starts the Docker stack → Waits for the MongoDB, API, MCP, and adapter emulator health checks → Seeds the DB → Runs the MCP unit tests (`go test -race -count=1 ./...` in `mcp/`) and builds the MCP server binary → Runs the API handler tests and this suite → Collects logs on failure → Tears down
+- **Flow**: Runs rate-limit and delegated API regression tests → Generates test credentials and certificates → Builds and starts the Docker stack → Waits for healthy services and seeding → Runs the MCP unit tests with the race detector and builds the MCP binary → Runs the API and end-to-end integration tests → Collects logs on failure → Tears down
 - **Gate**: After integration tests pass, CI builds the web frontend and, on pushes to `main`, deploys the API in parallel. Cloudflare and Firebase deployments wait for both jobs. Pull requests do not deploy. The API and web use the GitHub Actions run ID as their version.
 
 ## Test Data

@@ -18,7 +18,7 @@ type MessageIncoming struct {
 	Statuses       []string `json:"statuses" query:"statuses"`
 	Query          string   `json:"query" query:"query"`
 	SortBy         string   `json:"sort_by" query:"sort_by"`
-	SortDescending bool     `json:"sort_descending" query:"sort_descending"`
+	SortDescending *bool    `json:"sort_descending" query:"sort_descending"`
 	Limit          string   `json:"limit" query:"limit"`
 }
 
@@ -38,7 +38,10 @@ func (input *MessageIncoming) Sanitize() MessageIncoming {
 	input.SortBy = strings.TrimSpace(input.SortBy)
 	if input.SortBy == "" {
 		input.SortBy = "created_at"
-		input.SortDescending = true
+		if input.SortDescending == nil {
+			descending := true
+			input.SortDescending = &descending
+		}
 	}
 
 	return *input
@@ -56,7 +59,7 @@ func (input MessageIncoming) ToSearchParams(userID entities.UserID) *services.Me
 			Skip:           input.getInt(input.Skip),
 			Query:          input.Query,
 			SortBy:         input.SortBy,
-			SortDescending: input.SortDescending,
+			SortDescending: input.SortDescending != nil && *input.SortDescending,
 			Limit:          input.getInt(input.Limit),
 		},
 		UserID:   userID,

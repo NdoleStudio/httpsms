@@ -718,7 +718,7 @@ func callLegacyMCP(t *testing.T, accessToken, protocolVersion, method string, pa
 
 	var decoded jsonRPCResponse
 	if len(raw) > 0 && response.StatusCode < http.StatusBadRequest {
-		require.NoError(t, json.Unmarshal(raw, &decoded), "response body: %s", string(raw))
+		require.NoError(t, json.Unmarshal(raw, &decoded))
 	}
 
 	return response, decoded
@@ -880,7 +880,7 @@ func requestJSONAs(
 			continue
 		}
 
-		require.Equal(t, expectedStatus, response.StatusCode, "%s %s: %s", method, path, string(body))
+		require.Equal(t, expectedStatus, response.StatusCode, "%s %s: %s", method, path, redactSecrets(string(body)))
 		if output != nil {
 			require.NoError(t, json.Unmarshal(body, output))
 		}

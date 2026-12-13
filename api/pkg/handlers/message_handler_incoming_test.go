@@ -95,7 +95,7 @@ func TestMessageHandlerIncoming_ForcesMobileOriginatedType(t *testing.T) {
 	})
 	handler.RegisterRoutes(app)
 
-	req := httptest.NewRequest(http.MethodGet, "/v1/messages/incoming?owners=%2B18005550199&limit=25&skip=0", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/messages/incoming?owners=%2B18005550199&owners=%2B18005550100&limit=25&skip=3&sort_descending=false", nil)
 
 	resp, err := app.Test(req, fiber.TestConfig{Timeout: time.Second})
 
@@ -103,7 +103,11 @@ func TestMessageHandlerIncoming_ForcesMobileOriginatedType(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, []entities.MessageType{entities.MessageTypeMobileOriginated}, repository.searchTypes)
 	require.Equal(t, entities.UserID("user-id"), repository.searchUserID)
-	require.Equal(t, []string{"+18005550199"}, repository.searchOwners)
+	require.Equal(t, []string{"+18005550199", "+18005550100"}, repository.searchOwners)
+	require.Equal(t, "created_at", repository.searchParams.SortBy)
+	require.False(t, repository.searchParams.SortDescending)
+	require.Equal(t, 3, repository.searchParams.Skip)
+	require.Equal(t, 25, repository.searchParams.Limit)
 }
 
 func TestMessageHandlerIncoming_ReturnsUnprocessableEntityForInvalidOwner(t *testing.T) {

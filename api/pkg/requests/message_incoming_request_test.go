@@ -9,11 +9,10 @@ import (
 
 func TestMessageIncomingToSearchParamsForcesMobileOriginated(t *testing.T) {
 	request := MessageIncoming{
-		Owners:         []string{"+18005550199"},
-		Statuses:       []string{"received"},
-		SortBy:         "created_at",
-		SortDescending: true,
-		Limit:          "25",
+		Owners:   []string{"+18005550199"},
+		Statuses: []string{"received"},
+		SortBy:   "created_at",
+		Limit:    "25",
 	}
 
 	params := request.Sanitize().ToSearchParams(entities.UserID("user-id"))
@@ -31,7 +30,7 @@ func TestMessageIncomingSanitizeSetsDefaults(t *testing.T) {
 	assert.Equal(t, "0", sanitized.Skip)
 	assert.Equal(t, "100", sanitized.Limit)
 	assert.Equal(t, "created_at", sanitized.SortBy)
-	assert.True(t, sanitized.SortDescending)
+	assert.True(t, sanitized.ToSearchParams("user-id").SortDescending)
 }
 
 func TestMessageIncomingToSearchParamsSetsUserIDAndOwners(t *testing.T) {

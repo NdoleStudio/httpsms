@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -254,17 +253,6 @@ func (validator MessageHandlerValidator) ValidateMessageIndex(_ context.Context,
 	v := govalidator.New(govalidator.Options{
 		Data: &request,
 		Rules: govalidator.MapData{
-			"limit": []string{
-				"required",
-				"numeric",
-				"min:1",
-				"max:20",
-			},
-			"skip": []string{
-				"required",
-				"numeric",
-				"min:0",
-			},
 			"contact": []string{
 				"required",
 				"min:1",
@@ -278,7 +266,7 @@ func (validator MessageHandlerValidator) ValidateMessageIndex(_ context.Context,
 			},
 		},
 	})
-	return v.ValidateStruct()
+	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 20)
 }
 
 // ValidateMessageSearch validates the requests.MessageSearch request
@@ -315,14 +303,6 @@ func (validator MessageHandlerValidator) ValidateMessageSearch(ctx context.Conte
 					"status",
 				}, ","),
 			},
-			"limit": []string{
-				"required",
-				"numeric",
-			},
-			"skip": []string{
-				"required",
-				"numeric",
-			},
 			"query": []string{
 				"max:50",
 			},
@@ -332,8 +312,7 @@ func (validator MessageHandlerValidator) ValidateMessageSearch(ctx context.Conte
 		},
 	})
 
-	errors := v.ValidateStruct()
-	validateMessageSearchPagination(errors, request.Limit, request.Skip)
+	errors := validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 200)
 	if len(errors) > 0 {
 		return errors
 	}
@@ -364,31 +343,12 @@ func (validator MessageHandlerValidator) ValidateMessageIncoming(_ context.Conte
 					"status",
 				}, ","),
 			},
-			"limit": []string{
-				"required",
-				"numeric",
-			},
-			"skip": []string{
-				"required",
-				"numeric",
-			},
 			"query": []string{
 				"max:50",
 			},
 		},
 	})
-	errors := v.ValidateStruct()
-	validateMessageSearchPagination(errors, request.Limit, request.Skip)
-	return errors
-}
-
-func validateMessageSearchPagination(errors url.Values, limitValue, skipValue string) {
-	if limit, err := strconv.Atoi(limitValue); err != nil || limit < 1 || limit > 200 {
-		errors.Add("limit", "The limit must be between 1 and 200")
-	}
-	if skip, err := strconv.Atoi(skipValue); err != nil || skip < 0 {
-		errors.Add("skip", "The skip must be at least 0")
-	}
+	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 200)
 }
 
 // ValidateMessageEvent validates the requests.MessageEvent request
