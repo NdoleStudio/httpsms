@@ -411,21 +411,125 @@ class MmsParserTest {
 
     @Test
     fun resolveExactCandidateMatch_retiresProcessedAndDefersInFlightInsteadOfFallingBack() {
+        val nowMs = 7_000_000L
         val exactProcessed = MmsInboxCandidate(id = 70, transactionId = "T70", contentLocation = "http://mms/70", dateSeconds = 7000, from = "+15551234567", subscriptionId = 1)
         val exactInFlight = MmsInboxCandidate(id = 71, transactionId = "T71", contentLocation = "http://mms/71", dateSeconds = 7001, from = "+15551234567", subscriptionId = 1)
 
         assertEquals(
             ExactCandidateResolution.AlreadyProcessed,
-            MmsParser.resolveExactCandidateMatch(listOf(exactProcessed), expectedSubscriptionId = 1, processedIds = setOf(70L), inFlightIds = emptySet())
+            MmsParser.resolveExactCandidateMatch(
+                candidates = listOf(exactProcessed),
+                expectedSubscriptionId = 1,
+                expectedContentLocation = "http://mms/70",
+                maxExistingMmsId = 69L,
+                receivedAtMillis = nowMs,
+                processedIds = setOf(70L),
+                inFlightIds = emptySet()
+            )
         )
         assertEquals(
             ExactCandidateResolution.InFlight,
-            MmsParser.resolveExactCandidateMatch(listOf(exactInFlight), expectedSubscriptionId = 1, processedIds = emptySet(), inFlightIds = setOf(71L))
+            MmsParser.resolveExactCandidateMatch(
+                candidates = listOf(exactInFlight),
+                expectedSubscriptionId = 1,
+                expectedContentLocation = "http://mms/71",
+                maxExistingMmsId = 69L,
+                receivedAtMillis = nowMs,
+                processedIds = emptySet(),
+                inFlightIds = setOf(71L)
+            )
         )
         assertEquals(
             ExactCandidateResolution.Available(exactInFlight),
-            MmsParser.resolveExactCandidateMatch(listOf(exactInFlight), expectedSubscriptionId = 1, processedIds = emptySet(), inFlightIds = emptySet())
+            MmsParser.resolveExactCandidateMatch(
+                candidates = listOf(exactInFlight),
+                expectedSubscriptionId = 1,
+                expectedContentLocation = "http://mms/71",
+                maxExistingMmsId = 69L,
+                receivedAtMillis = nowMs,
+                processedIds = emptySet(),
+                inFlightIds = emptySet()
+            )
         )
+    }
+
+    @Test
+    fun resolveExactCandidateMatch_ignoresHistoricalOrConflictingTransactionIdReuse() {
+        val nowMs = 10_000_000L
+        val conflictingLocation = MmsInboxCandidate(
+            id = 50,
+            transactionId = "REUSED_TR",
+            contentLocation = "http://mms/old-location",
+            dateSeconds = 10_000L,
+            from = "+15551234567",
+            subscriptionId = 1
+        )
+        assertEquals(
+            ExactCandidateResolution.NoMatch,
+            MmsParser.resolveExactCandidateMatch(
+                candidates = listOf(conflictingLocation),
+                expectedSubscriptionId = 1,
+                expectedContentLocation = "http://mms/new-location",
+                maxExistingMmsId = 80L,
+                receivedAtMillis = nowMs,
+                processedIds = setOf(50L),
+                inFlightIds = emptySet()
+            )
+        )
+
+        val historicalRow = MmsInboxCandidate(
+            id = 12,
+            transactionId = "REUSED_TR",
+            contentLocation = null,
+            dateSeconds = 10_000L - 3600L, // 1 hour older than notification and <= maxExistingMmsId
+            from = "+15551234567",
+            subscriptionId = 1
+        )
+        assertEquals(
+            ExactCandidateResolution.NoMatch,
+            MmsParser.resolveExactCandidateMatch(
+                candidates = listOf(historicalRow),
+                expectedSubscriptionId = 1,
+                expectedContentLocation = "http://mms/new-location",
+                maxExistingMmsId = 80L,
+                receivedAtMillis = nowMs,
+                processedIds = setOf(12L),
+                inFlightIds = emptySet()
+            )
+        )
+    }
+
+    @Test
+    fun phoneNumbersMatch_doesNotConflateEmailOrAlphanumericSenders() {
+        assertFalse(MmsParser.phoneNumbersMatch("alice1@example.com", "bob1@example.net"))
+        assertTrue(MmsParser.phoneNumbersMatch("Alice@Example.com", "alice@example.com"))
+        assertFalse(MmsParser.phoneNumbersMatch("Bank1", "Shop1"))
+        assertTrue(MmsParser.phoneNumbersMatch("+15551234567", "(555) 123-4567"))
+    }
+
+    @Test
+    fun pendingMmsRecord_upsertPreservesOriginalSnapshotOnRepeatNotification() {
+        val original = PendingMmsRecord(
+            sim = "SIM1",
+            to = "+15550001111",
+            from = "+15552223333",
+            timestamp = "2026-12-13T12:00:00.000000000Z",
+            transactionId = "TR1",
+            contentLocation = "http://mms/1",
+            subscriptionId = 1,
+            maxExistingMmsId = 100L,
+            receivedAtMillis = 1000L,
+            accountFingerprint = "fp-1"
+        )
+        val duplicate = original.copy(
+            timestamp = "2026-12-13T12:01:00.000000000Z",
+            maxExistingMmsId = 101L,
+            receivedAtMillis = 61_000L
+        )
+
+        val (effective, updatedList) = PendingMmsRecord.upsertPreservingExisting(listOf(original), duplicate, maxRecords = 20)
+        assertEquals(original, effective)
+        assertEquals(listOf(original), updatedList)
     }
 
     @Test
@@ -444,9 +548,9 @@ class MmsParserTest {
 
     @Test
     fun computeAccountFingerprint_changesAcrossAccountsAndServers() {
-        val a = MmsParser.computeAccountFingerprint("https://api.httpsms.com", "key-a", "user-1")
-        val b = MmsParser.computeAccountFingerprint("https://api.httpsms.com", "key-b", "user-2")
-        val c = MmsParser.computeAccountFingerprint("https://selfhosted.example", "key-a", "user-1")
+        val a = MmsParser.computeAccountFingerprint("https://api.httpsms.com", "key-a")
+        val b = MmsParser.computeAccountFingerprint("https://api.httpsms.com", "key-b")
+        val c = MmsParser.computeAccountFingerprint("https://selfhosted.example", "key-a")
 
         assertTrue(a.isNotBlank())
         assertFalse(a == b)

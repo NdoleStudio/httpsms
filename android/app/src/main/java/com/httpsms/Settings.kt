@@ -423,21 +423,27 @@ object Settings {
     }
 
     @Synchronized
-    fun addPendingMmsRecord(context: Context, record: PendingMmsRecord, nowMillis: Long = System.currentTimeMillis()) {
+    fun addPendingMmsRecord(context: Context, record: PendingMmsRecord, nowMillis: Long = System.currentTimeMillis()): PendingMmsRecord {
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         val active = getPendingMmsRecords(context, nowMillis)
-        val key = record.uniqueKey()
-        val updated = (active.filter { it.uniqueKey() != key } + record).takeLast(MAX_PENDING_MMS_RECORDS)
-        prefs.edit()
-            .putString(this.SETTINGS_PENDING_MMS_RECORDS, PendingMmsRecord.serializeList(updated))
-            .apply()
+        val (effective, updated) = PendingMmsRecord.upsertPreservingExisting(active, record, MAX_PENDING_MMS_RECORDS)
+        if (updated != active) {
+            prefs.edit()
+                .putString(this.SETTINGS_PENDING_MMS_RECORDS, PendingMmsRecord.serializeList(updated))
+                .apply()
+        }
+        return effective
+    }
+
+    @Synchronized
+    fun hasPendingMmsRecord(context: Context, uniqueKey: String, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        return getPendingMmsRecords(context, nowMillis).any { it.uniqueKey() == uniqueKey }
     }
 
     fun getAccountFingerprint(context: Context): String {
         return MmsParser.computeAccountFingerprint(
             serverUrl = getServerUrlOrDefault(context).toString(),
-            apiKey = getApiKeyOrDefault(context),
-            userId = getUserID(context)
+            apiKey = getApiKeyOrDefault(context)
         )
     }
 

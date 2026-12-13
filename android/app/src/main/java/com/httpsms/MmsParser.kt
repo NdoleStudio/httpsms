@@ -146,6 +146,22 @@ data class PendingMmsRecord(
         fun pruneExpired(records: List<PendingMmsRecord>, nowMillis: Long): List<PendingMmsRecord> {
             return records.filter { nowMillis - it.receivedAtMillis <= Constants.PENDING_MMS_TTL_MS }
         }
+
+        fun upsertPreservingExisting(
+            existing: List<PendingMmsRecord>,
+            incoming: PendingMmsRecord,
+            maxRecords: Int
+        ): Pair<PendingMmsRecord, List<PendingMmsRecord>> {
+            val key = incoming.uniqueKey()
+            val match = existing.firstOrNull {
+                it.uniqueKey() == key && it.accountFingerprint == incoming.accountFingerprint
+            }
+            if (match != null) {
+                return match to existing
+            }
+            val updated = (existing.filter { it.uniqueKey() != key } + incoming).takeLast(maxRecords)
+            return incoming to updated
+        }
     }
 }
 
@@ -348,10 +364,29 @@ object MmsParser {
     fun resolveExactCandidateMatch(
         candidates: List<MmsInboxCandidate>,
         expectedSubscriptionId: Int,
+        expectedContentLocation: String,
+        maxExistingMmsId: Long,
+        receivedAtMillis: Long,
         processedIds: Set<Long>,
         inFlightIds: Set<Long>
     ): ExactCandidateResolution {
-        val scoped = candidates.filter { matchesSubscription(it.subscriptionId, expectedSubscriptionId) }
+        val cleanExpectedLoc = expectedContentLocation.trim()
+        val minDateSeconds = (receivedAtMillis / 1000L) - FALLBACK_DATE_SKEW_SECONDS
+
+        val scoped = candidates.filter { candidate ->
+            if (!matchesSubscription(candidate.subscriptionId, expectedSubscriptionId)) {
+                return@filter false
+            }
+            val candidateLoc = candidate.contentLocation?.trim().orEmpty()
+            // Reject rows that carry a different content location (carrier reused tr_id).
+            if (cleanExpectedLoc.isNotEmpty() && candidateLoc.isNotEmpty() && candidateLoc != cleanExpectedLoc) {
+                return@filter false
+            }
+            val exactLocationMatch = cleanExpectedLoc.isNotEmpty() && candidateLoc == cleanExpectedLoc
+            val isNewerThanSnapshot = maxExistingMmsId >= 0L && candidate.id > maxExistingMmsId
+            val isRecent = candidate.dateSeconds >= minDateSeconds
+            exactLocationMatch || isNewerThanSnapshot || isRecent
+        }
         if (scoped.isEmpty()) {
             return ExactCandidateResolution.NoMatch
         }
@@ -383,11 +418,11 @@ object MmsParser {
         return Encrypter.encrypt(encryptionKey, truncatedPlain)
     }
 
-    fun computeAccountFingerprint(serverUrl: String, apiKey: String, userId: String): String {
+    fun computeAccountFingerprint(serverUrl: String, apiKey: String): String {
         if (apiKey.isBlank()) {
             return ""
         }
-        return sha256Hex("${serverUrl.trim()}|${apiKey.trim()}|${userId.trim()}").take(32)
+        return sha256Hex("${serverUrl.trim()}|${apiKey.trim()}").take(32)
     }
 
     private fun truncateToMaxChars(text: String, maxChars: Int): String {
@@ -525,6 +560,12 @@ object MmsParser {
         }
         if (cleanA.equals(cleanB, ignoreCase = true)) {
             return true
+        }
+        // Email addresses and alphanumeric sender IDs must match exactly, never by stripped digits.
+        if (cleanA.contains('@') || cleanB.contains('@') ||
+            cleanA.any { it.isLetter() } || cleanB.any { it.isLetter() }
+        ) {
+            return false
         }
         val digitsA = cleanA.filter { it.isDigit() }
         val digitsB = cleanB.filter { it.isDigit() }

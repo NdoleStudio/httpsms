@@ -87,6 +87,17 @@ object MmsInboxReader {
     }
 
     private val inFlightMmsIds = mutableSetOf<Long>()
+    private val inFlightPendingKeys = mutableSetOf<String>()
+
+    @Synchronized
+    fun tryClaimPendingKey(uniqueKey: String): Boolean {
+        return inFlightPendingKeys.add(uniqueKey)
+    }
+
+    @Synchronized
+    fun releasePendingKey(uniqueKey: String) {
+        inFlightPendingKeys.remove(uniqueKey)
+    }
 
     @Synchronized
     fun getInFlightMmsIds(): Set<Long> {
@@ -194,7 +205,17 @@ object MmsInboxReader {
             if (byTrId.queryFailed) {
                 return CandidateSearchResult.ReadError
             }
-            when (val res = MmsParser.resolveExactCandidateMatch(byTrId.candidates, expectedSubscriptionId, processedIds, inFlightIds)) {
+            when (
+                val res = MmsParser.resolveExactCandidateMatch(
+                    candidates = byTrId.candidates,
+                    expectedSubscriptionId = expectedSubscriptionId,
+                    expectedContentLocation = contentLocation,
+                    maxExistingMmsId = maxExistingMmsId,
+                    receivedAtMillis = receivedAtMillis,
+                    processedIds = processedIds,
+                    inFlightIds = inFlightIds
+                )
+            ) {
                 is ExactCandidateResolution.Available -> return resolveCandidateWithSender(context, res.candidate)
                 is ExactCandidateResolution.AlreadyProcessed -> return CandidateSearchResult.AlreadyProcessed
                 is ExactCandidateResolution.InFlight -> return CandidateSearchResult.Deferred
@@ -212,7 +233,17 @@ object MmsInboxReader {
             if (byCtLoc.queryFailed) {
                 return CandidateSearchResult.ReadError
             }
-            when (val res = MmsParser.resolveExactCandidateMatch(byCtLoc.candidates, expectedSubscriptionId, processedIds, inFlightIds)) {
+            when (
+                val res = MmsParser.resolveExactCandidateMatch(
+                    candidates = byCtLoc.candidates,
+                    expectedSubscriptionId = expectedSubscriptionId,
+                    expectedContentLocation = contentLocation,
+                    maxExistingMmsId = maxExistingMmsId,
+                    receivedAtMillis = receivedAtMillis,
+                    processedIds = processedIds,
+                    inFlightIds = inFlightIds
+                )
+            ) {
                 is ExactCandidateResolution.Available -> return resolveCandidateWithSender(context, res.candidate)
                 is ExactCandidateResolution.AlreadyProcessed -> return CandidateSearchResult.AlreadyProcessed
                 is ExactCandidateResolution.InFlight -> return CandidateSearchResult.Deferred
