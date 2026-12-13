@@ -84,7 +84,8 @@ func TestAuthorizationServerMetadataHandlerServesExactFields(t *testing.T) {
 	assert.Equal(t, true, body["client_id_metadata_document_supported"])
 	assert.Equal(t, true, body["authorization_response_iss_parameter_supported"])
 
-	assert.Len(t, body, 11)
+	assert.Equal(t, []any{"none"}, body["token_endpoint_auth_methods_supported"])
+	assert.Len(t, body, 12)
 }
 
 // TestAuthorizationServerMetadataHandlerServesExactJSONDocument pins the
@@ -108,6 +109,7 @@ func TestAuthorizationServerMetadataHandlerServesExactJSONDocument(t *testing.T)
 		"jwks_uri": "https://mcp.httpsms.com/.well-known/jwks.json",
 		"response_types_supported": ["code"],
 		"grant_types_supported": ["authorization_code", "refresh_token"],
+		"token_endpoint_auth_methods_supported": ["none"],
 		"code_challenge_methods_supported": ["S256"],
 		"scopes_supported": [
 			"phones:read",

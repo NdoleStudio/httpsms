@@ -142,7 +142,8 @@ func build(ctx context.Context, cfg config.Config, version string) (http.Handler
 	redisOptions, err := redis.ParseURL(cfg.RedisURL)
 	if err != nil {
 		_ = shutdownObservability(ctx)
-		return nil, nil, fmt.Errorf("parse REDIS_URL: %w", err)
+		// url.Parse errors can include the unredacted input, including a password.
+		return nil, nil, errors.New("invalid REDIS_URL: check its scheme, host, port and options")
 	}
 	// redis.NewClient always returns a standalone client, never a cluster
 	// or ring client: RedisStore's cross-slot refresh-token rotation
@@ -179,7 +180,7 @@ func build(ctx context.Context, cfg config.Config, version string) (http.Handler
 	// specifically to defeat DNS-rebinding SSRF, and a proxy would
 	// reintroduce a second, unvalidated hop between that validation and
 	// the actual connection.
-	cimdTransport := &http.Transport{Proxy: nil}
+	cimdTransport := &http.Transport{Proxy: nil, MaxIdleConns: 32, IdleConnTimeout: 30 * time.Second}
 	cimdHTTPClient := &http.Client{Timeout: cfg.HTTPTimeout, Transport: cimdTransport}
 	resolver := oauth.NewClientResolver(cimdHTTPClient, store)
 

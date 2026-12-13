@@ -138,6 +138,9 @@ func (keys *KeySet) Configure(issuer, mcpAudience, apiAudience string) error {
 	if apiAudience == "" {
 		return errors.New("auth: KeySet API audience must not be empty")
 	}
+	if apiAudience == mcpAudience {
+		return errors.New("auth: MCP and API audiences must be different")
+	}
 
 	cfg := &keySetConfig{issuer: issuer, mcpAudience: mcpAudience, apiAudience: apiAudience}
 	if !keys.config.CompareAndSwap(nil, cfg) {

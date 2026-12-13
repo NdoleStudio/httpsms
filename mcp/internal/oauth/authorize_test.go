@@ -290,6 +290,60 @@ func TestHandleAuthorizeRejectsMissingClientID(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "invalid_request")
 }
 
+func TestAuthorizationBudgetIsSharedAndRequestsAreSizeBounded(t *testing.T) {
+	redisServer, redisClient := newLimiterTestRedis(t)
+	store := NewRedisStore(redisClient)
+	registerTestClient(t, store, testClientID, []string{testRedirect})
+	one := newTestOAuthServer(t, store, approvingVerifier())
+	two := newTestOAuthServer(t, store, approvingVerifier())
+	request := func(s *Server, state string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.HandleAuthorize(rec, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(url.Values{"state": {state}}), nil))
+		return rec
+	}
+	require.Equal(t, http.StatusRequestURITooLong, request(one, strings.Repeat("x", 16384)).Code)
+	for range 120 {
+		require.Equal(t, http.StatusOK, request(one, "normal-state").Code)
+	}
+	throttled := request(two, "normal-state")
+	require.Equal(t, http.StatusTooManyRequests, throttled.Code)
+	require.NotEmpty(t, throttled.Header().Get("Retry-After"))
+	require.NotContains(t, throttled.Body.String(), "transaction_id")
+	redisServer.FastForward(time.Minute + time.Second)
+	require.Equal(t, http.StatusOK, request(two, "normal-state").Code)
+}
+
+func TestBrowserCompletionNavigatesWithoutRedirectingTheForm(t *testing.T) {
+	store := newClientsTestStore(t)
+	registerTestClient(t, store, testClientID, []string{testRedirect})
+	server := newTestOAuthServer(t, store, approvingVerifier())
+	for _, decision := range []string{"allow", "deny"} {
+		page := httptest.NewRecorder()
+		server.HandleAuthorize(page, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(nil), nil))
+		require.Equal(t, 2, strings.Count(page.Body.String(), `name="browser_completion" value="1"`))
+		values := url.Values{
+			"transaction_id": {extractTransactionID(t, page.Body.String())}, "id_token": {"good-token"},
+			"approved_scopes": {"phones:read"}, "browser_completion": {"1"},
+		}
+		if decision == "deny" {
+			values.Set("denied", "1")
+		}
+		response := postForm(t, server.HandleFirebaseComplete, values)
+		require.Equal(t, http.StatusOK, response.Code)
+		assert.Empty(t, response.Header().Get("Location"))
+		assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+		assert.Equal(t, "no-referrer", response.Header().Get("Referrer-Policy"))
+		assert.Contains(t, response.Body.String(), testRedirect+"?")
+		assert.NotContains(t, response.Body.String(), "good-token")
+		if decision == "allow" {
+			assert.Contains(t, response.Body.String(), "code=")
+		} else {
+			assert.Contains(t, response.Body.String(), "error=access_denied")
+		}
+	}
+}
+
 func TestHandleAuthorizeRejectsUnresolvableClientID(t *testing.T) {
 	store := newClientsTestStore(t)
 	server := newTestOAuthServer(t, store, approvingVerifier())
@@ -440,6 +494,7 @@ func TestHandleAuthorizeCreatesTransactionAndRendersFirebaseLoginPage(t *testing
 
 	body := rec.Body.String()
 	assert.Contains(t, body, "Test Client")
+	assert.Contains(t, body, testRedirect)
 	assert.Contains(t, body, "test-firebase-api-key")
 	assert.Contains(t, body, "httpsms-test.firebaseapp.com")
 	assert.Contains(t, body, "Send SMS messages on your behalf")

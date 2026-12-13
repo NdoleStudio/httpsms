@@ -85,6 +85,7 @@ type AuthorizationTransaction struct {
 	CodeChallenge       string    `json:"code_challenge"`
 	CodeChallengeMethod string    `json:"code_challenge_method"`
 	ResponseType        string    `json:"response_type"`
+	AllowRefresh        bool      `json:"allow_refresh,omitempty"`
 	CreatedAt           time.Time `json:"created_at"`
 }
 
@@ -103,6 +104,7 @@ type AuthorizationCode struct {
 	Resource            string    `json:"resource"`
 	CodeChallenge       string    `json:"code_challenge"`
 	CodeChallengeMethod string    `json:"code_challenge_method"`
+	AllowRefresh        bool      `json:"allow_refresh,omitempty"`
 	CreatedAt           time.Time `json:"created_at"`
 }
 
@@ -158,6 +160,9 @@ type Confirmation struct {
 // their record exactly once, atomically: a second call with the same
 // public value returns ErrNotFound.
 type Store interface {
+	// AdmitAuthorization charges a deployment-wide authorization-start budget.
+	// A positive duration means retry after that interval without starting a transaction.
+	AdmitAuthorization(context.Context) (time.Duration, error)
 	PutAuthorizationTransaction(context.Context, AuthorizationTransaction, time.Duration) error
 	GetAuthorizationTransaction(context.Context, string) (AuthorizationTransaction, error)
 	ConsumeAuthorizationTransaction(context.Context, string) (AuthorizationTransaction, error)
@@ -184,6 +189,28 @@ type Store interface {
 	GetDynamicClient(context.Context, string) (Client, error)
 	PutConfirmation(context.Context, Confirmation, time.Duration) error
 	ConsumeConfirmation(context.Context, string) (Confirmation, error)
+}
+
+// A single expiring counter bounds pending transactions across instances. Its
+// window begins with the first request, without depending on instance clocks.
+var admitAuthorizationScript = redis.NewScript(`
+local count = redis.call("INCR", KEYS[1])
+if count == 1 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+if count > tonumber(ARGV[2]) then
+	return math.max(1, redis.call("PTTL", KEYS[1]))
+end
+return 0
+`)
+
+func (s *RedisStore) AdmitAuthorization(ctx context.Context) (time.Duration, error) {
+	const limitPerMinute = 120
+	ms, err := admitAuthorizationScript.Run(ctx, s.client, []string{"httpsms:mcp:oauth:authorize:ratelimit"}, time.Minute.Milliseconds(), limitPerMinute).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("oauth: cannot admit authorization request: %w", err)
+	}
+	return time.Duration(ms) * time.Millisecond, nil
 }
 
 // putRefreshTokenScript atomically creates a brand-new refresh token's

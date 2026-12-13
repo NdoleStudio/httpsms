@@ -18,7 +18,8 @@ tmp/
 .vscode/
 
 # Never bake local env files or key material into an image layer.
-.env
-.env.*
-*.pem
-*.key
+.local/
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

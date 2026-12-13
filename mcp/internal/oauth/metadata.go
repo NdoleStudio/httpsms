@@ -49,6 +49,7 @@ type authorizationServerMetadata struct {
 	JWKSURI                                    string   `json:"jwks_uri"`
 	ResponseTypesSupported                     []string `json:"response_types_supported"`
 	GrantTypesSupported                        []string `json:"grant_types_supported"`
+	TokenEndpointAuthMethodsSupported          []string `json:"token_endpoint_auth_methods_supported"`
 	CodeChallengeMethodsSupported              []string `json:"code_challenge_methods_supported"`
 	ScopesSupported                            []string `json:"scopes_supported"`
 	AuthorizationResponseIssParameterSupported bool     `json:"authorization_response_iss_parameter_supported"`
@@ -61,15 +62,16 @@ func NewAuthorizationServerMetadataHandler(baseURL string) http.HandlerFunc {
 	root := strings.TrimRight(baseURL, "/")
 
 	return newMetadataHandler(authorizationServerMetadata{
-		Issuer:                        root,
-		AuthorizationEndpoint:         root + "/oauth/authorize",
-		TokenEndpoint:                 root + "/oauth/token",
-		RegistrationEndpoint:          root + "/oauth/register",
-		JWKSURI:                       root + "/.well-known/jwks.json",
-		ResponseTypesSupported:        []string{"code"},
-		GrantTypesSupported:           []string{"authorization_code", "refresh_token"},
-		CodeChallengeMethodsSupported: []string{"S256"},
-		ScopesSupported:               Scopes,
+		Issuer:                            root,
+		AuthorizationEndpoint:             root + "/oauth/authorize",
+		TokenEndpoint:                     root + "/oauth/token",
+		RegistrationEndpoint:              root + "/oauth/register",
+		JWKSURI:                           root + "/.well-known/jwks.json",
+		ResponseTypesSupported:            []string{"code"},
+		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+		TokenEndpointAuthMethodsSupported: []string{"none"},
+		CodeChallengeMethodsSupported:     []string{"S256"},
+		ScopesSupported:                   Scopes,
 		// Every authorization response this server issues -- success or
 		// error, from the authorization endpoint or the Firebase
 		// completion endpoint -- carries the RFC 9207 "iss" parameter, so

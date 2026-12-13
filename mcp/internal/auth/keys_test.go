@@ -132,7 +132,7 @@ func TestKeySetConfigureSucceedsOnce(t *testing.T) {
 	assert.Equal(t, testMCPAudience, claims.Audience[0])
 }
 
-func TestKeySetConfigureRejectsEmptyValues(t *testing.T) {
+func TestKeySetConfigureRejectsInvalidValues(t *testing.T) {
 	testCases := map[string]struct {
 		issuer      string
 		mcpAudience string
@@ -141,6 +141,7 @@ func TestKeySetConfigureRejectsEmptyValues(t *testing.T) {
 		"empty issuer":      {issuer: "", mcpAudience: testMCPAudience, apiAudience: testAPIAudience},
 		"empty mcpAudience": {issuer: testMCPIssuer, mcpAudience: "", apiAudience: testAPIAudience},
 		"empty apiAudience": {issuer: testMCPIssuer, mcpAudience: testMCPAudience, apiAudience: ""},
+		"shared audience":   {issuer: testMCPIssuer, mcpAudience: testMCPAudience, apiAudience: testMCPAudience},
 	}
 
 	for name, tc := range testCases {

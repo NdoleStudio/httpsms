@@ -13,8 +13,8 @@ import (
 // NewRedisRegistrationLimiter applies to POST /oauth/register when the
 // caller does not choose its own.
 //
-// Dynamic Client Registration is the only unauthenticated write this
-// service exposes: every accepted request mints a client_id and persists a
+// Dynamic Client Registration is an unauthenticated write distinct from
+// starting an authorization: every accepted request mints a client_id and persists a
 // Client record for dynamicClientTTL (24 hours). Without a ceiling a single
 // unauthenticated caller can fill Redis with 24-hour records indefinitely.
 // The budget is deliberately global rather than per-caller: the only

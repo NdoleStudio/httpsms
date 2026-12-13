@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -247,6 +248,16 @@ func (r *ClientResolver) resolveCIMD(ctx context.Context, clientID string, parse
 		return Client{}, fmt.Errorf("%w: client metadata document must use https, got %q", ErrUnsafeClientMetadataURL, parsed.Scheme)
 	}
 
+	if client, ok := r.cached(clientID); ok {
+		return client, nil
+	}
+	timeout := cimdFetchTimeout
+	if r.httpClient.Timeout > 0 && r.httpClient.Timeout < timeout {
+		timeout = r.httpClient.Timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	// Resolve and validate the host exactly once. pinnedIP is the single
 	// address every subsequent step trusts: validateHostIsPublic already
 	// proved it (and, for a DNS name, every other address the name
@@ -257,10 +268,6 @@ func (r *ClientResolver) resolveCIMD(ctx context.Context, clientID string, parse
 	pinnedIP, err := r.validateHostIsPublic(ctx, parsed.Hostname())
 	if err != nil {
 		return Client{}, err
-	}
-
-	if client, ok := r.cached(clientID); ok {
-		return client, nil
 	}
 
 	body, err := r.fetch(ctx, clientID, pinnedIP)
@@ -318,8 +325,6 @@ func (r *ClientResolver) fetch(ctx context.Context, clientID string, pinnedIP ne
 		return nil, fmt.Errorf("%w: cannot safely fetch client metadata document", errTransportCannotBePinned)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, cimdFetchTimeout)
-	defer cancel()
 	ctx = withPinnedIP(ctx, pinnedIP)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
@@ -467,6 +472,12 @@ func parseClientDocument(body []byte) (Client, error) {
 		}
 	}
 
+	if client.GrantTypes == nil {
+		client.GrantTypes = []string{"authorization_code"}
+	}
+	if client.ResponseTypes == nil {
+		client.ResponseTypes = []string{"code"}
+	}
 	if err := validateGrantTypes(client.GrantTypes); err != nil {
 		return Client{}, err
 	}
@@ -486,7 +497,7 @@ func parseClientDocument(body []byte) (Client, error) {
 // permitted.
 func validateRedirectURI(redirectURI string) error {
 	parsed, err := url.Parse(redirectURI)
-	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" || parsed.User != nil || strings.Contains(redirectURI, "#") {
 		return fmt.Errorf("%w: %q is not an absolute URL", ErrInvalidRedirectURI, redirectURI)
 	}
 
@@ -501,6 +512,28 @@ func validateRedirectURI(redirectURI string) error {
 	default:
 		return fmt.Errorf("%w: %q must use https, or http with a loopback host", ErrInvalidRedirectURI, redirectURI)
 	}
+}
+
+// Registered callback URIs match exactly except for ephemeral loopback IP
+// ports (RFC 8252 §7.3). The concrete URI is still bound to the code.
+func registeredRedirect(registered []string, requested string) bool {
+	if containsExact(registered, requested) {
+		return true
+	}
+	u, err := url.Parse(requested)
+	if err != nil || u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback() || u.User != nil || strings.Contains(requested, "#") {
+		return false
+	}
+	for _, raw := range registered {
+		base, err := url.Parse(raw)
+		if err != nil || base.Scheme != u.Scheme || base.Hostname() != u.Hostname() {
+			continue
+		}
+		if strings.TrimPrefix(requested, "http://"+u.Host) == strings.TrimPrefix(raw, "http://"+base.Host) {
+			return true
+		}
+	}
+	return false
 }
 
 // isLoopbackHost reports whether host is "localhost" or a literal loopback
@@ -604,7 +637,7 @@ type registrationError struct {
 // The rate-limit check runs before anything is read, generated, or
 // persisted, so an exhausted budget (or an unreachable Redis) can never
 // result in a stored client record. limiter must not be nil: registration
-// is this service's only unauthenticated write, and an unlimited one would
+// is an unauthenticated write, and an unlimited one would
 // let any caller fill Redis with 24-hour records.
 func NewRegistrationHandler(store Store, limiter RegistrationLimiter) http.HandlerFunc {
 	if store == nil {

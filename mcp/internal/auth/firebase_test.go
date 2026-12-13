@@ -363,6 +363,20 @@ func TestFirebaseVerifierRefreshesAfterCacheTTLExpires(t *testing.T) {
 	assert.Equal(t, int64(2), requestCount.Load())
 }
 
+func TestFirebaseVerifierDoesNotTrustExpiredCacheDuringRefreshThrottle(t *testing.T) {
+	key := testRSAKeyPair(t)
+	server := httptest.NewServer(firebaseCertsHandler(map[string]string{"key": selfSignedCertificatePEM(t, key)}))
+	defer server.Close()
+	verifier, err := auth.NewFirebaseVerifier(testFirebaseProjectID, server.URL, server.Client(), 10*time.Millisecond, time.Minute)
+	require.NoError(t, err)
+	token := signFirebaseToken(t, key, "key", validFirebaseClaims())
+	_, err = verifier.Verify(context.Background(), token)
+	require.NoError(t, err)
+	time.Sleep(20 * time.Millisecond)
+	_, err = verifier.Verify(context.Background(), token)
+	require.ErrorIs(t, err, auth.ErrInvalidIdentityToken)
+}
+
 // TestFirebaseVerifierRateLimitsUnknownKidRefreshes asserts an attacker
 // cannot amplify a flood of tokens carrying random unknown "kid" headers
 // into one outbound certificate fetch per request: after the first fetch,

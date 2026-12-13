@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ const (
 	// interactive login can take longer than redeeming an already-issued
 	// code.
 	authorizationTransactionTTL = 10 * time.Minute
+	maxAuthorizationQueryBytes  = 16 << 10
 
 	// transactionIDBytes and authorizationCodeBytes are the amount of
 	// crypto/rand entropy (see newRandomToken) encoded into, respectively,
@@ -62,7 +64,7 @@ var authorizationRequestParams = []string{
 // firebaseCompleteParams are the POST /oauth/firebase/complete body
 // parameters that must appear at most once ("approved_scopes" is
 // deliberately excluded: it is legitimately repeated, once per scope).
-var firebaseCompleteParams = []string{"transaction_id", "id_token", "denied"}
+var firebaseCompleteParams = []string{"transaction_id", "id_token", "denied", "browser_completion"}
 
 // codeChallengePattern matches an RFC 7636 S256 code challenge: the
 // base64url (no padding) encoding of a SHA-256 digest, i.e. exactly 43
@@ -214,7 +216,15 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	query := r.URL.Query()
+	if len(r.URL.RawQuery) > maxAuthorizationQueryBytes {
+		writeOAuthError(w, http.StatusRequestURITooLong, "invalid_request", "authorization request URI is too long")
+		return
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid authorization request query")
+		return
+	}
 
 	if repeated := firstRepeatedParam(query, authorizationRequestParams); repeated != "" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "each authorization request parameter must appear exactly once")
@@ -227,6 +237,18 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	retryAfter, err := s.store.AdmitAuthorization(r.Context())
+	if err != nil {
+		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authorization temporarily unavailable")
+		return
+	}
+	if retryAfter > 0 {
+		seconds := (retryAfter + time.Second - 1) / time.Second
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many authorization requests")
+		return
+	}
+
 	client, err := s.resolver.Resolve(r.Context(), clientID)
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "client_id could not be resolved")
@@ -234,7 +256,7 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	redirectURI := query.Get("redirect_uri")
-	if redirectURI == "" || !containsExact(client.RedirectURIs, redirectURI) {
+	if redirectURI == "" || !registeredRedirect(client.RedirectURIs, redirectURI) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri is missing or not registered for this client")
 		return
 	}
@@ -285,6 +307,7 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: codeChallengeMethod,
 		ResponseType:        "code",
+		AllowRefresh:        containsExact(client.GrantTypes, "refresh_token"),
 		CreatedAt:           time.Now().UTC(),
 	}
 	if err := s.store.PutAuthorizationTransaction(r.Context(), transaction, authorizationTransactionTTL); err != nil {
@@ -394,6 +417,7 @@ func (s *Server) HandleFirebaseComplete(w http.ResponseWriter, r *http.Request) 
 		Resource:            transaction.Resource,
 		CodeChallenge:       transaction.CodeChallenge,
 		CodeChallengeMethod: transaction.CodeChallengeMethod,
+		AllowRefresh:        transaction.AllowRefresh,
 		CreatedAt:           time.Now().UTC(),
 	}
 	if err := s.store.PutAuthorizationCode(r.Context(), authorizationCode, s.config.AuthorizationCodeTTL); err != nil {
@@ -423,6 +447,7 @@ func (s *Server) renderAuthorizePage(w http.ResponseWriter, transaction Authoriz
 		FirebaseAuthDomain string
 		TransactionID      string
 		ClientName         string
+		RedirectURI        string
 		ScriptNonce        string
 		Scopes             []struct{ Value, Description string }
 	}{
@@ -430,6 +455,7 @@ func (s *Server) renderAuthorizePage(w http.ResponseWriter, transaction Authoriz
 		FirebaseAuthDomain: s.config.FirebaseAuthDomain,
 		TransactionID:      transaction.ID,
 		ClientName:         client.Name,
+		RedirectURI:        transaction.RedirectURI,
 		ScriptNonce:        nonce,
 	}
 	for _, scope := range transaction.Scopes {
@@ -533,6 +559,15 @@ func (s *Server) consentPageCSP(nonce string) string {
 func (s *Server) redirect(w http.ResponseWriter, r *http.Request, target string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
+	if r.Method == http.MethodPost && r.PostForm.Get("browser_completion") == "1" {
+		// Form redirects can inherit the consent page's form-action 'self'.
+		// Finish the same-origin POST, then navigate using only the code/error.
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		_ = s.templates.ExecuteTemplate(w, "callback", target)
+		return
+	}
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
