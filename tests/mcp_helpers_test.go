@@ -6,12 +6,13 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,10 +25,12 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	_ "github.com/lib/pq"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // The hosted MCP service under test, as published by tests/docker-compose.yml.
@@ -78,7 +81,7 @@ const (
 // a phone, thread, or message for this user, so "this user sees nothing"
 // stays a meaningful assertion on every run. The rate-limit test derives a
 // brand-new, throwaway Firebase UID per attempt instead (see
-// newRateLimitUserID), so an exhausted hourly bucket never outlives a run.
+// seedRateLimitUser), so an exhausted hourly bucket never outlives a run.
 const (
 	mcpIsolatedUserID    = "mcp-rate-limit-user-id"
 	mcpIsolatedUserEmail = "mcp-rate-limit@httpsms.com"
@@ -355,12 +358,31 @@ func pkcePair(t *testing.T) (verifier string, challenge string) {
 	return verifier, base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-// noRedirectClient returns an HTTP client that surfaces redirects instead of
-// following them: an authorization response redirects to a loopback client
-// URL nothing is listening on, and the test needs to read the Location header.
+// Exercise the real container listener without trusting DNS, HTTP_PROXY or
+// redirects with test credentials. TLS terminates outside the server in Cloud Run.
+var mcpHTTPTransport = &http.Transport{DialContext: dialLocalMCP}
+
+func dialLocalMCP(ctx context.Context, network, addr string) (net.Conn, error) {
+	if addr != "localhost:8082" {
+		return nil, fmt.Errorf("MCP integration requests must target localhost:8082")
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, "127.0.0.1:8082")
+}
+
+func TestMCPTransportRejectsOtherDestinations(t *testing.T) {
+	for _, host := range []string{"example.invalid:8082", "localhost:8083"} {
+		response, err := noRedirectClient().Get("http://" + host + "/health")
+		require.Nil(t, response)
+		require.ErrorContains(t, err, "must target localhost:8082")
+	}
+}
+
+// The registered OAuth callback has no listener. Inspect its Location header
+// without forwarding credentials to a redirected endpoint.
 func noRedirectClient() *http.Client {
 	return &http.Client{
-		Timeout: 30 * time.Second,
+		Transport: mcpHTTPTransport,
+		Timeout:   30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -425,13 +447,8 @@ func requestAuthorizationCode(t *testing.T, userID, email string, scopes []strin
 	transactionID := startAuthorization(t, clientID, redirectURI, state, challenge, scopes)
 	location := completeFirebaseConsent(t, transactionID, signFirebaseTestToken(t, userID, email), scopes, http.StatusFound)
 
-	redirected, err := url.Parse(location)
+	code, issuer, err := parseAuthorizationCallback(location, redirectURI, state)
 	require.NoError(t, err)
-	require.Empty(t, redirected.Query().Get("error"), "authorization failed: %s", location)
-
-	code := redirected.Query().Get("code")
-	require.NotEmpty(t, code, "no authorization code in %s", location)
-	require.Equal(t, state, redirected.Query().Get("state"))
 
 	return authorizationCodeParams{
 		Code:        code,
@@ -439,8 +456,55 @@ func requestAuthorizationCode(t *testing.T, userID, email string, scopes []strin
 		RedirectURI: redirectURI,
 		Verifier:    verifier,
 		State:       state,
-		Issuer:      redirected.Query().Get("iss"),
+		Issuer:      issuer,
 		Scopes:      scopes,
+	}
+}
+
+// parseAuthorizationCallback checks the registered callback and response bindings
+// before using its code. Errors must not include the URL or any secret values.
+func parseAuthorizationCallback(location, redirectURI, state string) (string, string, error) {
+	callback, rawQuery, ok := strings.Cut(location, "?")
+	if !ok || callback != redirectURI || strings.Contains(location, "#") {
+		return "", "", fmt.Errorf("unexpected OAuth callback URI")
+	}
+	params, err := url.ParseQuery(rawQuery)
+	if err != nil || params.Has("error") {
+		return "", "", fmt.Errorf("invalid OAuth authorization response")
+	}
+	if len(params["state"]) != 1 || params.Get("state") != state ||
+		len(params["iss"]) != 1 || params.Get("iss") != mcpBaseURL {
+		return "", "", fmt.Errorf("OAuth callback state or issuer mismatch")
+	}
+	if len(params["code"]) != 1 || params.Get("code") == "" {
+		return "", "", fmt.Errorf("expected one nonempty OAuth authorization code")
+	}
+	return params.Get("code"), params.Get("iss"), nil
+}
+
+func TestMCPAuthorizationCallback(t *testing.T) {
+	const redirectURI = "http://localhost:53682/callback/test"
+	query := url.Values{"code": {"test/code"}, "state": {"original"}, "iss": {mcpBaseURL}}.Encode()
+	location := redirectURI + "?" + query
+	code, issuer, err := parseAuthorizationCallback(location, redirectURI, "original")
+	require.NoError(t, err)
+	assert.Equal(t, "test/code", code)
+	assert.Equal(t, mcpBaseURL, issuer)
+
+	for name, invalid := range map[string]string{
+		"wrong destination": redirectURI + "/other?" + query,
+		"mismatched state":  strings.Replace(location, "state=original", "state=other", 1),
+		"foreign issuer":    strings.Replace(location, url.QueryEscape(mcpBaseURL), url.QueryEscape("https://other.invalid"), 1),
+		"ambiguous code":    location + "&code=second",
+		"malformed query":   location + "&extra=%",
+		"OAuth error":       location + "&error=access_denied",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := parseAuthorizationCallback(invalid, redirectURI, "original")
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "test/code")
+			assert.NotContains(t, err.Error(), "test%2Fcode")
+		})
 	}
 }
 
@@ -580,11 +644,7 @@ func (t *bearerTransport) RoundTrip(request *http.Request) (*http.Response, erro
 	cloned := request.Clone(request.Context())
 	cloned.Header.Set("Authorization", "Bearer "+t.token)
 
-	next := t.next
-	if next == nil {
-		next = http.DefaultTransport
-	}
-	return next.RoundTrip(cloned)
+	return t.next.RoundTrip(cloned)
 }
 
 // newMCPClient connects the official MCP Go SDK client to the running MCP
@@ -606,12 +666,12 @@ func newMCPClient(t *testing.T, accessToken, protocolVersion string, options ...
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "httpsms-integration-tests", Version: "test"}, clientOptions)
 
+	httpClient := noRedirectClient()
+	httpClient.Timeout = 60 * time.Second
+	httpClient.Transport = &bearerTransport{token: accessToken, next: httpClient.Transport}
 	transport := &mcp.StreamableClientTransport{
-		Endpoint: mcpEndpointURL,
-		HTTPClient: &http.Client{
-			Timeout:   60 * time.Second,
-			Transport: &bearerTransport{token: accessToken},
-		},
+		Endpoint:   mcpEndpointURL,
+		HTTPClient: httpClient,
 		// The MCP service is stateless and never initiates a request of its
 		// own, so a standalone SSE stream would only add a connection to
 		// tear down.
@@ -698,7 +758,7 @@ func callLegacyMCP(t *testing.T, accessToken, protocolVersion, method string, pa
 	body, err := json.Marshal(payload)
 	require.NoError(t, err)
 
-	request, err := http.NewRequest(http.MethodPost, mcpEndpointURL, strings.NewReader(string(body)))
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, mcpEndpointURL, strings.NewReader(string(body)))
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
@@ -729,7 +789,7 @@ func callLegacyMCP(t *testing.T, accessToken, protocolVersion, method string, pa
 func doMCPRequest(t *testing.T, method, requestURL, contentType string, body io.Reader) (*http.Response, string) {
 	t.Helper()
 
-	request, err := http.NewRequest(method, requestURL, body)
+	request, err := http.NewRequestWithContext(t.Context(), method, requestURL, body)
 	require.NoError(t, err)
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
@@ -915,19 +975,6 @@ func reportMissedCallAs(ctx context.Context, t *testing.T, phone testPhone, from
 	}, http.StatusOK, nil)
 }
 
-// newRateLimitUserID returns a brand-new, throwaway Firebase UID for the
-// rate-limit test. Rate-limit budgets are keyed by user and tool, so a fresh
-// UID always starts with an untouched budget: the rate-limit assertion is
-// therefore exactly as strong as before while surviving repeated runs against
-// the same live stack. Unlike a delegated MCP call to a route the API
-// authenticates purely off the token's own claims, create_phone_api_key's
-// delegated token is only ever honored for a subject the API can load a real
-// users row for (see MCPDelegationAuth), so seedRateLimitUser must create one
-// before this UID can mint anything.
-func newRateLimitUserID() string {
-	return "mcp-rate-limit-" + uuid.NewString()
-}
-
 // cockroachDSN is the CockroachDB connection string the test binary uses to
 // seed and clean up throwaway rate-limit users directly, mirroring
 // DATABASE_URL in tests/.env.test with the host-mapped port (26257) the
@@ -935,85 +982,63 @@ func newRateLimitUserID() string {
 // "cockroachdb" hostname the containers themselves resolve.
 const cockroachDSN = "postgresql://root@localhost:26257/httpsms?sslmode=disable"
 
-// seedRateLimitUser inserts a brand-new user row for a throwaway rate-limit
-// UID directly into CockroachDB -- the same mechanism tests/seed.sql uses --
-// and registers a t.Cleanup that deletes it, and any phone API keys it ends
-// up owning, once the test finishes. Rate-limit budgets are still keyed by
-// UID alone, so a fresh UID starts with an untouched budget regardless of
-// this row's lifetime; seeding and deleting it around the test just keeps
-// create_phone_api_key from failing 401 without leaving a permanent row
-// behind, unlike a fixed seeded user shared across every run.
-//
-// The insert is deliberately minimal, mirroring the columns tests/seed.sql
-// sets for every other seeded user: id, email, api_key, timezone, and
-// subscription_name, with created_at/updated_at defaulted to NOW().
-func seedRateLimitUser(t *testing.T) (userID string, apiKey string) {
-	t.Helper()
-
-	db, err := sql.Open("postgres", cockroachDSN)
-	require.NoError(t, err, "open CockroachDB connection for rate-limit user setup")
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(context.Background()), "connect to CockroachDB at %s to seed the rate-limit user", cockroachDSN)
-
-	userID = newRateLimitUserID()
-	apiKey = "mcp-rate-limit-key-" + uuid.NewString()
-
-	_, err = db.ExecContext(context.Background(), `
-		INSERT INTO users (id, email, api_key, timezone, subscription_name, created_at, updated_at)
-		VALUES ($1, $2, $3, 'UTC', 'pro-monthly', NOW(), NOW())
-		ON CONFLICT (id) DO NOTHING
-	`, userID, userID+"@httpsms.com", apiKey)
-	require.NoError(t, err, "seed rate-limit user %s", userID)
-
-	t.Cleanup(func() { cleanupRateLimitUser(t, userID) })
-
-	return userID, apiKey
+type rateLimitUser struct {
+	ID               string
+	Email            string
+	APIKey           string
+	Timezone         string
+	SubscriptionName string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
-// cleanupRateLimitUser best-effort deletes the phone API keys and user row
-// seedRateLimitUser created for userID. It never fails the test: a stack
-// that has already been torn down (or a connection that cannot be reopened
-// from a t.Cleanup running after other cleanups closed it) must not turn a
-// passing rate-limit assertion into a failure over housekeeping. Any error
-// is logged instead, exactly as the suite's other best-effort cleanups do.
-func cleanupRateLimitUser(t *testing.T, userID string) {
+func (rateLimitUser) TableName() string { return "users" }
+
+type rateLimitPhoneKey struct{ UserID string }
+
+func (rateLimitPhoneKey) TableName() string { return "phone_api_keys" }
+
+// Each attempt owns its own user, persisted keys and hence a fresh hourly budget.
+func seedRateLimitUser(t *testing.T) (string, *gorm.DB) {
 	t.Helper()
 
-	db, err := sql.Open("postgres", cockroachDSN)
-	if err != nil {
-		t.Logf("cannot open CockroachDB connection to clean up rate-limit user %s: %v", userID, err)
-		return
-	}
-	defer func() { _ = db.Close() }()
+	db, err := gorm.Open(postgres.Open(cockroachDSN), &gorm.Config{
+		Logger: logger.New(log.New(t.Output(), "", 0), logger.Config{LogLevel: logger.Error, ParameterizedQueries: true}),
+	})
+	require.NoError(t, err, "open CockroachDB connection for rate-limit user setup")
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pool.Close() })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	id := "mcp-rate-limit-" + uuid.NewString()
+	user := rateLimitUser{ID: id, Email: id + "@httpsms.com", APIKey: uuid.NewString(), Timezone: "UTC", SubscriptionName: "pro-monthly"}
+	require.NoError(t, db.WithContext(t.Context()).Create(&user).Error)
 
-	if _, err := db.ExecContext(ctx, `DELETE FROM phone_api_keys WHERE user_id = $1`, userID); err != nil {
-		t.Logf("cannot delete phone API keys for rate-limit user %s: %v", userID, err)
-		return
-	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
-		t.Logf("cannot delete rate-limit user %s: %v", userID, err)
-	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where(&rateLimitPhoneKey{UserID: id}).Delete(&rateLimitPhoneKey{}).Error; err != nil {
+				return err
+			}
+			return tx.Delete(&rateLimitUser{ID: id}).Error
+		}); err != nil {
+			t.Logf("cannot clean up rate-limit user %s: %v", id, err)
+		}
+	})
+	return id, db
 }
 
 // countPhoneAPIKeys returns how many phone_api_keys rows userID owns. The
 // rate-limit test uses it to assert every pre-budget create_phone_api_key
 // call actually persisted a key -- not just that the MCP service reported
 // success -- before the call that must be rate limited.
-func countPhoneAPIKeys(t *testing.T, userID string) int {
+func countPhoneAPIKeys(t *testing.T, db *gorm.DB, userID string) int {
 	t.Helper()
 
-	db, err := sql.Open("postgres", cockroachDSN)
-	require.NoError(t, err, "open CockroachDB connection to count phone API keys for %s", userID)
-	defer func() { _ = db.Close() }()
-
-	var count int
-	err = db.QueryRowContext(context.Background(), `SELECT count(*) FROM phone_api_keys WHERE user_id = $1`, userID).Scan(&count)
-	require.NoError(t, err, "count phone API keys for %s", userID)
-
-	return count
+	var count int64
+	require.NoError(t, db.WithContext(t.Context()).Model(&rateLimitPhoneKey{}).Where(&rateLimitPhoneKey{UserID: userID}).Count(&count).Error)
+	return int(count)
 }
 
 // pollMessageStatusAs polls GET /v1/messages/{id} with apiKey until the

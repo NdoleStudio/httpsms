@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -45,22 +46,19 @@ func newClientsTestLimiter(t *testing.T) RegistrationLimiter {
 	return NewRedisRegistrationLimiter(client, DefaultRegistrationsPerMinute)
 }
 
-// newLocalizedHTTPClient returns an *http.Client whose Transport connects
-// to server's real listener address regardless of the requested host, with
-// TLS hostname verification disabled. This lets a test use a
-// realistic-looking "https://client.example/..." client_id (satisfying the
-// resolver's public-address SSRF check via a stubbed lookupIP) while the
-// document bytes are actually served by a local httptest.Server.
+// httptest's TLS certificate covers *.example.com. Keep the requested
+// hostname for verification; only the TCP connection goes to loopback.
+const testMetadataClientID = "https://client.example.com/client.json"
+
 func newLocalizedHTTPClient(t *testing.T, server *httptest.Server) *http.Client {
 	t.Helper()
 
 	addr := server.Listener.Addr().String()
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, network, addr)
-		},
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test-only: bypasses hostname check for a locally redirected dial
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, addr)
 	}
 	t.Cleanup(transport.CloseIdleConnections)
 
@@ -173,52 +171,50 @@ func TestOnlyNativeLoopbackPortMayVary(t *testing.T) {
 // live, second resolution of the hostname -- proving the resolver pins the
 // real connection to the address it already proved public.
 func TestClientResolverPinsConnectionToValidatedIPPreventingDNSRebinding(t *testing.T) {
-	const clientID = "https://client.example/client.json"
 	const validatedPublicIP = "203.0.113.10" // TEST-NET-3 (RFC 5737): public-looking, non-routable-in-practice.
 
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(validTestClient(clientID, []string{"https://client.example/callback"}))
+		_ = json.NewEncoder(w).Encode(validTestClient(testMetadataClientID, []string{"https://client.example/callback"}))
 	}))
 	defer server.Close()
 
-	realServerAddr := server.Listener.Addr().String()
+	client := newLocalizedHTTPClient(t, server)
+	transport := client.Transport.(*http.Transport)
+	dialLocal := transport.DialContext
 	var dialedHost string
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, _, err := net.SplitHostPort(addr)
-			require.NoError(t, err)
-			dialedHost = host
-
-			// Even though the real dial target below is the local test
-			// server (exactly like every other test in this file), the
-			// address this func was *asked* to dial is what matters here:
-			// it proves what host the resolver's own logic pinned,
-			// independent of however this stub chooses to actually
-			// satisfy the connection.
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, network, realServerAddr)
-		},
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test-only: bypasses hostname check for a locally redirected dial
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		dialedHost = host
+		return dialLocal(ctx, network, addr)
 	}
-	t.Cleanup(transport.CloseIdleConnections)
 
-	resolver := NewClientResolver(&http.Client{Transport: transport}, newClientsTestStore(t))
-	// Simulate the validation-time DNS answer for "client.example" being a
-	// safe public address. If the resolver later let the transport
-	// re-resolve "client.example" itself (the bug this test guards
-	// against), the dial address recorded above would be the literal
-	// hostname "client.example", not this IP -- and in a real
-	// DNS-rebinding attack, a second live lookup could answer with a
-	// private address instead.
+	resolver := NewClientResolver(client, newClientsTestStore(t))
+	// If the transport re-resolved the hostname, the dialer above would
+	// receive that hostname instead of the already validated address.
 	resolver.lookupIP = func(context.Context, string) ([]net.IP, error) {
 		return []net.IP{net.ParseIP(validatedPublicIP)}, nil
 	}
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.NoError(t, err)
 	assert.Equal(t, validatedPublicIP, dialedHost,
 		"the actual TCP connection must be pinned to the validated IP address, not a second, unvalidated resolution of the hostname")
+}
+
+func TestClientResolverRejectsMismatchedTLSHostname(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+
+	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
+	resolver.lookupIP = publicLookupIP
+
+	_, err := resolver.Resolve(t.Context(), "https://other.example/client.json")
+	var hostnameError x509.HostnameError
+	require.ErrorAs(t, err, &hostnameError)
 }
 
 // TestClientResolverFetchFailsWhenTransportCannotBePinned proves the
@@ -244,46 +240,40 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestClientResolverRejectsNonJSONContentType(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_ = json.NewEncoder(w).Encode(validTestClient(clientID, []string{"https://client.example/callback"}))
+		_ = json.NewEncoder(w).Encode(validTestClient(testMetadataClientID, []string{"https://client.example/callback"}))
 	}))
 	defer server.Close()
 
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.ErrorIs(t, err, ErrClientMetadataInvalid)
 }
 
 func TestClientResolverAcceptsJSONContentTypeWithCharsetParameter(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(validTestClient(clientID, []string{"https://client.example/callback"}))
+		_ = json.NewEncoder(w).Encode(validTestClient(testMetadataClientID, []string{"https://client.example/callback"}))
 	}))
 	defer server.Close()
 
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	client, err := resolver.Resolve(context.Background(), clientID)
+	client, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.NoError(t, err)
-	assert.Equal(t, clientID, client.ID)
+	assert.Equal(t, testMetadataClientID, client.ID)
 }
 
 func TestClientResolverAcceptsValidClientMetadataDocument(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	var requests int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&requests, 1)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(validTestClient(clientID, []string{
+		_ = json.NewEncoder(w).Encode(validTestClient(testMetadataClientID, []string{
 			"https://client.example/callback",
 			"http://127.0.0.1/callback",
 		}))
@@ -293,53 +283,49 @@ func TestClientResolverAcceptsValidClientMetadataDocument(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	client, err := resolver.Resolve(context.Background(), clientID)
+	client, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.NoError(t, err)
-	assert.Equal(t, clientID, client.ID)
+	assert.Equal(t, testMetadataClientID, client.ID)
 	assert.Equal(t, "Test Client", client.Name)
 	assert.ElementsMatch(t, []string{"authorization_code", "refresh_token"}, client.GrantTypes)
 
 	// A second Resolve within the 15-minute cache window must not issue a
 	// second HTTP request.
-	_, err = resolver.Resolve(context.Background(), clientID)
+	_, err = resolver.Resolve(context.Background(), testMetadataClientID)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, atomic.LoadInt32(&requests))
 }
 
 func TestClientResolverRefetchesAfterCacheExpiry(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	var requests int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&requests, 1)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(validTestClient(clientID, []string{"https://client.example/callback"}))
+		_ = json.NewEncoder(w).Encode(validTestClient(testMetadataClientID, []string{"https://client.example/callback"}))
 	}))
 	defer server.Close()
 
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, atomic.LoadInt32(&requests))
 
 	// Force the cached entry to have already expired instead of waiting
 	// out the real 15-minute cache window.
 	resolver.cacheMu.Lock()
-	entry := resolver.cache[clientID]
+	entry := resolver.cache[testMetadataClientID]
 	entry.expiresAt = time.Now().Add(-time.Second)
-	resolver.cache[clientID] = entry
+	resolver.cache[testMetadataClientID] = entry
 	resolver.cacheMu.Unlock()
 
-	_, err = resolver.Resolve(context.Background(), clientID)
+	_, err = resolver.Resolve(context.Background(), testMetadataClientID)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, atomic.LoadInt32(&requests))
 }
 
 func TestClientResolverRejectsResponseOverSizeLimit(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(bytes.Repeat([]byte("a"), maxClientMetadataBytes+1))
@@ -349,13 +335,11 @@ func TestClientResolverRejectsResponseOverSizeLimit(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.ErrorIs(t, err, ErrClientMetadataTooLarge)
 }
 
 func TestClientResolverRejectsRedirect(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "https://attacker.example/client.json", http.StatusFound)
 	}))
@@ -364,13 +348,11 @@ func TestClientResolverRejectsRedirect(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.ErrorIs(t, err, ErrClientMetadataRedirected)
 }
 
 func TestClientResolverRejectsClientIDMismatch(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(validTestClient("https://client.example/different.json", []string{"https://client.example/callback"}))
@@ -380,7 +362,7 @@ func TestClientResolverRejectsClientIDMismatch(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.ErrorIs(t, err, ErrClientIDMismatch)
 }
 
@@ -393,11 +375,9 @@ func TestClientResolverRejectsUnsupportedGrantTypes(t *testing.T) {
 
 	for name, grantTypes := range testCases {
 		t.Run(name, func(t *testing.T) {
-			const clientID = "https://client.example/client.json"
-
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				client := validTestClient(clientID, []string{"https://client.example/callback"})
+				client := validTestClient(testMetadataClientID, []string{"https://client.example/callback"})
 				client.GrantTypes = grantTypes
 				_ = json.NewEncoder(w).Encode(client)
 			}))
@@ -406,18 +386,16 @@ func TestClientResolverRejectsUnsupportedGrantTypes(t *testing.T) {
 			resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 			resolver.lookupIP = publicLookupIP
 
-			_, err := resolver.Resolve(context.Background(), clientID)
+			_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 			require.ErrorIs(t, err, ErrUnsupportedGrantType)
 		})
 	}
 }
 
 func TestClientResolverRejectsUnsupportedResponseTypes(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		client := validTestClient(clientID, []string{"https://client.example/callback"})
+		client := validTestClient(testMetadataClientID, []string{"https://client.example/callback"})
 		client.ResponseTypes = []string{"token"}
 		_ = json.NewEncoder(w).Encode(client)
 	}))
@@ -426,16 +404,14 @@ func TestClientResolverRejectsUnsupportedResponseTypes(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.ErrorIs(t, err, ErrUnsupportedResponseType)
 }
 
 func TestClientResolverRejectsUnsupportedAuthMethod(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		client := validTestClient(clientID, []string{"https://client.example/callback"})
+		client := validTestClient(testMetadataClientID, []string{"https://client.example/callback"})
 		client.TokenEndpointAuthMethod = "client_secret_basic"
 		_ = json.NewEncoder(w).Encode(client)
 	}))
@@ -444,32 +420,28 @@ func TestClientResolverRejectsUnsupportedAuthMethod(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.ErrorIs(t, err, ErrUnsupportedAuthMethod)
 }
 
 func TestClientResolverRejectsNonLoopbackHTTPRedirectURI(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(validTestClient(clientID, []string{"http://attacker.example/callback"}))
+		_ = json.NewEncoder(w).Encode(validTestClient(testMetadataClientID, []string{"http://attacker.example/callback"}))
 	}))
 	defer server.Close()
 
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), clientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.ErrorIs(t, err, ErrInvalidRedirectURI)
 }
 
 func TestClientResolverAllowsLoopbackHTTPRedirectURI(t *testing.T) {
-	const clientID = "https://client.example/client.json"
-
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(validTestClient(clientID, []string{
+		_ = json.NewEncoder(w).Encode(validTestClient(testMetadataClientID, []string{
 			"http://127.0.0.1:51820/callback",
 			"http://localhost:51820/callback",
 		}))
@@ -479,7 +451,7 @@ func TestClientResolverAllowsLoopbackHTTPRedirectURI(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	client, err := resolver.Resolve(context.Background(), clientID)
+	client, err := resolver.Resolve(context.Background(), testMetadataClientID)
 	require.NoError(t, err)
 	assert.Contains(t, client.RedirectURIs, "http://127.0.0.1:51820/callback")
 	assert.Contains(t, client.RedirectURIs, "http://localhost:51820/callback")

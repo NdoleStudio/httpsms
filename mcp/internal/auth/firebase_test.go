@@ -257,8 +257,11 @@ func TestFirebaseVerifierRejectsWrongSigningMethod(t *testing.T) {
 
 	verifier := newTestVerifier(t, server.URL, server.Client())
 
+	key := make([]byte, 32)
+	_, err := rand.Read(key)
+	require.NoError(t, err)
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, validFirebaseClaims())
-	raw, err := token.SignedString([]byte("does-not-matter"))
+	raw, err := token.SignedString(key)
 	require.NoError(t, err)
 
 	_, err = verifier.Verify(context.Background(), raw)

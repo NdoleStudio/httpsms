@@ -643,7 +643,10 @@ func TestMCPToolsThroughRealStack(t *testing.T) {
 		assert.Equal(t, phone.PhoneNumber, output.Message.Owner)
 
 		waitForFCMPush(t, output.Message.ID, 30*time.Second)
+		// The push and the event acknowledgements precede asynchronous DB updates.
+		pollMessageStatusAs(ctx, t, mcpTestUserAPIKey, output.Message.ID, "scheduled", 30*time.Second)
 		fireEvent(ctx, t, phone.PhoneAPIKey, output.Message.ID, "SENT")
+		pollMessageStatusAs(ctx, t, mcpTestUserAPIKey, output.Message.ID, "sent", 30*time.Second)
 		fireEvent(ctx, t, phone.PhoneAPIKey, output.Message.ID, "DELIVERED")
 		pollMessageStatusAs(ctx, t, mcpTestUserAPIKey, output.Message.ID, "delivered", 30*time.Second)
 	})
@@ -1135,7 +1138,7 @@ func TestMCPRateLimit(t *testing.T) {
 func exhaustKeyCreateBudget(t *testing.T) (error, int) {
 	t.Helper()
 
-	userID, _ := seedRateLimitUser(t)
+	userID, db := seedRateLimitUser(t)
 	tokens := completeOAuthCodeFlowAs(t, userID, userID+"@httpsms.com", []string{"phone-api-keys:write"})
 	session := newMCPClient(t, tokens.AccessToken, mcpProtocolLatest)
 
@@ -1150,7 +1153,7 @@ func exhaustKeyCreateBudget(t *testing.T) (error, int) {
 
 		if err != nil {
 			assert.Equal(t, mcpKeyCreatesPerHour, succeeded, "exactly %d calls must have succeeded before call %d is rate limited", mcpKeyCreatesPerHour, attempt)
-			assert.Equal(t, succeeded, countPhoneAPIKeys(t, userID), "every pre-budget create_phone_api_key call must have actually persisted a phone API key row for %s, not just reported success", userID)
+			assert.Equal(t, succeeded, countPhoneAPIKeys(t, db, userID), "every pre-budget create_phone_api_key call must have actually persisted a phone API key row for %s, not just reported success", userID)
 			return err, attempt
 		}
 
@@ -1159,7 +1162,7 @@ func exhaustKeyCreateBudget(t *testing.T) (error, int) {
 		succeeded++
 	}
 
-	assert.Equal(t, succeeded, countPhoneAPIKeys(t, userID), "every create_phone_api_key call must have actually persisted a phone API key row for %s, not just reported success", userID)
+	assert.Equal(t, succeeded, countPhoneAPIKeys(t, db, userID), "every create_phone_api_key call must have actually persisted a phone API key row for %s, not just reported success", userID)
 
 	return nil, mcpKeyCreatesPerHour + 1
 }
