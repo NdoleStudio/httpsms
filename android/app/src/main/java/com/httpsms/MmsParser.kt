@@ -99,6 +99,13 @@ data class MmsInboxCandidate(
     val subscriptionId: Int? = null
 )
 
+sealed class ExactCandidateResolution {
+    data class Available(val candidate: MmsInboxCandidate) : ExactCandidateResolution()
+    object AlreadyProcessed : ExactCandidateResolution()
+    object InFlight : ExactCandidateResolution()
+    object NoMatch : ExactCandidateResolution()
+}
+
 data class PendingMmsRecord(
     val sim: String,
     val to: String,
@@ -108,7 +115,8 @@ data class PendingMmsRecord(
     val contentLocation: String,
     val subscriptionId: Int,
     val maxExistingMmsId: Long,
-    val receivedAtMillis: Long
+    val receivedAtMillis: Long,
+    val accountFingerprint: String = ""
 ) {
     fun uniqueKey(): String = MmsParser.buildUniqueWorkName(
         sim = sim,
@@ -258,6 +266,7 @@ object MmsParser {
         val textParts = mutableListOf<String>()
         val attachments = mutableListOf<MmsAttachmentData>()
         var totalAttachmentSize = 0L
+        var totalEncodedAttachmentSize = 0L
         var hasReadError = false
 
         for ((index, part) in parts.withIndex()) {
@@ -309,8 +318,11 @@ object MmsParser {
                 continue
             }
 
-            if (totalAttachmentSize + size > Constants.MAX_MMS_TOTAL_ATTACHMENT_SIZE) {
-                Timber.w("Skipping MMS attachment at index [$index]: total size [${totalAttachmentSize + size}] exceeds maximum [${Constants.MAX_MMS_TOTAL_ATTACHMENT_SIZE}]")
+            val encodedSize = ((size + 2L) / 3L) * 4L
+            if (totalAttachmentSize + size > Constants.MAX_MMS_TOTAL_ATTACHMENT_SIZE ||
+                totalEncodedAttachmentSize + encodedSize > Constants.MAX_MMS_TOTAL_ENCODED_ATTACHMENT_SIZE
+            ) {
+                Timber.w("Skipping MMS attachment at index [$index]: serialized payload size exceeds request body budget")
                 continue
             }
 
@@ -323,6 +335,7 @@ object MmsParser {
                 )
             )
             totalAttachmentSize += size
+            totalEncodedAttachmentSize += encodedSize
         }
 
         return MmsContentResult(
@@ -330,6 +343,84 @@ object MmsParser {
             attachments = attachments,
             hasReadError = hasReadError
         )
+    }
+
+    fun resolveExactCandidateMatch(
+        candidates: List<MmsInboxCandidate>,
+        expectedSubscriptionId: Int,
+        processedIds: Set<Long>,
+        inFlightIds: Set<Long>
+    ): ExactCandidateResolution {
+        val scoped = candidates.filter { matchesSubscription(it.subscriptionId, expectedSubscriptionId) }
+        if (scoped.isEmpty()) {
+            return ExactCandidateResolution.NoMatch
+        }
+
+        val available = scoped
+            .filter { it.id !in processedIds && it.id !in inFlightIds }
+            .maxByOrNull { it.id }
+        if (available != null) {
+            return ExactCandidateResolution.Available(available)
+        }
+
+        if (scoped.any { it.id in inFlightIds }) {
+            return ExactCandidateResolution.InFlight
+        }
+
+        return ExactCandidateResolution.AlreadyProcessed
+    }
+
+    fun prepareContentForUpload(content: String, encrypted: Boolean, encryptionKey: String?): String {
+        if (!encrypted || encryptionKey.isNullOrEmpty()) {
+            return truncateToMaxChars(content, Constants.MAX_MESSAGE_CONTENT_LENGTH)
+        }
+
+        // AES/CFB/NoPadding adds a 16-byte IV and Base64 expands 3 bytes -> 4 chars:
+        // ((16 + plainUtf8Bytes + 2) / 3) * 4 <= MAX_MESSAGE_CONTENT_LENGTH (2048) => plainUtf8Bytes <= 1520.
+        val maxEncryptedRawBytes = (Constants.MAX_MESSAGE_CONTENT_LENGTH / 4) * 3
+        val maxPlainUtf8Bytes = (maxEncryptedRawBytes - 16).coerceAtLeast(0)
+        val truncatedPlain = truncateToMaxUtf8Bytes(content, maxPlainUtf8Bytes)
+        return Encrypter.encrypt(encryptionKey, truncatedPlain)
+    }
+
+    fun computeAccountFingerprint(serverUrl: String, apiKey: String, userId: String): String {
+        if (apiKey.isBlank()) {
+            return ""
+        }
+        return sha256Hex("${serverUrl.trim()}|${apiKey.trim()}|${userId.trim()}").take(32)
+    }
+
+    private fun truncateToMaxChars(text: String, maxChars: Int): String {
+        if (text.length <= maxChars) {
+            return text
+        }
+        var end = maxChars
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) {
+            end--
+        }
+        return text.substring(0, end)
+    }
+
+    private fun truncateToMaxUtf8Bytes(text: String, maxBytes: Int): String {
+        if (text.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+            return text
+        }
+        val sb = StringBuilder()
+        var byteCount = 0
+        var i = 0
+        while (i < text.length) {
+            val codePoint = text.codePointAt(i)
+            val charCount = Character.charCount(codePoint)
+            val piece = text.substring(i, i + charCount)
+            val pieceBytes = piece.toByteArray(Charsets.UTF_8).size
+            if (byteCount + pieceBytes > maxBytes) {
+                break
+            }
+            sb.append(piece)
+            byteCount += pieceBytes
+            i += charCount
+        }
+        return sb.toString()
     }
 
     fun selectMatchingCandidate(

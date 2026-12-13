@@ -433,6 +433,22 @@ object Settings {
             .apply()
     }
 
+    fun getAccountFingerprint(context: Context): String {
+        return MmsParser.computeAccountFingerprint(
+            serverUrl = getServerUrlOrDefault(context).toString(),
+            apiKey = getApiKeyOrDefault(context),
+            userId = getUserID(context)
+        )
+    }
+
+    @Synchronized
+    fun clearPendingMmsRecords(context: Context) {
+        PreferenceManager.getDefaultSharedPreferences(context)
+            .edit()
+            .remove(this.SETTINGS_PENDING_MMS_RECORDS)
+            .apply()
+    }
+
     @Synchronized
     fun removePendingMmsRecord(context: Context, uniqueKey: String, nowMillis: Long = System.currentTimeMillis()) {
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)

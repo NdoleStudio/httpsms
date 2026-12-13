@@ -33,7 +33,19 @@ class ReceivedReceiver: BroadcastReceiver()
         private const val MMS_PROVIDER_OBSERVER_WORK_NAME = "mms_provider_sync_observer"
         private const val MMS_PROVIDER_IMMEDIATE_WORK_NAME = "mms_provider_sync_immediate"
 
-        fun schedulePendingMmsSyncIfNeeded(context: Context, checkImmediately: Boolean = false) {
+        fun cancelPendingMmsWork(context: Context) {
+            val wm = WorkManager.getInstance(context)
+            wm.cancelAllWorkByTag(Constants.TAG_PENDING_MMS_WORK)
+            wm.cancelUniqueWork(MMS_PROVIDER_OBSERVER_WORK_NAME)
+            wm.cancelUniqueWork(MMS_PROVIDER_IMMEDIATE_WORK_NAME)
+        }
+
+        fun schedulePendingMmsSyncIfNeeded(
+            context: Context,
+            checkImmediately: Boolean = false,
+            immediateDelaySeconds: Long = 0L,
+            armObserverPolicy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP
+        ) {
             val pending = Settings.getPendingMmsRecords(context)
             if (pending.isEmpty()) {
                 return
@@ -43,14 +55,18 @@ class ReceivedReceiver: BroadcastReceiver()
                 val immediateConstraints = Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
-                val immediateWork = OneTimeWorkRequest
+                val immediateBuilder = OneTimeWorkRequest
                     .Builder(MmsProviderSyncWorker::class.java)
                     .setConstraints(immediateConstraints)
-                    .build()
+                    .setInputData(workDataOf(Constants.KEY_MMS_SYNC_IS_OBSERVER to false))
+                    .addTag(Constants.TAG_PENDING_MMS_WORK)
+                if (immediateDelaySeconds > 0L) {
+                    immediateBuilder.setInitialDelay(immediateDelaySeconds, TimeUnit.SECONDS)
+                }
                 WorkManager.getInstance(context).enqueueUniqueWork(
                     MMS_PROVIDER_IMMEDIATE_WORK_NAME,
                     ExistingWorkPolicy.KEEP,
-                    immediateWork
+                    immediateBuilder.build()
                 )
             }
 
@@ -64,14 +80,21 @@ class ReceivedReceiver: BroadcastReceiver()
             val observerWork = OneTimeWorkRequest
                 .Builder(MmsProviderSyncWorker::class.java)
                 .setConstraints(observerConstraints)
+                .setInputData(workDataOf(Constants.KEY_MMS_SYNC_IS_OBSERVER to true))
+                .addTag(Constants.TAG_PENDING_MMS_WORK)
                 .build()
 
             WorkManager.getInstance(context).enqueueUniqueWork(
                 MMS_PROVIDER_OBSERVER_WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
+                armObserverPolicy,
                 observerWork
             )
             Timber.d("Scheduled MMS provider sync observer for [${pending.size}] pending MMS record(s)")
+        }
+
+        internal fun matchesCurrentAccount(context: Context, recordFingerprint: String): Boolean {
+            val currentFingerprint = Settings.getAccountFingerprint(context)
+            return currentFingerprint.isNotBlank() && recordFingerprint == currentFingerprint
         }
 
         internal fun uploadDownloadedMms(
@@ -81,11 +104,7 @@ class ReceivedReceiver: BroadcastReceiver()
         ): ReceiveResult {
             val encryptionKey = Settings.getEncryptionKey(context)
             val encrypted = Settings.encryptReceivedMessages(context) && !encryptionKey.isNullOrEmpty()
-            val body = if (encrypted) {
-                Encrypter.encrypt(encryptionKey, downloadedMms.content)
-            } else {
-                downloadedMms.content
-            }
+            val body = MmsParser.prepareContentForUpload(downloadedMms.content, encrypted, encryptionKey)
 
             val attachments = downloadedMms.attachments.map { attachment ->
                 ReceivedAttachment(
@@ -217,6 +236,7 @@ class ReceivedReceiver: BroadcastReceiver()
             .format(ZonedDateTime.now(ZoneOffset.UTC))
             .replace("+", "Z")
         val maxExistingMmsId = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId)
+        val accountFingerprint = Settings.getAccountFingerprint(context)
 
         val record = PendingMmsRecord(
             sim = sim,
@@ -227,7 +247,8 @@ class ReceivedReceiver: BroadcastReceiver()
             contentLocation = notification.contentLocation,
             subscriptionId = subscriptionId,
             maxExistingMmsId = maxExistingMmsId,
-            receivedAtMillis = receivedAtMillis
+            receivedAtMillis = receivedAtMillis,
+            accountFingerprint = accountFingerprint
         )
         Settings.addPendingMmsRecord(context, record, receivedAtMillis)
 
@@ -244,7 +265,8 @@ class ReceivedReceiver: BroadcastReceiver()
             Constants.KEY_MMS_CONTENT_LOCATION to record.contentLocation,
             Constants.KEY_MMS_SUBSCRIPTION_ID to record.subscriptionId,
             Constants.KEY_MMS_MAX_EXISTING_ID to record.maxExistingMmsId,
-            Constants.KEY_MMS_RECEIVED_AT_MS to record.receivedAtMillis
+            Constants.KEY_MMS_RECEIVED_AT_MS to record.receivedAtMillis,
+            Constants.KEY_MMS_ACCOUNT_FINGERPRINT to record.accountFingerprint
         )
 
         val work = OneTimeWorkRequest
@@ -252,6 +274,7 @@ class ReceivedReceiver: BroadcastReceiver()
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
             .setInputData(inputData)
+            .addTag(Constants.TAG_PENDING_MMS_WORK)
             .build()
 
         val uniqueName = record.uniqueKey()
@@ -297,12 +320,9 @@ class ReceivedReceiver: BroadcastReceiver()
             return
         }
 
-        var body = content
         val encryptionKey = Settings.getEncryptionKey(context)
         val encrypted = Settings.encryptReceivedMessages(context) && !encryptionKey.isNullOrEmpty()
-        if (encrypted) {
-            body = Encrypter.encrypt(encryptionKey, content)
-        }
+        val body = MmsParser.prepareContentForUpload(content, encrypted, encryptionKey)
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -342,6 +362,7 @@ class ReceivedReceiver: BroadcastReceiver()
             val subscriptionId = inputData.getInt(Constants.KEY_MMS_SUBSCRIPTION_ID, SubscriptionManager.INVALID_SUBSCRIPTION_ID)
             val maxExistingMmsId = inputData.getLong(Constants.KEY_MMS_MAX_EXISTING_ID, -1L)
             val receivedAtMillis = inputData.getLong(Constants.KEY_MMS_RECEIVED_AT_MS, System.currentTimeMillis())
+            val accountFingerprint = inputData.getString(Constants.KEY_MMS_ACCOUNT_FINGERPRINT) ?: ""
 
             val record = PendingMmsRecord(
                 sim = sim,
@@ -352,11 +373,13 @@ class ReceivedReceiver: BroadcastReceiver()
                 contentLocation = contentLocation,
                 subscriptionId = subscriptionId,
                 maxExistingMmsId = maxExistingMmsId,
-                receivedAtMillis = receivedAtMillis
+                receivedAtMillis = receivedAtMillis,
+                accountFingerprint = accountFingerprint
             )
 
-            if (!Settings.isLoggedIn(applicationContext)) {
-                Timber.w("[$sim] user is not logged in, aborting pending MMS upload")
+            if (!Settings.isLoggedIn(applicationContext) || !matchesCurrentAccount(applicationContext, accountFingerprint)) {
+                Timber.w("[$sim] account changed or logged out, dropping pending MMS record")
+                Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
                 return Result.failure()
             }
 
@@ -377,7 +400,8 @@ class ReceivedReceiver: BroadcastReceiver()
                 if (isStopped) {
                     return Result.retry()
                 }
-                val unavailableIds = MmsInboxReader.getUnavailableMmsIds(applicationContext)
+                val processedIds = Settings.getProcessedMmsIds(applicationContext)
+                val inFlightIds = MmsInboxReader.getInFlightMmsIds()
                 when (
                     val lookup = MmsInboxReader.findDownloadedMms(
                         context = applicationContext,
@@ -387,7 +411,8 @@ class ReceivedReceiver: BroadcastReceiver()
                         expectedSubscriptionId = subscriptionId,
                         maxExistingMmsId = maxExistingMmsId,
                         receivedAtMillis = receivedAtMillis,
-                        processedIds = unavailableIds
+                        processedIds = processedIds,
+                        inFlightIds = inFlightIds
                     )
                 ) {
                     is MmsLookupResult.Found -> {
@@ -395,6 +420,12 @@ class ReceivedReceiver: BroadcastReceiver()
                             downloadedMms = lookup.mms
                             break
                         }
+                    }
+
+                    is MmsLookupResult.AlreadyProcessed -> {
+                        Timber.d("[$sim] exact MMS match (tr_id=[$transactionId]) was already processed; retiring pending record")
+                        Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                        return Result.success()
                     }
 
                     is MmsLookupResult.ReadError -> {
@@ -422,12 +453,22 @@ class ReceivedReceiver: BroadcastReceiver()
                 }
                 Timber.i("[$sim] fast poll window elapsed for MMS (tr_id=[$transactionId]); keeping durable pending record and arming MMS provider observer")
                 Settings.addPendingMmsRecord(applicationContext, record)
-                schedulePendingMmsSyncIfNeeded(applicationContext)
+                schedulePendingMmsSyncIfNeeded(
+                    context = applicationContext,
+                    checkImmediately = encounteredReadError,
+                    immediateDelaySeconds = 15L
+                )
                 return Result.success()
             }
 
             var markProcessed = false
             return try {
+                if (!matchesCurrentAccount(applicationContext, accountFingerprint)) {
+                    Timber.w("[$sim] account changed before upload, dropping pending MMS [${downloadedMms.id}]")
+                    Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                    return Result.failure()
+                }
+
                 if (downloadedMms.from.isBlank()) {
                     Timber.w("[$sim] downloaded MMS [${downloadedMms.id}] has empty sender address, aborting")
                     Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
@@ -457,6 +498,8 @@ class ReceivedReceiver: BroadcastReceiver()
 
     internal class MmsProviderSyncWorker(appContext: Context, workerParams: WorkerParameters) : Worker(appContext, workerParams) {
         override fun doWork(): Result {
+            val isObserverRun = inputData.getBoolean(Constants.KEY_MMS_SYNC_IS_OBSERVER, false)
+
             if (!Settings.isLoggedIn(applicationContext) || !MmsInboxReader.hasReadSmsPermission(applicationContext)) {
                 return Result.success()
             }
@@ -471,12 +514,18 @@ class ReceivedReceiver: BroadcastReceiver()
                 if (isStopped) {
                     break
                 }
+                if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {
+                    Timber.w("[${record.sim}] pending MMS belongs to a different account, dropping record")
+                    Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                    continue
+                }
                 if (!Settings.getActiveStatus(applicationContext, record.sim) || !Settings.isIncomingMessageEnabled(applicationContext, record.sim)) {
                     Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
                     continue
                 }
 
-                val unavailableIds = MmsInboxReader.getUnavailableMmsIds(applicationContext)
+                val processedIds = Settings.getProcessedMmsIds(applicationContext)
+                val inFlightIds = MmsInboxReader.getInFlightMmsIds()
                 val lookup = MmsInboxReader.findDownloadedMms(
                     context = applicationContext,
                     transactionId = record.transactionId,
@@ -485,7 +534,8 @@ class ReceivedReceiver: BroadcastReceiver()
                     expectedSubscriptionId = record.subscriptionId,
                     maxExistingMmsId = record.maxExistingMmsId,
                     receivedAtMillis = record.receivedAtMillis,
-                    processedIds = unavailableIds
+                    processedIds = processedIds,
+                    inFlightIds = inFlightIds
                 )
 
                 when (lookup) {
@@ -496,7 +546,10 @@ class ReceivedReceiver: BroadcastReceiver()
                         }
                         var markProcessed = false
                         try {
-                            if (mms.from.isBlank()) {
+                            if (!matchesCurrentAccount(applicationContext, record.accountFingerprint)) {
+                                Timber.w("[${record.sim}] account changed before deferred upload, dropping record")
+                                Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                            } else if (mms.from.isBlank()) {
                                 Timber.w("[${record.sim}] deferred MMS [${mms.id}] has empty sender address, dropping pending record")
                                 Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
                             } else {
@@ -521,6 +574,10 @@ class ReceivedReceiver: BroadcastReceiver()
                         }
                     }
 
+                    is MmsLookupResult.AlreadyProcessed -> {
+                        Settings.removePendingMmsRecord(applicationContext, record.uniqueKey())
+                    }
+
                     is MmsLookupResult.ReadError -> {
                         hasRetryableFailure = true
                     }
@@ -531,8 +588,28 @@ class ReceivedReceiver: BroadcastReceiver()
                 }
             }
 
-            schedulePendingMmsSyncIfNeeded(applicationContext)
-            return if (hasRetryableFailure) Result.retry() else Result.success()
+            if (isObserverRun) {
+                // Append the next ContentUri observer run (never REPLACE ourselves), and on transient failure
+                // also schedule a network-only retry job so recovery does not wait for another MMS provider event.
+                schedulePendingMmsSyncIfNeeded(
+                    context = applicationContext,
+                    checkImmediately = hasRetryableFailure,
+                    immediateDelaySeconds = 15L,
+                    armObserverPolicy = ExistingWorkPolicy.APPEND_OR_REPLACE
+                )
+                return Result.success()
+            }
+
+            if (hasRetryableFailure) {
+                return Result.retry()
+            }
+
+            schedulePendingMmsSyncIfNeeded(
+                context = applicationContext,
+                checkImmediately = false,
+                armObserverPolicy = ExistingWorkPolicy.KEEP
+            )
+            return Result.success()
         }
     }
 

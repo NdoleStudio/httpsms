@@ -331,7 +331,8 @@ class MmsParserTest {
             contentLocation = "http://mms/1",
             subscriptionId = 1,
             maxExistingMmsId = 42L,
-            receivedAtMillis = now - 60_000L
+            receivedAtMillis = now - 60_000L,
+            accountFingerprint = "acct-fp-1"
         )
         val expired = fresh.copy(transactionId = "OLD", receivedAtMillis = now - Constants.PENDING_MMS_TTL_MS - 1L)
 
@@ -387,8 +388,17 @@ class MmsParserTest {
             MmsPartInput("image/jpeg", null, oneMb, 0, "img_$idx.jpg", null, null, null)
         }
 
+        // 2 * 1 MiB raw = ~2.67 MiB base64 (fits under 4 MiB Fiber body limit); 3 * 1 MiB = 4 MiB base64 (exceeds budget)
         val sizeCapped = MmsParser.extractContentAndAttachments(fourOneMbParts)
-        assertEquals(3, sizeCapped.attachments.size)
+        assertEquals(2, sizeCapped.attachments.size)
+
+        val oneAndHalfMb = ByteArray(Constants.MAX_MMS_ATTACHMENT_SIZE.toInt()) { 9 }
+        val twoMaxParts = listOf(
+            MmsPartInput("image/jpeg", null, oneAndHalfMb, 0, "a.jpg", null, null, null),
+            MmsPartInput("image/jpeg", null, oneAndHalfMb, 0, "b.jpg", null, null, null)
+        )
+        val fiberBodyCapped = MmsParser.extractContentAndAttachments(twoMaxParts)
+        assertEquals(1, fiberBodyCapped.attachments.size)
 
         val small = byteArrayOf(1, 2, 3)
         val twelveParts = (1..12).map { idx ->
@@ -397,6 +407,50 @@ class MmsParserTest {
 
         val countCapped = MmsParser.extractContentAndAttachments(twelveParts)
         assertEquals(Constants.MAX_MMS_ATTACHMENT_COUNT, countCapped.attachments.size)
+    }
+
+    @Test
+    fun resolveExactCandidateMatch_retiresProcessedAndDefersInFlightInsteadOfFallingBack() {
+        val exactProcessed = MmsInboxCandidate(id = 70, transactionId = "T70", contentLocation = "http://mms/70", dateSeconds = 7000, from = "+15551234567", subscriptionId = 1)
+        val exactInFlight = MmsInboxCandidate(id = 71, transactionId = "T71", contentLocation = "http://mms/71", dateSeconds = 7001, from = "+15551234567", subscriptionId = 1)
+
+        assertEquals(
+            ExactCandidateResolution.AlreadyProcessed,
+            MmsParser.resolveExactCandidateMatch(listOf(exactProcessed), expectedSubscriptionId = 1, processedIds = setOf(70L), inFlightIds = emptySet())
+        )
+        assertEquals(
+            ExactCandidateResolution.InFlight,
+            MmsParser.resolveExactCandidateMatch(listOf(exactInFlight), expectedSubscriptionId = 1, processedIds = emptySet(), inFlightIds = setOf(71L))
+        )
+        assertEquals(
+            ExactCandidateResolution.Available(exactInFlight),
+            MmsParser.resolveExactCandidateMatch(listOf(exactInFlight), expectedSubscriptionId = 1, processedIds = emptySet(), inFlightIds = emptySet())
+        )
+    }
+
+    @Test
+    fun prepareContentForUpload_capsPlainAndEncryptedCaptionsWithinApiLimit() {
+        val longPlain = "a".repeat(2500)
+        val preparedPlain = MmsParser.prepareContentForUpload(longPlain, encrypted = false, encryptionKey = null)
+        assertEquals(Constants.MAX_MESSAGE_CONTENT_LENGTH, preparedPlain.length)
+
+        val longUnicode = "\uD83D\uDE00".repeat(600) // 600 4-byte emoji = 2400 UTF-8 bytes
+        val preparedEncrypted = MmsParser.prepareContentForUpload(longUnicode, encrypted = true, encryptionKey = "secret-key")
+        assertTrue("Encrypted caption length ${preparedEncrypted.length} exceeded 2048", preparedEncrypted.length <= Constants.MAX_MESSAGE_CONTENT_LENGTH)
+        val decrypted = Encrypter.decrypt("secret-key", preparedEncrypted)
+        assertTrue(decrypted.isNotEmpty())
+        assertTrue(longUnicode.startsWith(decrypted))
+    }
+
+    @Test
+    fun computeAccountFingerprint_changesAcrossAccountsAndServers() {
+        val a = MmsParser.computeAccountFingerprint("https://api.httpsms.com", "key-a", "user-1")
+        val b = MmsParser.computeAccountFingerprint("https://api.httpsms.com", "key-b", "user-2")
+        val c = MmsParser.computeAccountFingerprint("https://selfhosted.example", "key-a", "user-1")
+
+        assertTrue(a.isNotBlank())
+        assertFalse(a == b)
+        assertFalse(a == c)
     }
 
     @Test
