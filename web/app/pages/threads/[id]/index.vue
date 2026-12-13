@@ -27,10 +27,7 @@ import type {
   EntitiesMessage,
   EntitiesMessageThread,
 } from '~~/shared/types/api'
-import {
-  isUrlNotificationToken,
-  formatWhatsappText,
-} from '~/utils/whatsapp-format'
+import { isUrlNotificationToken } from '~/utils/whatsapp-format'
 
 definePageMeta({
   middleware: ['auth'],
@@ -540,11 +537,11 @@ onBeforeUnmount(() => {
                     class="text-break"
                     style="white-space: pre-line"
                   >
-                    <span
+                    <WhatsappText
                       v-if="
                         !isMissedCall(message) && isWhatsappFormatted(message)
                       "
-                      v-html="formatWhatsappText(message.content)"
+                      :text="message.content"
                     />
                     <span v-else-if="!isMissedCall(message)">{{
                       message.content
