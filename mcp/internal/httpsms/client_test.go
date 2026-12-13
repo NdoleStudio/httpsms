@@ -502,6 +502,31 @@ func TestClient_MalformedResponseBodyIsAnError(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestClient_RejectsEmptyOrUnsuccessfulEnvelope(t *testing.T) {
+	for _, response := range []any{
+		map[string]any{"status": "success", "data": nil},
+		map[string]any{"status": "error", "data": map[string]string{}},
+	} {
+		api := newTestServer(t, http.StatusOK, response, nil)
+		_, err := httpsms.NewClient(api.URL).RotateUserAPIKey(t.Context(), "test", "user")
+		require.ErrorContains(t, err, "invalid success response")
+	}
+}
+
+func TestClient_DoesNotFollowRedirects(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages/send" {
+			t.Error("API client followed a redirect")
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	defer api.Close()
+	_, err := httpsms.NewClient(api.URL).SendSMS(t.Context(), "test", httpsms.SendSMSParams{})
+	var apiErr *httpsms.APIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusTemporaryRedirect, apiErr.StatusCode)
+}
+
 func TestClient_PropagatesContextCancellation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -673,7 +698,7 @@ func TestWithTimeoutBoundsEveryCall(t *testing.T) {
 // hangs forever.
 func TestWithTimeoutIgnoresNonPositiveValues(t *testing.T) {
 	for _, timeout := range []time.Duration{0, -time.Second} {
-		server := newTestServer(t, http.StatusOK, httpsms.Response[[]httpsms.Phone]{}, nil)
+		server := newTestServer(t, http.StatusOK, httpsms.Response[[]httpsms.Phone]{Status: "success", Data: []httpsms.Phone{}}, nil)
 		client := httpsms.NewClient(server.URL, httpsms.WithTimeout(timeout))
 
 		// The call still succeeds promptly against a responsive server:

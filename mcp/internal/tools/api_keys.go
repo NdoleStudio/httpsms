@@ -108,14 +108,15 @@ type RotateUserAPIKeyInput struct {
 }
 
 // RotateUserAPIKeyOutput is the output for the rotate_user_api_key tool. It
-// is populated only once rotation has actually happened, after confirmation.
+// contains a confirmation handle for legacy clients or the user after rotation.
 // User.APIKey is a secret, one-time display value: it is returned only in
 // this structured result and is never logged, traced, or persisted by this
 // service.
 type RotateUserAPIKeyOutput struct {
 	// User is the authenticated user's record after rotation, carrying the
 	// brand-new primary API key.
-	User httpsms.User `json:"user"`
+	User               *httpsms.User `json:"user,omitempty"`
+	ConfirmationHandle string        `json:"confirmation_handle,omitempty"`
 	// Sensitive marks User.APIKey as a secret, one-time display value: it
 	// is shown here exactly once and can never be retrieved again,
 	// matching create_phone_api_key's CreatePhoneAPIKeyOutput.Sensitive.
@@ -162,11 +163,23 @@ func newRotateUserAPIKeyHandler(keys *auth.KeySet, api httpsms.Client, apiTokenT
 		}
 
 		if !granted {
-			result, err := beginRotationConfirmation(ctx, store, principal, clientID, confirmationTTL)
+			handle, err := newRotationConfirmation(ctx, store, principal, clientID, confirmationTTL)
 			if err != nil {
 				return nil, nil, err
 			}
-			return result, nil, nil
+			elicitation := rotateConfirmationElicitParams()
+			if req.ProtocolVersion() == "2025-11-25" {
+				// Stateless legacy clients cannot receive server-initiated elicitation.
+				return nil, &RotateUserAPIKeyOutput{
+					ConfirmationHandle: handle,
+					Sensitive:          true,
+					Warning:            elicitation.Message + " Only after confirmation, call this tool again with confirmation_handle.",
+				}, nil
+			}
+			return &mcp.CallToolResult{
+				InputRequests: mcp.InputRequestMap{rotateConfirmationRequestID: elicitation},
+				RequestState:  handle,
+			}, nil, nil
 		}
 
 		token, err := keys.SignAPIDelegationToken(principal, []string{auth.ScopeUserAPIKeyRotate}, http.MethodDelete, rotateUserAPIKeyPath(principal.UserID), apiTokenTTL)
@@ -189,7 +202,7 @@ func newRotateUserAPIKeyHandler(keys *auth.KeySet, api httpsms.Client, apiTokenT
 			}},
 		}
 		return result, &RotateUserAPIKeyOutput{
-			User:      user,
+			User:      &user,
 			Sensitive: true,
 			Warning: "The previous primary API key has been invalidated. Update " +
 				"every device or integration (including the httpSMS Android app, " +
@@ -198,18 +211,10 @@ func newRotateUserAPIKeyHandler(keys *auth.KeySet, api httpsms.Client, apiTokenT
 	}
 }
 
-// beginRotationConfirmation generates and stores a fresh one-time
-// confirmation handle bound to principal, clientID, and
-// rotateUserAPIKeyOperation, then returns the CallToolResult that asks the
-// caller to confirm before rotation proceeds: an MRTR elicitation carrying
-// the handle as RequestState. A legacy client that cannot complete that
-// elicitation can instead read RequestState directly off this same JSON
-// result and echo it back as RotateUserAPIKeyInput.ConfirmationHandle on a
-// brand-new call.
-func beginRotationConfirmation(ctx context.Context, store oauth.Store, principal auth.Principal, clientID string, confirmationTTL time.Duration) (*mcp.CallToolResult, error) {
+func newRotationConfirmation(ctx context.Context, store oauth.Store, principal auth.Principal, clientID string, confirmationTTL time.Duration) (string, error) {
 	handle, err := oauth.NewConfirmationHandle()
 	if err != nil {
-		return nil, fmt.Errorf("generate rotation confirmation handle: %w", err)
+		return "", fmt.Errorf("generate rotation confirmation handle: %w", err)
 	}
 
 	if err := store.PutConfirmation(ctx, oauth.Confirmation{
@@ -219,15 +224,10 @@ func beginRotationConfirmation(ctx context.Context, store oauth.Store, principal
 		Operation: rotateUserAPIKeyOperation,
 		CreatedAt: time.Now().UTC(),
 	}, confirmationTTL); err != nil {
-		return nil, fmt.Errorf("store rotation confirmation: %w", err)
+		return "", fmt.Errorf("store rotation confirmation: %w", err)
 	}
 
-	return &mcp.CallToolResult{
-		InputRequests: mcp.InputRequestMap{
-			rotateConfirmationRequestID: rotateConfirmationElicitParams(),
-		},
-		RequestState: handle,
-	}, nil
+	return handle, nil
 }
 
 // rotateConfirmationElicitParams is the MRTR elicitation rotate_user_api_key
@@ -286,6 +286,9 @@ func resolveRotationConfirmation(ctx context.Context, store oauth.Store, req *mc
 	viaMRTR := false
 	if handle == "" {
 		if req.Params.RequestState == "" {
+			if len(req.Params.InputResponses) > 0 {
+				return false, errors.New("rotation confirmation response is missing its request state")
+			}
 			// No confirmation handle at all: this is the first call.
 			return false, nil
 		}

@@ -30,8 +30,6 @@ func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind)
 				attribute.String("rpc.method", method),
 				attribute.String("mcp.message.direction", direction),
 			}
-			attributes = append(attributes, safeRequestAttributes(req)...)
-
 			ctx, span := tracer.Start(
 				ctx,
 				"mcp "+method,
@@ -48,9 +46,23 @@ func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind)
 			result, err = next(ctx, method, req)
 
 			outcome := "success"
+			errorType := ""
 			if err != nil {
+				errorType = fmt.Sprintf("%T", err)
+			} else {
+				// Unknown tool/prompt names are caller input until dispatch
+				// succeeds. Do not copy rejected identifiers into telemetry.
+				names := safeRequestAttributes(req)
+				span.SetAttributes(names...)
+				attributes = append(attributes, names...)
+				if tool, ok := result.(*mcp.CallToolResult); ok && tool != nil && tool.IsError {
+					errorType = "tool_error"
+				}
+			}
+			level := zerolog.InfoLevel
+			if errorType != "" {
+				level = zerolog.ErrorLevel
 				outcome = "error"
-				errorType := fmt.Sprintf("%T", err)
 				span.SetAttributes(attribute.String("error.type", errorType))
 				span.SetStatus(codes.Error, "MCP method failed")
 			} else {
@@ -61,9 +73,9 @@ func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind)
 				attribute.String("mcp.outcome", outcome),
 			))
 
-			event := logger.Info()
-			if err != nil {
-				event = logger.Error().Str("error.type", fmt.Sprintf("%T", err))
+			event := logger.WithLevel(level)
+			if errorType != "" {
+				event.Str("error.type", errorType)
 			}
 			spanContext := span.SpanContext()
 			if spanContext.IsValid() {
@@ -72,7 +84,7 @@ func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind)
 					Str("span_id", spanContext.SpanID().String())
 			}
 			for _, attr := range attributes {
-				event = addLogAttribute(event, attr)
+				event.Str(string(attr.Key), attr.Value.AsString())
 			}
 			event.
 				Str("outcome", outcome).
@@ -91,25 +103,13 @@ func safeRequestAttributes(req mcp.Request) []attribute.KeyValue {
 
 	switch params := req.GetParams().(type) {
 	case *mcp.CallToolParamsRaw:
-		return []attribute.KeyValue{attribute.String("mcp.tool.name", params.Name)}
+		if params != nil {
+			return []attribute.KeyValue{attribute.String("mcp.tool.name", params.Name)}
+		}
 	case *mcp.GetPromptParams:
-		return []attribute.KeyValue{attribute.String("mcp.prompt.name", params.Name)}
-	default:
-		return nil
+		if params != nil {
+			return []attribute.KeyValue{attribute.String("mcp.prompt.name", params.Name)}
+		}
 	}
-}
-
-func addLogAttribute(event *zerolog.Event, attr attribute.KeyValue) *zerolog.Event {
-	switch attr.Value.Type() {
-	case attribute.STRING:
-		return event.Str(string(attr.Key), attr.Value.AsString())
-	case attribute.BOOL:
-		return event.Bool(string(attr.Key), attr.Value.AsBool())
-	case attribute.INT64:
-		return event.Int64(string(attr.Key), attr.Value.AsInt64())
-	case attribute.FLOAT64:
-		return event.Float64(string(attr.Key), attr.Value.AsFloat64())
-	default:
-		return event
-	}
+	return nil
 }

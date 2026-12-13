@@ -161,6 +161,8 @@ func NewClient(baseURL string, opts ...ClientOption) *HTTPClient {
 		httpClient: &http.Client{
 			Timeout:   options.timeout,
 			Transport: &queryRedactingTransport{next: instrumented},
+			// A delegation authorizes only the original method and URL.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 }
@@ -374,6 +376,9 @@ func (c *HTTPClient) do(
 	var envelope Response[json.RawMessage]
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return &APIError{StatusCode: resp.StatusCode, RequestID: requestID, Message: "cannot decode httpSMS API response"}
+	}
+	if envelope.Status != "success" || len(envelope.Data) == 0 || bytes.Equal(envelope.Data, []byte("null")) {
+		return &APIError{StatusCode: resp.StatusCode, RequestID: requestID, Message: "httpSMS API returned an invalid success response"}
 	}
 
 	if err := json.Unmarshal(envelope.Data, output); err != nil {

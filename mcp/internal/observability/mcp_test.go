@@ -93,6 +93,21 @@ func TestMCPMiddlewareDoesNotRecordErrorMessages(t *testing.T) {
 	assert.Equal(t, "*errors.errorString", spanAttribute(spans[0], "error.type"))
 	assert.NotContains(t, fmt.Sprint(spans[0]), secret)
 	assert.NotContains(t, logs.String(), secret)
+
+	result := &mcp.CallToolResult{}
+	result.SetError(errors.New(secret))
+	handler = middleware(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		return result, nil
+	})
+	got, err := handler(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "send_sms"}})
+	require.NoError(t, err)
+	require.Same(t, result, got)
+	spans = exporter.GetSpans()
+	require.Len(t, spans, 2)
+	assert.Equal(t, "tool_error", spanAttribute(spans[1], "error.type"))
+	assert.Equal(t, "error", spanAttribute(spans[1], "mcp.outcome"))
+	assert.NotContains(t, fmt.Sprint(spans[1]), secret)
+	assert.NotContains(t, logs.String(), secret)
 }
 
 func spanAttribute(span tracetest.SpanStub, key string) string {

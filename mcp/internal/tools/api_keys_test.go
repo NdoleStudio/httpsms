@@ -704,6 +704,21 @@ func TestRotateUserAPIKeyMRTRFullRoundTripViaElicitationHandler(t *testing.T) {
 	assert.Len(t, stub.rotateCalls, 1)
 }
 
+func TestRotationResponseWithoutStateDoesNotMintAnotherHandle(t *testing.T) {
+	keys := newTestKeySet(t)
+	store, _ := newTestConfirmationStore(t)
+	api := &stubClient{}
+	session := newRotateSession(t, contextWithPrincipal(t, keys, allScopes), keys, api, store, testConfirmationTTL)
+	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:           "rotate_user_api_key",
+		InputResponses: mcp.InputResponseMap{"confirm_rotation": acceptedConfirmation()},
+	})
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Empty(t, result.RequestState)
+	require.Zero(t, api.totalCalls())
+}
+
 // --- shared test helpers ---------------------------------------------------------
 
 // decodeStructuredContent decodes result's StructuredContent into out, for
