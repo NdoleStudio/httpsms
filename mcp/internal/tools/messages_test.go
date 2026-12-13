@@ -455,6 +455,25 @@ func TestListThreadMessagesRejectsMissingOwnerAndContact(t *testing.T) {
 	assert.Equal(t, 0, stub.totalCalls())
 }
 
+func TestListToolsRejectInvalidPaginationBeforeAPICall(t *testing.T) {
+	keys := newTestKeySet(t)
+	stub := &stubClient{}
+	session := newSession(t, contextWithPrincipal(t, keys, allScopes), keys, stub)
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"list_phones", map[string]any{"skip": -1}},
+		{"list_thread_messages", map[string]any{"owner": "+18005550199", "contact": "+18005550100", "limit": 0}},
+		{"list_incoming_messages", map[string]any{"limit": 201}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			callToolExpectingError(t, session, tc.tool, tc.args)
+			assert.Zero(t, stub.totalCalls())
+		})
+	}
+}
+
 // --- list_phones ---------------------------------------------------------
 
 func TestListPhonesReturnsStableStructuredContent(t *testing.T) {

@@ -45,6 +45,7 @@ func registerListPhones(server *mcp.Server, keys *auth.KeySet, api httpsms.Clien
 			"including each phone's number, SIM slot, and per-minute sending " +
 			"rate. Use this to find a valid \"from\" number before sending an " +
 			"SMS or listing message threads.",
+		InputSchema: paginatedSchema[ListPhonesInput](20),
 		Annotations: readOnlyAnnotations(),
 	}, newListPhonesHandler(keys, api, apiTokenTTL))
 }

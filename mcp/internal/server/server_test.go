@@ -896,6 +896,28 @@ func TestToolHandlerPanicIsRecoveredAsJSONRPCInternalError(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp2.StatusCode)
 }
 
+func TestLegacyRotationReturnsConfirmationWithoutElicitation(t *testing.T) {
+	h := newTestHarness(t)
+	resp := postMCP(t, h, h.mintToken(t, allScopes...),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rotate_user_api_key","arguments":{}}}`,
+		map[string]string{"MCP-Protocol-Version": "2025-11-25"})
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var wire struct {
+		Result struct {
+			Structured struct {
+				ConfirmationHandle string `json:"confirmation_handle"`
+				Warning            string `json:"warning"`
+			} `json:"structuredContent"`
+			InputRequests json.RawMessage `json:"inputRequests"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&wire))
+	require.NotEmpty(t, wire.Result.Structured.ConfirmationHandle)
+	require.Contains(t, wire.Result.Structured.Warning, "Confirm")
+	require.Empty(t, wire.Result.InputRequests)
+}
+
 // TestRotateUserAPIKeyConfirmationPromptIsNotRateLimited asserts a
 // rotate_user_api_key call that presents no confirmation -- which can only
 // mint a confirmation handle, never rotate anything -- does not consume the

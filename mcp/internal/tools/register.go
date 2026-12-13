@@ -25,8 +25,10 @@
 package tools
 
 import (
+	"fmt"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/NdoleStudio/httpsms/mcp/internal/auth"
@@ -62,6 +64,17 @@ func toolError(err error) *mcp.CallToolResult {
 	result := &mcp.CallToolResult{}
 	result.SetError(err)
 	return result
+}
+
+func paginatedSchema[T any](maxLimit float64) *jsonschema.Schema {
+	schema, err := jsonschema.For[T](nil)
+	if err != nil {
+		panic(fmt.Sprintf("tools: cannot infer pagination schema: %v", err))
+	}
+	schema.Properties["limit"].Minimum = jsonschema.Ptr(1.0)
+	schema.Properties["limit"].Maximum = jsonschema.Ptr(maxLimit)
+	schema.Properties["skip"].Minimum = jsonschema.Ptr(0.0)
+	return schema
 }
 
 // readOnlyAnnotations marks a tool as read-only: it never modifies state

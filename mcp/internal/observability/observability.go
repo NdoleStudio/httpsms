@@ -41,8 +41,8 @@ const (
 // a global TracerProvider, then returns a logger, a shutdown function that
 // flushes and stops the tracer provider, and any setup error.
 //
-// When neither OTEL_EXPORTER_OTLP_ENDPOINT nor OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-// is set, New registers a TracerProvider with no span processor: spans are
+// Without a configured OTLP or Axiom destination, New registers a
+// TracerProvider with no span processor: spans are
 // still created (so context propagation and span-derived log fields keep
 // working) but nothing is exported over the network. This is the local
 // development / test mode.
@@ -74,11 +74,7 @@ func New(ctx context.Context, serviceName string, version string) (zerolog.Logge
 
 	options := []sdktrace.TracerProviderOption{sdktrace.WithResource(res)}
 
-	traceOptions, exportTraces, err := traceExporterOptions()
-	if err != nil {
-		closeLogger()
-		return logger, noopShutdown, err
-	}
+	traceOptions, exportTraces := traceExporterOptions()
 	if exportTraces {
 		exporter, err := otlptracehttp.New(ctx, traceOptions...)
 		if err != nil {
@@ -104,18 +100,15 @@ func New(ctx context.Context, serviceName string, version string) (zerolog.Logge
 // otherwise the same Axiom OTLP endpoint and events dataset used by the main
 // httpSMS API. The token is passed only as an exporter header and is never
 // attached to a span or log event.
-func traceExporterOptions() ([]otlptracehttp.Option, bool, error) {
+func traceExporterOptions() ([]otlptracehttp.Option, bool) {
 	if os.Getenv(otlpEndpointEnv) != "" || os.Getenv(otlpTracesEndpointEnv) != "" {
-		return nil, true, nil
+		return nil, true
 	}
 
 	token := os.Getenv(axiomTokenEnv)
 	dataset := os.Getenv(axiomEventsDatasetEnv)
-	if token == "" && dataset == "" {
-		return nil, false, nil
-	}
 	if token == "" || dataset == "" {
-		return nil, false, nil
+		return nil, false
 	}
 
 	endpoint := os.Getenv(axiomOTLPEndpointEnv)
@@ -129,7 +122,7 @@ func traceExporterOptions() ([]otlptracehttp.Option, bool, error) {
 			"Authorization":   "Bearer " + token,
 			"X-Axiom-Dataset": dataset,
 		}),
-	}, true, nil
+	}, true
 }
 
 func hasPartialAxiomConfig() bool {

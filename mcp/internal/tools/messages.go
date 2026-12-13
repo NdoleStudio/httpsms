@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/NdoleStudio/httpsms/mcp/internal/auth"
@@ -22,13 +21,6 @@ const (
 	listThreadMessagesPath   = "/v1/messages"
 	listIncomingMessagesPath = "/v1/messages/incoming"
 )
-
-// listMessageThreadsMaxLimit bounds how many message threads a single
-// list_message_threads call may request. It is enforced in the tool's
-// input schema, so an out-of-range request is rejected by the MCP SDK's
-// automatic input validation before the handler -- and therefore before
-// any downstream API call -- ever runs.
-const listMessageThreadsMaxLimit = 20
 
 // SendSMSInput is the input for the send_sms tool.
 //
@@ -50,8 +42,8 @@ type SendSMSInput struct {
 	// Encrypted marks Content as end-to-end encrypted by the sending
 	// device.
 	Encrypted bool `json:"encrypted,omitempty" jsonschema:"whether Content is end-to-end encrypted by the sending device"`
-	// RequestID is a caller-supplied idempotency key for this send.
-	RequestID string `json:"request_id,omitempty" jsonschema:"caller-supplied idempotency key used to track this request"`
+	// RequestID correlates the send with subsequent status updates.
+	RequestID string `json:"request_id,omitempty" jsonschema:"caller-supplied tracking ID; does not deduplicate sends"`
 	// SendAt schedules the message instead of sending immediately.
 	SendAt *time.Time `json:"send_at,omitempty" jsonschema:"schedule the message to be sent at this future time instead of immediately"`
 }
@@ -69,7 +61,7 @@ func registerSendSMS(server *mcp.Server, keys *auth.KeySet, api httpsms.Client, 
 		Name: "send_sms",
 		Description: "Send an SMS or MMS message from one of the user's " +
 			"registered httpSMS phones. Sending any attachment sends the " +
-			"message as an MMS. Provide request_id to make retries safe.",
+			"message as an MMS. Retrying can send a duplicate, even with the same request_id.",
 		Annotations: sendAnnotations(),
 	}, newSendSMSHandler(keys, api, apiTokenTTL))
 }
@@ -117,8 +109,7 @@ type ListMessageThreadsInput struct {
 	Query string `json:"query,omitempty" jsonschema:"filter threads by contact name or phone number substring"`
 	// Skip is the number of matching threads to skip, for pagination.
 	Skip int `json:"skip,omitempty" jsonschema:"number of matching threads to skip, for pagination"`
-	// Limit bounds how many threads are returned, up to
-	// listMessageThreadsMaxLimit.
+	// Limit bounds how many threads are returned.
 	Limit int `json:"limit,omitempty" jsonschema:"maximum number of threads to return"`
 }
 
@@ -138,26 +129,9 @@ func registerListMessageThreads(server *mcp.Server, keys *auth.KeySet, api https
 		Name: "list_message_threads",
 		Description: "List the user's message-thread conversations between " +
 			"a registered phone (owner) and its contacts.",
-		InputSchema: listMessageThreadsInputSchema(),
+		InputSchema: paginatedSchema[ListMessageThreadsInput](20),
 		Annotations: readOnlyAnnotations(),
 	}, newListMessageThreadsHandler(keys, api, apiTokenTTL))
-}
-
-// listMessageThreadsInputSchema infers ListMessageThreadsInput's default
-// schema and then clamps "limit" to [1, listMessageThreadsMaxLimit] and
-// "skip" to a non-negative minimum, so the MCP SDK's automatic input
-// validation rejects an out-of-range request before the handler runs.
-func listMessageThreadsInputSchema() *jsonschema.Schema {
-	schema, err := jsonschema.For[ListMessageThreadsInput](nil)
-	if err != nil {
-		panic(fmt.Sprintf("tools: cannot infer list_message_threads input schema: %v", err))
-	}
-
-	schema.Properties["limit"].Minimum = jsonschema.Ptr(1.0)
-	schema.Properties["limit"].Maximum = jsonschema.Ptr(float64(listMessageThreadsMaxLimit))
-	schema.Properties["skip"].Minimum = jsonschema.Ptr(0.0)
-
-	return schema
 }
 
 func newListMessageThreadsHandler(keys *auth.KeySet, api httpsms.Client, apiTokenTTL time.Duration) mcp.ToolHandlerFor[ListMessageThreadsInput, ListMessageThreadsOutput] {
@@ -221,6 +195,7 @@ func registerListThreadMessages(server *mcp.Server, keys *auth.KeySet, api https
 		Name: "list_thread_messages",
 		Description: "List the messages exchanged between a registered " +
 			"phone (owner) and a specific contact.",
+		InputSchema: paginatedSchema[ListThreadMessagesInput](20),
 		Annotations: readOnlyAnnotations(),
 	}, newListThreadMessagesHandler(keys, api, apiTokenTTL))
 }
@@ -290,6 +265,7 @@ func registerListIncomingMessages(server *mcp.Server, keys *auth.KeySet, api htt
 		Description: "List the user's incoming (mobile-originated) SMS " +
 			"messages received on any registered phone, optionally filtered " +
 			"by owner, status, or content.",
+		InputSchema: paginatedSchema[ListIncomingMessagesInput](200),
 		Annotations: readOnlyAnnotations(),
 	}, newListIncomingMessagesHandler(keys, api, apiTokenTTL))
 }
