@@ -12,6 +12,7 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/events"
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
 	"github.com/NdoleStudio/lemonsqueezy-go"
+	plunk "github.com/NdoleStudio/plunk-go"
 	"github.com/NdoleStudio/stacktrace"
 	"github.com/google/uuid"
 
@@ -30,6 +31,7 @@ type UserService struct {
 	dispatcher         *EventDispatcher
 	authClient         *auth.Client
 	lemonsqueezyClient *lemonsqueezy.Client
+	plunkClient        *plunk.Client
 	httpClient         *http.Client
 }
 
@@ -41,6 +43,7 @@ func NewUserService(
 	mailer emails.Mailer,
 	emailFactory emails.UserEmailFactory,
 	lemonsqueezyClient *lemonsqueezy.Client,
+	plunkClient *plunk.Client,
 	dispatcher *EventDispatcher,
 	authClient *auth.Client,
 	httpClient *http.Client,
@@ -54,6 +57,7 @@ func NewUserService(
 		dispatcher:         dispatcher,
 		authClient:         authClient,
 		lemonsqueezyClient: lemonsqueezyClient,
+		plunkClient:        plunkClient,
 		httpClient:         httpClient,
 	}
 }
@@ -233,6 +237,13 @@ func (service *UserService) UpdateNotificationSettings(ctx context.Context, user
 
 	if err = service.repository.Update(ctx, user); err != nil {
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot save user with id [%s] in [%T]", user.ID, service.repository))
+	}
+
+	// Retry on every disabled save in case Plunk failed after a previous local update.
+	if !user.NotificationNewsletterEnabled && service.plunkClient != nil {
+		if _, err = UnsubscribePlunkContact(ctx, service.plunkClient, user.Email); err != nil {
+			return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot unsubscribe user [%s] from Plunk", user.ID))
+		}
 	}
 
 	ctxLogger.Info(fmt.Sprintf("updated notification settings for [%T] with ID [%s] in the [%T]", user, user.ID, service.repository))

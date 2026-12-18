@@ -1200,6 +1200,7 @@ func (container *Container) MarketingService() (service *services.MarketingServi
 		container.Tracer(),
 		container.FirebaseAuthClient(),
 		container.PlunkClient(),
+		container.UserRepository(),
 	)
 }
 
@@ -1213,6 +1214,7 @@ func (container *Container) UserService() (service *services.UserService) {
 		container.Mailer(),
 		container.UserEmailFactory(),
 		container.LemonsqueezyClient(),
+		container.PlunkClient(),
 		container.EventDispatcher(),
 		container.FirebaseAuthClient(),
 		container.HTTPClient("lemonsqueezy"),
@@ -1498,6 +1500,9 @@ func (container *Container) DiscordClient() (client *discord.Client) {
 
 // PlunkClient creates a new instance of plunk.Client
 func (container *Container) PlunkClient() (client *plunk.Client) {
+	if os.Getenv("PLUNK_SECRET_KEY") == "" {
+		return nil
+	}
 	container.logger.Debug(fmt.Sprintf("creating %T", client))
 	return plunk.New(
 		plunk.WithBaseURL(os.Getenv("PLUNK_BASE_URL")),
