@@ -27,6 +27,12 @@ object Settings {
     private const val SETTINGS_HEARTBEAT_TIMESTAMP = "SETTINGS_HEARTBEAT_TIMESTAMP"
     private const val SETTINGS_ENCRYPTION_KEY = "SETTINGS_ENCRYPTION_KEY"
     private const val SETTINGS_ENCRYPT_RECEIVED_MESSAGES = "SETTINGS_ENCRYPT_RECEIVED_MESSAGES"
+    private const val SETTINGS_PROCESSED_MMS_IDS = "SETTINGS_PROCESSED_MMS_IDS"
+    private const val SETTINGS_PROCESSED_MMS_KEYS = "SETTINGS_PROCESSED_MMS_KEYS"
+    private const val SETTINGS_PENDING_MMS_RECORDS = "SETTINGS_PENDING_MMS_RECORDS"
+    private const val SETTINGS_MMS_BASELINE_ID_PREFIX = "SETTINGS_MMS_BASELINE_ID_"
+    private const val SETTINGS_MMS_SIM_BASELINE_ID_PREFIX = "SETTINGS_MMS_SIM_BASELINE_ID_"
+    private const val SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX = "SETTINGS_MMS_FORWARDING_ENABLED_AT_"
 
     fun getPhoneNumber(context:Context, sim: String): String {
         if (sim == Constants.SIM2) {
@@ -173,6 +179,10 @@ object Settings {
             .edit()
             .putBoolean(this.SETTINGS_SIM1_INCOMING_ACTIVE, status)
             .apply()
+
+        if (status) {
+            recordMmsForwardingActivated(context, Constants.SIM1)
+        }
     }
 
     fun setEncryptReceivedMessages(context: Context, status: Boolean) {
@@ -219,6 +229,10 @@ object Settings {
             .edit()
             .putBoolean(this.SETTINGS_SIM2_INCOMING_ACTIVE, status)
             .apply()
+
+        if (status) {
+            recordMmsForwardingActivated(context, Constants.SIM2)
+        }
     }
 
 
@@ -251,6 +265,10 @@ object Settings {
             .edit()
             .putBoolean(setting, status)
             .apply()
+
+        if (status) {
+            recordMmsForwardingActivated(context, sim)
+        }
     }
 
     fun isLoggedIn(context: Context): Boolean {
@@ -376,5 +394,208 @@ object Settings {
             .edit()
             .putLong(this.SETTINGS_HEARTBEAT_TIMESTAMP, timestamp)
             .apply()
+    }
+
+    @Synchronized
+    fun getProcessedMmsIds(context: Context, nowMillis: Long = System.currentTimeMillis()): Set<Long> {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val raw = prefs.getString(this.SETTINGS_PROCESSED_MMS_IDS, null) ?: return emptySet()
+        val active = MmsParser.deserializeProcessedMmsLedger(raw, nowMillis)
+        val serialized = MmsParser.serializeProcessedMmsLedger(active)
+        if (serialized != raw) {
+            prefs.edit().putString(this.SETTINGS_PROCESSED_MMS_IDS, serialized).apply()
+        }
+        return active.keys
+    }
+
+    @Synchronized
+    fun markMmsProcessed(context: Context, mmsId: Long, nowMillis: Long = System.currentTimeMillis()) {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val existing = MmsParser.deserializeProcessedMmsLedger(
+            prefs.getString(this.SETTINGS_PROCESSED_MMS_IDS, null),
+            nowMillis
+        )
+        val updated = MmsParser.recordProcessedMmsId(existing, mmsId, nowMillis)
+        prefs.edit()
+            .putString(this.SETTINGS_PROCESSED_MMS_IDS, MmsParser.serializeProcessedMmsLedger(updated))
+            .apply()
+    }
+
+    @Synchronized
+    fun isNotificationKeyProcessed(context: Context, uniqueKey: String, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val raw = prefs.getString(this.SETTINGS_PROCESSED_MMS_KEYS, null) ?: return false
+        val active = MmsParser.deserializeProcessedKeys(raw, nowMillis)
+        val serialized = MmsParser.serializeProcessedKeys(active)
+        if (serialized != raw) {
+            prefs.edit().putString(this.SETTINGS_PROCESSED_MMS_KEYS, serialized).apply()
+        }
+        return uniqueKey in active
+    }
+
+    @Synchronized
+    fun markNotificationKeyProcessed(context: Context, uniqueKey: String, nowMillis: Long = System.currentTimeMillis()) {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val existing = MmsParser.deserializeProcessedKeys(
+            prefs.getString(this.SETTINGS_PROCESSED_MMS_KEYS, null),
+            nowMillis
+        )
+        val updated = existing + (uniqueKey to nowMillis)
+        prefs.edit()
+            .putString(this.SETTINGS_PROCESSED_MMS_KEYS, MmsParser.serializeProcessedKeys(updated))
+            .apply()
+    }
+
+    @Synchronized
+    fun getPendingMmsRecords(context: Context, nowMillis: Long = System.currentTimeMillis()): List<PendingMmsRecord> {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val raw = prefs.getString(this.SETTINGS_PENDING_MMS_RECORDS, null) ?: return emptyList()
+        val parsed = PendingMmsRecord.deserializeList(raw)
+        val active = PendingMmsRecord.pruneExpired(parsed, nowMillis)
+        if (active.size != parsed.size) {
+            prefs.edit()
+                .putString(this.SETTINGS_PENDING_MMS_RECORDS, PendingMmsRecord.serializeList(active))
+                .apply()
+        }
+        return active
+    }
+
+    @Synchronized
+    fun getPendingMmsRecord(context: Context, uniqueKey: String, nowMillis: Long = System.currentTimeMillis()): PendingMmsRecord? {
+        return getPendingMmsRecords(context, nowMillis).firstOrNull { it.uniqueKey() == uniqueKey }
+    }
+
+    @Synchronized
+    fun addPendingMmsRecord(context: Context, record: PendingMmsRecord, nowMillis: Long = System.currentTimeMillis()): PendingMmsRecord {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val active = getPendingMmsRecords(context, nowMillis)
+        val (effective, updated) = PendingMmsRecord.upsertPreservingExisting(active, record)
+        if (updated != active) {
+            prefs.edit()
+                .putString(this.SETTINGS_PENDING_MMS_RECORDS, PendingMmsRecord.serializeList(updated))
+                .apply()
+        }
+        return effective
+    }
+
+    @Synchronized
+    fun tryBindPendingMmsId(
+        context: Context,
+        uniqueKey: String,
+        candidate: MmsInboxCandidate,
+        usedSenderFallback: Boolean,
+        nowMillis: Long = System.currentTimeMillis()
+    ): PendingMmsRecord? {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val active = getPendingMmsRecords(context, nowMillis)
+        val result = PendingMmsRecord.tryBindMmsId(active, uniqueKey, candidate, usedSenderFallback)
+            ?: return null
+        val (bound, updated) = result
+        if (updated != active) {
+            prefs.edit()
+                .putString(this.SETTINGS_PENDING_MMS_RECORDS, PendingMmsRecord.serializeList(updated))
+                .apply()
+        }
+        return bound
+    }
+
+    @Synchronized
+    fun getMmsInboxBaselineId(context: Context, subscriptionId: Int): Long {
+        return PreferenceManager.getDefaultSharedPreferences(context)
+            .getLong("${this.SETTINGS_MMS_BASELINE_ID_PREFIX}$subscriptionId", -1L)
+    }
+
+    @Synchronized
+    fun seedMmsInboxBaselineIdIfAbsent(context: Context, subscriptionId: Int, latestMmsId: Long) {
+        if (latestMmsId < 0L) return
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val key = "${this.SETTINGS_MMS_BASELINE_ID_PREFIX}$subscriptionId"
+        if (!prefs.contains(key)) {
+            prefs.edit().putLong(key, latestMmsId).apply()
+        }
+    }
+
+    @Synchronized
+    fun advanceMmsInboxBaselineId(context: Context, subscriptionId: Int, latestMmsId: Long) {
+        if (latestMmsId < 0L) return
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val key = "${this.SETTINGS_MMS_BASELINE_ID_PREFIX}$subscriptionId"
+        val current = prefs.getLong(key, -1L)
+        if (latestMmsId > current) {
+            prefs.edit().putLong(key, latestMmsId).apply()
+        }
+    }
+
+    @Synchronized
+    fun getMmsSimBaselineId(context: Context, sim: String): Long {
+        return PreferenceManager.getDefaultSharedPreferences(context)
+            .getLong("${this.SETTINGS_MMS_SIM_BASELINE_ID_PREFIX}$sim", -1L)
+    }
+
+    @Synchronized
+    fun advanceMmsSimBaselineId(context: Context, sim: String, latestMmsId: Long) {
+        if (latestMmsId < 0L) return
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val key = "${this.SETTINGS_MMS_SIM_BASELINE_ID_PREFIX}$sim"
+        val current = prefs.getLong(key, -1L)
+        if (latestMmsId > current) {
+            prefs.edit().putLong(key, latestMmsId).apply()
+        }
+    }
+
+    @Synchronized
+    fun getMmsForwardingEnabledAtMillis(context: Context, sim: String): Long {
+        return PreferenceManager.getDefaultSharedPreferences(context)
+            .getLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", 0L)
+    }
+
+    @Synchronized
+    fun recordMmsForwardingActivated(context: Context, sim: String, nowMillis: Long = System.currentTimeMillis()) {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        prefs.edit()
+            .putLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", nowMillis)
+            .apply()
+        val latest = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId = -1)
+        advanceMmsSimBaselineId(context, sim = sim, latestMmsId = latest)
+    }
+
+    @Synchronized
+    fun hasPendingMmsRecord(context: Context, uniqueKey: String, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        return getPendingMmsRecord(context, uniqueKey, nowMillis) != null
+    }
+
+    fun getAccountFingerprint(context: Context): String {
+        return MmsParser.computeAccountFingerprint(
+            serverUrl = getServerUrlOrDefault(context).toString(),
+            apiKey = getApiKeyOrDefault(context)
+        )
+    }
+
+    @Synchronized
+    fun clearPendingMmsRecords(context: Context) {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val editor = prefs.edit()
+            .remove(this.SETTINGS_PENDING_MMS_RECORDS)
+            .remove(this.SETTINGS_PROCESSED_MMS_KEYS)
+        prefs.all.keys
+            .filter {
+                it.startsWith(this.SETTINGS_MMS_BASELINE_ID_PREFIX) ||
+                    it.startsWith(this.SETTINGS_MMS_SIM_BASELINE_ID_PREFIX) ||
+                    it.startsWith(this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX)
+            }
+            .forEach { editor.remove(it) }
+        editor.apply()
+    }
+
+    @Synchronized
+    fun removePendingMmsRecord(context: Context, uniqueKey: String, nowMillis: Long = System.currentTimeMillis()) {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val active = getPendingMmsRecords(context, nowMillis)
+        val updated = active.filter { it.uniqueKey() != uniqueKey }
+        if (updated.size != active.size) {
+            prefs.edit()
+                .putString(this.SETTINGS_PENDING_MMS_RECORDS, PendingMmsRecord.serializeList(updated))
+                .apply()
+        }
     }
 }

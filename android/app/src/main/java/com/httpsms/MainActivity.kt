@@ -74,6 +74,7 @@ class MainActivity : AppCompatActivity() {
         createChannel()
         refreshToken(this)
 
+        MmsInboxReader.seedBaselineWatermark(this)
         startStickyNotification(this)
         scheduleHeartbeatWorker(this)
     }
@@ -108,7 +109,8 @@ class MainActivity : AppCompatActivity() {
         var permissions = arrayOf(
             Manifest.permission.SEND_SMS,
             Manifest.permission.RECEIVE_SMS,
-            Manifest.permission.READ_SMS
+            Manifest.permission.READ_SMS,
+            Manifest.permission.RECEIVE_MMS
         )
 
         if(Build.VERSION.SDK_INT >= 33) {
