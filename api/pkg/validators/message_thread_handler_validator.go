@@ -33,17 +33,6 @@ func (validator *MessageThreadHandlerValidator) ValidateMessageThreadIndex(_ con
 	v := govalidator.New(govalidator.Options{
 		Data: &request,
 		Rules: govalidator.MapData{
-			"limit": []string{
-				"required",
-				"numeric",
-				"min:1",
-				"max:20",
-			},
-			"skip": []string{
-				"required",
-				"numeric",
-				"min:0",
-			},
 			"is_archived": []string{
 				"required",
 				"in:true,false",
@@ -61,7 +50,7 @@ func (validator *MessageThreadHandlerValidator) ValidateMessageThreadIndex(_ con
 			},
 		},
 	})
-	return v.ValidateStruct()
+	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 20)
 }
 
 // ValidateUpdate validates requests.UserUpdate

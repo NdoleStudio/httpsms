@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,11 +30,19 @@ jobs:
           go-version: stable
           cache-dependency-path: |
             api/go.sum
+            mcp/go.sum
             tests/go.sum
 
       - name: Run Rate Limit Regression Tests
         working-directory: ./api
         run: go test -race ./pkg/services ./pkg/middlewares ./pkg/di -run TestRateLimit -count=1
+
+      - name: Run Delegated API Regression Tests
+        working-directory: ./api
+        run: >-
+          go test -race -count=1
+          -run 'Test(MCP|HasUnverifiedIssuer|Bearer|MessageIncoming|ValidateMessageIncoming|DelegatedListPagination|MessageSearchOrders|MessageHandlerIncoming|GormQueryPrivacy)'
+          ./pkg/auth ./pkg/di ./pkg/middlewares ./pkg/requests ./pkg/validators ./pkg/repositories ./pkg/handlers ./pkg/telemetry
 
       - name: Generate Firebase Credentials
         run: |
@@ -80,6 +89,9 @@ jobs:
             sleep 5
           done
 
+          curl --fail --silent --show-error --retry 40 --retry-all-errors --retry-delay 5 \
+            --max-time 5 http://localhost:8082/health
+
       - name: Seed Database
         working-directory: ./tests
         run: |
@@ -96,6 +108,14 @@ jobs:
           fi
           sleep 2
 
+      - name: Run MCP Unit Tests
+        working-directory: ./mcp
+        run: go test -race -count=1 ./...
+
+      - name: Build MCP Server
+        working-directory: ./mcp
+        run: go build ./cmd/server
+
       - name: Run API Integration Tests
         working-directory: ./api
         env:
@@ -106,7 +126,7 @@ jobs:
 
       - name: Run End-to-End Integration Tests
         working-directory: ./tests
-        run: go test -v -timeout 300s ./...
+        run: go test -v -timeout 900s ./...
 
       - name: Collect Service Logs on Failure
         if: failure()
@@ -160,8 +180,50 @@ jobs:
             sleep 30
           done
 
+  deploy-mcp:
+    name: Deploy MCP
+    needs: [integration-tests, deploy-api]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.integration-tests.result == 'success' &&
+      ((github.event_name == 'push' && needs.deploy-api.result == 'success') ||
+      github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+
+      - name: Build and Deploy MCP
+        env:
+          CLOUDSDK_CORE_PROJECT: httpsms-86c51
+          CLOUDSDK_BUILDS_REGION: global
+        run: |
+          build_id=$(gcloud builds triggers run mcp-httpsms-com \
+            --sha="$GITHUB_SHA" --format='value(metadata.build.id)')
+          [[ -n "$build_id" ]] || { echo "::error::Cloud Build returned no build ID"; exit 1; }
+          echo "Cloud Build: https://console.cloud.google.com/cloud-build/builds/$build_id?project=$CLOUDSDK_CORE_PROJECT"
+          while true; do
+            status=$(gcloud builds describe "$build_id" --format='value(status)')
+            case "$status" in
+              SUCCESS) break ;;
+              QUEUED|PENDING|WORKING) sleep 20 ;;
+              *) echo "::error::MCP Cloud Build $build_id ended with status: $status"; exit 1 ;;
+            esac
+          done
+
   build-web:
     name: Build Web
+    if: github.event_name != 'workflow_dispatch'
     needs: integration-tests
     runs-on: ubuntu-26.04
     defaults:

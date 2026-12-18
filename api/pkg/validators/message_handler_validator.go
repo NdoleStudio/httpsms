@@ -253,17 +253,6 @@ func (validator MessageHandlerValidator) ValidateMessageIndex(_ context.Context,
 	v := govalidator.New(govalidator.Options{
 		Data: &request,
 		Rules: govalidator.MapData{
-			"limit": []string{
-				"required",
-				"numeric",
-				"min:1",
-				"max:20",
-			},
-			"skip": []string{
-				"required",
-				"numeric",
-				"min:0",
-			},
 			"contact": []string{
 				"required",
 				"min:1",
@@ -277,7 +266,7 @@ func (validator MessageHandlerValidator) ValidateMessageIndex(_ context.Context,
 			},
 		},
 	})
-	return v.ValidateStruct()
+	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 20)
 }
 
 // ValidateMessageSearch validates the requests.MessageSearch request
@@ -314,17 +303,6 @@ func (validator MessageHandlerValidator) ValidateMessageSearch(ctx context.Conte
 					"status",
 				}, ","),
 			},
-			"limit": []string{
-				"required",
-				"numeric",
-				"min:1",
-				"max:200",
-			},
-			"skip": []string{
-				"required",
-				"numeric",
-				"min:0",
-			},
 			"query": []string{
 				"max:50",
 			},
@@ -334,7 +312,7 @@ func (validator MessageHandlerValidator) ValidateMessageSearch(ctx context.Conte
 		},
 	})
 
-	errors := v.ValidateStruct()
+	errors := validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 200)
 	if len(errors) > 0 {
 		return errors
 	}
@@ -344,6 +322,33 @@ func (validator MessageHandlerValidator) ValidateMessageSearch(ctx context.Conte
 	}
 
 	return errors
+}
+
+// ValidateMessageIncoming validates the requests.MessageIncoming request
+func (validator MessageHandlerValidator) ValidateMessageIncoming(_ context.Context, request requests.MessageIncoming) url.Values {
+	v := govalidator.New(govalidator.Options{
+		Data: &request,
+		Rules: govalidator.MapData{
+			"owners": []string{
+				multipleContactPhoneNumberRule,
+			},
+			"statuses": []string{
+				multipleInRule + ":" + entities.MessageStatusReceived,
+			},
+			"sort_by": []string{
+				"in:" + strings.Join([]string{
+					"created_at",
+					"owner",
+					"contact",
+					"status",
+				}, ","),
+			},
+			"query": []string{
+				"max:50",
+			},
+		},
+	})
+	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 200)
 }
 
 // ValidateMessageEvent validates the requests.MessageEvent request

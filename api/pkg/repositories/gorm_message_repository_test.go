@@ -14,6 +14,24 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestMessageSearchOrdersTiedStatusesBeforeOffset(t *testing.T) {
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: &messageThreadTestConnPool{}}), &gorm.Config{
+		DisableAutomaticPing: true,
+		DryRun:               true,
+	})
+	require.NoError(t, err)
+	var query string
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("capture", func(db *gorm.DB) {
+		query = db.Statement.SQL.String()
+	}))
+	logger := &messageThreadTestLogger{}
+	repository := NewGormMessageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+	_, err = repository.Search(context.Background(), "user-id", nil, []entities.MessageType{entities.MessageTypeMobileOriginated}, nil, IndexParams{SortBy: "status", Skip: 2, Limit: 1})
+	require.NoError(t, err)
+	assert.Contains(t, query, "ORDER BY status ASC,id ASC LIMIT")
+	assert.Contains(t, query, "OFFSET")
+}
+
 func TestMessageStatusUpdatesPreserveConcurrentSendAttemptCounts(t *testing.T) {
 	pool := &messageThreadTestConnPool{}
 	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool, WithoutReturning: true}), &gorm.Config{DisableAutomaticPing: true})

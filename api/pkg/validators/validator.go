@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,16 @@ import (
 )
 
 type validator struct{}
+
+func validatePagination(errors url.Values, limitValue, skipValue string, maxLimit int) url.Values {
+	if limit, err := strconv.Atoi(limitValue); err != nil || limit < 1 || limit > maxLimit {
+		errors.Add("limit", fmt.Sprintf("The limit must be between 1 and %d", maxLimit))
+	}
+	if skip, err := strconv.Atoi(skipValue); err != nil || skip < 0 {
+		errors.Add("skip", "The skip must be at least 0")
+	}
+	return errors
+}
 
 const (
 	phoneNumberRule                = "phoneNumber"
