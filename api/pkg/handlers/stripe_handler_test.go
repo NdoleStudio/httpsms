@@ -8,11 +8,44 @@ import (
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/middlewares"
+	"github.com/NdoleStudio/httpsms/pkg/repositories"
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/gofiber/fiber/v3"
+	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestStripePendingDeletionConflict(t *testing.T) {
+	t.Setenv("STRIPE_SANDBOX", "")
+	logger := &messageThreadHandlerNoopLogger{}
+	tracer := telemetry.NewOtelLogger("test", logger)
+	db, err := gorm.Open(gormlite.Open(":memory:"))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.StripeBilling{}))
+	require.NoError(t, db.Create(&entities.User{ID: "user", SubscriptionName: "free"}).Error)
+	require.NoError(t, db.Create(&entities.StripeBilling{UserID: "user", CustomerID: "cus_1", AttemptID: "attempt", Pending: true}).Error)
+	stripe, err := services.NewStripeService(logger, tracer, repositories.NewStripeBillingRepository(logger, tracer, db))
+	require.NoError(t, err)
+	users := services.NewUserService(logger, tracer, repositories.NewGormUserRepository(logger, tracer, nil, db), nil, nil, nil, nil, nil, nil, nil, stripe)
+	app := fiber.New()
+	NewUserHandler(logger, tracer, nil, users).RegisterRoutes(app, func(c fiber.Ctx) error {
+		c.Locals(middlewares.ContextKeyAuthUserID, entities.AuthContext{ID: "user", Email: "user@example.org"})
+		return c.Next()
+	})
+	resp, err := app.Test(httptest.NewRequest("DELETE", "/v1/users/me", nil))
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, fiber.StatusConflict, resp.StatusCode, string(body))
+	require.Contains(t, strings.ToLower(string(body)), "billing")
+	require.Contains(t, strings.ToLower(string(body)), "retry")
+}
 
 func TestStripeRoutes(t *testing.T) {
 	t.Setenv("STRIPE_SANDBOX", "")

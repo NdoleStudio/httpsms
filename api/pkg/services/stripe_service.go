@@ -211,7 +211,9 @@ func (s *StripeService) checkoutSession(ctx context.Context, user *entities.User
 		b.SessionID = session.ID
 	}
 	// A replayed create response may still say open after the buyer paid.
-	session, err := s.client.V1CheckoutSessions.Retrieve(ctx, b.SessionID, nil)
+	params := &stripe.CheckoutSessionRetrieveParams{}
+	params.AddExpand("line_items")
+	session, err := s.client.V1CheckoutSessions.Retrieve(ctx, b.SessionID, params)
 	if err != nil || session.ID != b.SessionID || session.Livemode || session.Customer == nil || session.Customer.ID != b.CustomerID || session.Mode != "subscription" || session.Metadata["user_id"] != user.ID.String() {
 		return nil, stacktrace.NewErrorf("cannot verify sandbox checkout ownership")
 	}
@@ -252,11 +254,16 @@ func (s *StripeService) Portal(ctx context.Context, userID entities.UserID) (str
 
 func (s *StripeService) Status(ctx context.Context, userID entities.UserID) (StripeStatus, error) {
 	var status StripeStatus
-	if s.client == nil {
+	if s.repo == nil {
 		return status, nil
 	}
 	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
 		if stripeOwner(user, b) {
+			if s.client == nil {
+				// Without Stripe we cannot confirm expiration or settlement.
+				status.Pending = user.IsOnFreePlan() && b.AttemptID != ""
+				return nil
+			}
 			if err := s.refreshReservation(ctx, user, b); err != nil {
 				return stacktrace.Propagatef(err, "cannot confirm checkout status")
 			}
@@ -360,8 +367,7 @@ func (s *StripeService) Event(ctx context.Context, body []byte, signature string
 		if !stripeOwner(user, b) {
 			return stacktrace.NewErrorf("another provider owns this subscription")
 		}
-		initial := b.SubscriptionID == ""
-		if initial {
+		if b.SubscriptionID == "" {
 			// Replay an ambiguous create with the original idempotency key.
 			// Never adopt a session ID from a webhook without checking it.
 			session, err := s.checkoutSession(ctx, user, b)
@@ -381,14 +387,20 @@ func (s *StripeService) Event(ctx context.Context, body []byte, signature string
 			if subID != "" && session.Subscription.ID != subID {
 				return nil
 			}
+			// The subscription may have changed in the portal before first delivery.
+			lines := session.LineItems
+			if lines == nil || lines.HasMore || len(lines.Data) != 1 || lines.Data[0] == nil {
+				return stacktrace.NewErrorf("expected a single sandbox checkout line item")
+			}
+			line := lines.Data[0]
+			if line.Quantity != 1 || line.Price == nil || line.Price.Livemode || line.Price.ID == "" || line.Price.ID != s.prices[b.Plan] {
+				return stacktrace.NewErrorf("completed checkout differs from the selected sandbox plan; disable price upsells")
+			}
 			b.SubscriptionID = session.Subscription.ID
 		}
 		sub, err := s.subscription(ctx, b)
 		if err != nil {
 			return stacktrace.Propagatef(err, "cannot reconcile Stripe subscription")
-		}
-		if initial && sub.Items.Data[0].Price.ID != s.prices[b.Plan] {
-			return stacktrace.NewErrorf("subscription price differs from the checkout selection")
 		}
 		return s.applySubscription(ctx, user, b, sub)
 	})
@@ -496,8 +508,8 @@ func (s *StripeService) invoiceSettled(ctx context.Context, invoice *stripe.Invo
 	switch invoice.Status {
 	case "paid", "void", "uncollectible":
 		return true, nil
-	case "open":
-		if invoice.AutoAdvance || invoice.NextPaymentAttempt > 0 || invoice.ID == "" {
+	case "open", "draft":
+		if invoice.AutoAdvance || invoice.AutomaticallyFinalizesAt > 0 || invoice.NextPaymentAttempt > 0 || invoice.ID == "" {
 			return false, nil
 		}
 	default:

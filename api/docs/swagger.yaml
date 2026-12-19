@@ -1223,6 +1223,19 @@ definitions:
     - message
     - status
     type: object
+  responses.Conflict:
+    properties:
+      message:
+        example: Billing is still in progress. Check Usage & Billing and retry deletion
+          after your subscription ends and payments have settled.
+        type: string
+      status:
+        example: error
+        type: string
+    required:
+    - message
+    - status
+    type: object
   responses.ContactResponse:
     properties:
       data:
@@ -3766,6 +3779,10 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/responses.Unauthorized'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/responses.Conflict'
         "500":
           description: Internal Server Error
           schema:

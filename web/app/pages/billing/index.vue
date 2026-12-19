@@ -202,6 +202,7 @@ const legacy = computed(
   () =>
     !!billingAccount.value &&
     stripe.value?.enabled === false &&
+    !stripe.value.pending &&
     !billingAccount.value.subscription_id?.startsWith('sub_'),
 )
 const legacyInvoices = computed(
@@ -341,7 +342,7 @@ async function refreshBilling(
         retries > 0 &&
         status.enabled &&
         (!status.portal || isOnFreePlan.value))
-    if (awaitingPayment.value && retries > 0) {
+    if (status.enabled && awaitingPayment.value && retries > 0) {
       poll = setTimeout(
         () => refreshBilling(signal, success, retries - 1),
         2000,
@@ -745,8 +746,14 @@ onBeforeUnmount(resetBilling)
               variant="tonal"
               class="mt-4"
             >
-              Payment confirmation is pending. Your plan will update after
-              Stripe confirms payment.
+              <template v-if="stripe?.enabled">
+                Payment confirmation is pending. Your plan will update after
+                Stripe confirms payment.
+              </template>
+              <template v-else>
+                Checkout is blocked by an unresolved Stripe reservation.
+                Re-enable the Stripe sandbox and check status again.
+              </template>
               <VBtn
                 v-if="stripe?.pending"
                 variant="text"

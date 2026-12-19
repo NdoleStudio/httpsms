@@ -127,6 +127,7 @@ func (h *UserHandler) Update(c fiber.Ctx) error {
 // @Produce      json
 // @Success      201 		{object}	responses.NoContent
 // @Failure 	 401    	{object}	responses.Unauthorized
+// @Failure      409		{object}	responses.Conflict
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /users/me [delete]
 func (h *UserHandler) Delete(c fiber.Ctx) error {
@@ -134,6 +135,12 @@ func (h *UserHandler) Delete(c fiber.Ctx) error {
 	defer span.End()
 
 	if err := h.service.Delete(ctx, c.OriginalURL(), h.userIDFomContext(c)); err != nil {
+		if stacktrace.RootCause(err) == services.ErrStripePending {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"status":  "error",
+				"message": "Billing is still in progress. Check Usage & Billing and retry deletion after your subscription ends and payments have settled.",
+			})
+		}
 		ctxLogger.Error(stacktrace.Propagatef(err, "cannot delete user user with ID [%s]", h.userIDFomContext(c)))
 		return h.responseInternalServerError(c)
 	}

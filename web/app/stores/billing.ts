@@ -59,7 +59,7 @@ export const useBillingStore = defineStore('billing', () => {
       typeof data?.enabled !== 'boolean' ||
       typeof data.portal !== 'boolean' ||
       typeof data.pending !== 'boolean' ||
-      (!data.enabled && (data.portal || data.pending))
+      (!data.enabled && data.portal)
     ) {
       throw new Error('Invalid Stripe billing status')
     }

@@ -39,6 +39,12 @@ test('Stripe billing uses the authenticated API with just the selected plan', as
   ])
 })
 
+test('disabled Stripe can still report a reserved account', async () => {
+  const data = { enabled: false, portal: false, pending: true }
+  const store = setupStore(async () => ({ data }))
+  assert.deepEqual(await store.getStripeBilling(), data)
+})
+
 test('invalid billing responses never enable legacy checkout or redirect', async () => {
   for (const data of [
     {},

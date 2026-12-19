@@ -72,6 +72,7 @@ type stripeFixture struct {
 	cancel, failCheckout, failFetch                                     bool
 	replayComplete, autoAdvance, failPaymentLookup                      bool
 	rejectedParam, earlierIntent                                        string
+	checkoutLines                                                       string
 	paidHistory                                                         []string
 	intent                                                              string
 	checkouts, expirations, customers                                   int
@@ -130,6 +131,7 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 				http.Error(w, fmt.Sprintf(`{"error":{"message":"Invalid checkout parameter","type":"invalid_request_error","param":%q}}`, f.rejectedParam), http.StatusBadRequest)
 				return
 			}
+			f.checkoutLines = fmt.Sprintf(`{"data":[{"quantity":1,"price":{"id":%q}}]}`, r.Form.Get("line_items[0][price]"))
 			if f.replayComplete {
 				f.checkouts, f.session = 1, "complete"
 				f.writeSession(w)
@@ -139,6 +141,9 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 			f.session = "open"
 			f.writeSession(w)
 		case fmt.Sprintf("GET /v1/checkout/sessions/cs_%d", f.checkouts):
+			if f.session == "complete" {
+				assert.Contains(t, r.URL.RawQuery, "line_items")
+			}
 			f.writeSession(w)
 		case fmt.Sprintf("POST /v1/checkout/sessions/cs_%d/expire", f.checkouts):
 			assert.Equal(t, "open", f.session)
@@ -192,6 +197,10 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 			}
 			assert.Equal(t, "open", r.Form.Get("status"))
 			assert.Contains(t, r.URL.RawQuery, "payment.payment_intent")
+			if intent == "" {
+				_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
+				return
+			}
 			_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"invoice":%q,"status":"open","payment":{"type":"payment_intent","payment_intent":{"id":"pi_1","customer":"cus_1","status":%q}}}]}`, id, intent)
 		case "POST /v1/billing_portal/sessions":
 			assert.Equal(t, "cus_1", r.Form.Get("customer"))
@@ -214,7 +223,7 @@ func (f *stripeFixture) writeSession(w http.ResponseWriter) {
 	if f.session == "complete" {
 		sub = `"sub_1"`
 	}
-	_, _ = fmt.Fprintf(w, `{"id":"cs_%d","mode":"subscription","customer":"cus_1","status":%q,"payment_status":%q,"subscription":%s,"metadata":{"user_id":"owner"},"url":"https://checkout.stripe.com/%d"}`, f.checkouts, f.session, f.payment, sub, f.checkouts)
+	_, _ = fmt.Fprintf(w, `{"id":"cs_%d","mode":"subscription","customer":"cus_1","status":%q,"payment_status":%q,"subscription":%s,"metadata":{"user_id":"owner"},"url":"https://checkout.stripe.com/%d","line_items":%s}`, f.checkouts, f.session, f.payment, sub, f.checkouts, f.checkoutLines)
 }
 
 func (f *stripeFixture) user(t *testing.T) entities.User {
@@ -302,6 +311,53 @@ func TestStripeExpiredReservation(t *testing.T) {
 			require.Equal(t, "cus_1", state.CustomerID)
 		})
 	}
+}
+
+func TestStripeDisabledReservation(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	t.Setenv("STRIPE_SANDBOX", "")
+	disabled, err := NewStripeService(nil, f.tracer, f.repo)
+	require.NoError(t, err)
+	status, err := disabled.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, StripeStatus{Pending: true}, status)
+	users := &UserService{stripe: disabled, tracer: f.tracer}
+	creation := &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "ultra-yearly", SubscriptionID: "123"}
+	require.Error(t, users.StartSubscription(ctx, creation))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+
+	f.session = "expired"
+	_, err = f.Status(ctx, "owner")
+	require.NoError(t, err)
+	status, err = disabled.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, StripeStatus{}, status)
+	require.NoError(t, users.StartSubscription(ctx, creation))
+	require.Equal(t, entities.SubscriptionNameUltraYearly, f.user(t).SubscriptionName)
+}
+
+func TestStripeCanceledDraftRenewal(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session, f.payment, f.invoice = "complete", "paid", "paid"
+	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+	f.subscription, f.invoice, f.autoAdvance = "canceled", "draft", true
+	require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
+	require.Error(t, f.deleteUser(ctx, "owner"))
+	f.autoAdvance, f.intent = false, "processing"
+	require.Error(t, f.deleteUser(ctx, "owner"))
+	f.intent, f.earlierIntent = "", "processing"
+	require.Error(t, f.deleteUser(ctx, "owner"))
+	f.earlierIntent = ""
+	status, err := f.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, StripeStatus{Enabled: true}, status)
+	require.NoError(t, f.deleteUser(ctx, "owner"))
 }
 
 func TestStripeCanceledOpenDebt(t *testing.T) {
@@ -517,14 +573,37 @@ func TestStripePendingBeforeWebhook(t *testing.T) {
 }
 
 func TestStripeWrongInitialPrice(t *testing.T) {
+	for name, lines := range map[string]string{
+		"missing":   `null`,
+		"upsell":    `{"data":[{"quantity":1,"price":{"id":"price_9"}}]}`,
+		"unknown":   `{"data":[{"quantity":1,"price":{"id":"price_unmapped"}}]}`,
+		"quantity":  `{"data":[{"quantity":2,"price":{"id":"price_1"}}]}`,
+		"live":      `{"data":[{"quantity":1,"price":{"id":"price_1","livemode":true}}]}`,
+		"truncated": `{"has_more":true,"data":[{"quantity":1,"price":{"id":"price_1"}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newStripeFixture(t)
+			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			require.NoError(t, err)
+			f.session, f.invoice, f.payment, f.checkoutLines = "complete", "paid", "paid", lines
+			require.Error(t, f.event(t, "evt_mismatch", "invoice.paid", "cus_1", false))
+			require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+		})
+	}
+}
+
+func TestStripePlanChangedBeforeFirstDelivery(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
 	_, err := f.Checkout(ctx, "owner", "pro-monthly")
 	require.NoError(t, err)
 	f.session, f.invoice, f.payment = "complete", "paid", "paid"
-	f.price, f.invoicePrice = "price_9", "price_9"
+	f.price, f.invoicePrice = "price_unknown", "price_unknown"
 	require.Error(t, f.event(t, "evt_mismatch", "invoice.paid", "cus_1", false))
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	f.price, f.invoicePrice = "price_3", "price_3"
+	require.NoError(t, f.event(t, "evt_changed", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
 }
 
 func TestStripeEvent(t *testing.T) {

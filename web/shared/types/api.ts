@@ -681,6 +681,13 @@ export interface ResponsesBulkMessagesResponse {
   status: string;
 }
 
+export interface ResponsesConflict {
+  /** @example "Billing is still in progress. Check Usage & Billing and retry deletion after your subscription ends and payments have settled." */
+  message: string;
+  /** @example "error" */
+  status: string;
+}
+
 export interface ResponsesContactResponse {
   data: EntitiesContact;
   /** @example "Request handled successfully" */

@@ -31,6 +31,7 @@ function compile(path: string) {
 
 const page = compile('./index.vue')
 const selector = compile('../../components/StripePlanSelector.vue')
+const banner = compile('../../components/BlackFridayBanner.vue')
 
 interface RenderNode {
   type: string
@@ -51,7 +52,10 @@ function remove(child: RenderNode) {
 }
 
 const renderer = vue.createRenderer<RenderNode, RenderNode>({
-  createElement: (type) => node(type),
+  createElement: (type) => ({
+    ...node(type),
+    getBoundingClientRect: () => ({ height: 60 }),
+  }),
   createText: (text) => node('#text', text),
   createComment: (text) => node('#comment', text),
   setText: (element, text) => {
@@ -100,6 +104,7 @@ const free = { subscription_name: 'free', subscription_id: null }
 
 function mountBilling(
   options: {
+    banner?: boolean
     holdInitialLoad?: boolean
     user?: { subscription_name: string; subscription_id: string | null }
     stripe?: typeof enabled
@@ -129,6 +134,7 @@ function mountBilling(
       ...options.user,
     },
     authUser: { id: 'account-a' },
+    authStateChanged: true,
     loadUser: async () => {
       calls.loadUser++
     },
@@ -180,7 +186,13 @@ function mountBilling(
     onBeforeUnmount: vue.onBeforeUnmount,
     definePageMeta: () => {},
     useHead: () => {},
-    useRoute: () => ({ query: { stripe: options.query } }),
+    useRoute: () => ({ name: 'billing', query: { stripe: options.query } }),
+    useCookie: () => vue.ref(false),
+    useTemplateRef: vue.useTemplateRef,
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
     window: { location },
     useRuntimeConfig: () => ({
       public: {
@@ -220,11 +232,15 @@ function mountBilling(
       ...globals,
       exports: {},
     }) as Component
-  const app = renderer.createApp(component(page.outputText))
+  const app = renderer.createApp(
+    component(options.banner ? banner.outputText : page.outputText),
+  )
   const names = new Set(
-    [...(page.template + selector.template).matchAll(/<([A-Z]\w*)/g)].map(
-      (match) => match[1]!,
-    ),
+    [
+      ...(page.template + selector.template + banner.template).matchAll(
+        /<([A-Z]\w*|v-[\w-]+)/g,
+      ),
+    ].map((match) => match[1]!),
   )
   names.delete('StripePlanSelector')
   app.component('StripePlanSelector', component(selector.outputText))
@@ -401,6 +417,48 @@ test('Stripe customers including free recovery accounts use the portal, not lega
     assert.equal(calls.portal, 1)
     assert.equal(location.href, 'https://billing.stripe.com/p/session/test_123')
   }
+})
+
+test('disabled Stripe blocks legacy checkout only while a reservation remains', async (t) => {
+  const { app, root, billingStore } = mountBilling({
+    user: free,
+    stripe: { ...disabled, pending: true },
+  })
+  t.after(() => app.unmount())
+  await setImmediate()
+  assert.doesNotMatch(
+    text(root),
+    /Upgrade Plan|Enterprise Plan|Continue to Stripe/,
+  )
+  assert.equal(find(root, (el) => !!el.props.href).length, 0)
+  assert.match(text(root), /Stripe sandbox/i)
+  billingStore.getStripeBilling = async () => disabled
+  await click(buttons(root, 'Check status')[0]!)
+  await setImmediate()
+  assert.match(text(root), /Enterprise Plan/)
+})
+
+test('the Black Friday banner waits for confirmed legacy checkout for the current free account', async (t) => {
+  const { app, root, authStore, billingStore, calls, promotion } = mountBilling(
+    {
+      banner: true,
+      user: free,
+      stripe: enabled,
+    },
+  )
+  t.after(() => app.unmount())
+  assert.equal(calls.status, 0)
+  promotion.active = true
+  await setImmediate()
+  assert.doesNotMatch(text(root), /BF2027/)
+  billingStore.getStripeBilling = async () => disabled
+  authStore.authUser.id = authStore.user.id = 'legacy'
+  await setImmediate()
+  assert.match(text(root), /BF2027/)
+  billingStore.getStripeBilling = async () => ({ ...disabled, pending: true })
+  authStore.authUser.id = authStore.user.id = 'reserved'
+  await setImmediate()
+  assert.doesNotMatch(text(root), /BF2027/)
 })
 
 test('disabled Stripe subscription IDs never reach Lemon; legacy and lifetime invoices are preserved', async (t) => {

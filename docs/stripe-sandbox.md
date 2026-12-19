@@ -5,7 +5,7 @@ Use the **claimed Lemon Squeezy migration sandbox**, not live mode, a different 
 ## Check the sandbox first
 
 1. In the Stripe Dashboard account picker, select the migration sandbox. Record its sandbox account ID for the CLI. Confirm [Managed Payments](https://docs.stripe.com/payments/managed-payments/set-up) is available and enabled there. Verify the business, buyer location and each copied product's actual tax code meet [eligibility requirements](https://docs.stripe.com/payments/managed-payments/eligibility). Stop if any are ineligible.
-2. Under **Product catalog**, match each active recurring Price to the table. Check currency, amount, interval and tax behavior. Copy nine distinct sandbox `price_…` IDs, not product IDs or links. Prices below are USD base amounts; Stripe shows final tax, discounts and currency. **Yearly billing still gives a monthly message allowance.**
+2. Under **Product catalog**, match each active recurring Price to the table. Disable **Checkout upsells** on all nine sandbox prices. Checkout must complete with exactly one unit of the selected price; a different price or quantity will not grant access. Use the portal for later plan changes. Check currency, amount, interval and tax behavior. Copy nine distinct sandbox `price_…` IDs, not product IDs or links. Prices below are USD base amounts; Stripe shows final tax, discounts and currency. **Yearly billing still gives a monthly message allowance.**
 
    | Messages/month | Monthly plan and price | Yearly plan and price |
    | -------------: | ---------------------- | --------------------- |
@@ -85,3 +85,5 @@ For the registered ngrok destination instead, use Workbench **Resend** or `strip
 For HTTP 400 check the signing secret, body, version and sandbox mode. For a processing failure, check price mapping, customer association and Stripe availability, fix the cause and resend. Never grant access from a redirect or edit entitlements to unblock a test. If a Checkout creation response was lost, retry the same choice; after 24 hours an unresolved attempt requires manual reconciliation against sandbox sessions and subscriptions before proceeding.
 
 Record passed, failed and unavailable cases separately. Mock tests are not proof of a real payment. Finish outstanding payments and cancellations, remove any temporary destination and tunnel, stop the listener, then unset `STRIPE_SANDBOX` and the Stripe settings and restart the API. Checkout is off by default.
+
+If you disable the sandbox with an outstanding Stripe reservation, that account cannot start a Lemon Squeezy checkout. Re-enable the same sandbox, reconcile any missing events and check billing status to confirm expiration or settlement. Account deletion returns HTTP 409 while billing is pending; retry after settlement and cancellation.
