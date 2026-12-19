@@ -30,21 +30,15 @@ function compile(id: string, source: string) {
 
 const page = compile(
   'billing',
-  await readFile(new URL('./index.vue', import.meta.url), 'utf8'),
+  await readFile('app/pages/billing/index.vue', 'utf8'),
 )
 const selector = compile(
   'selector',
-  await readFile(
-    new URL('../../components/StripePlanSelector.vue', import.meta.url),
-    'utf8',
-  ),
+  await readFile('app/components/StripePlanSelector.vue', 'utf8'),
 )
 const banner = compile(
   'banner',
-  await readFile(
-    new URL('../../components/BlackFridayBanner.vue', import.meta.url),
-    'utf8',
-  ),
+  await readFile('app/components/BlackFridayBanner.vue', 'utf8'),
 )
 
 interface RenderNode {

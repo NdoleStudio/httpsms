@@ -194,7 +194,7 @@ const subscriptionIsCancelled = computed(
   () => billingAccount.value?.subscription_status === 'cancelled',
 )
 
-const stripe = ref<StripeBilling | null>(null)
+const stripe = ref<StripeBilling>()
 const selector = ref<{ checkout: () => void } | null>(null)
 const submitting = ref(false)
 const sessionError = ref('')
@@ -289,7 +289,7 @@ function resetBilling() {
   clearTimeout(poll)
   billingStore.billingUsage = null
   billingStore.billingUsageHistory = []
-  stripe.value = null
+  stripe.value = undefined
   statusFailed.value = false
   awaitingPayment.value = false
   sessionError.value = ''
@@ -338,7 +338,7 @@ async function refreshBilling(
   ])
   if (signal.aborted) return
   if (account.status === 'rejected' || !billingAccount.value) {
-    stripe.value = null
+    stripe.value = undefined
     statusFailed.value = true
     return
   }
@@ -357,7 +357,7 @@ async function refreshBilling(
       }, 2000)
     }
   } else {
-    stripe.value = null
+    stripe.value = undefined
     statusFailed.value = true
   }
   if (legacySubscription.value) await loadSubscriptionInvoices(signal)
