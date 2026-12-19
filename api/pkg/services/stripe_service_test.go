@@ -1,0 +1,443 @@
+package services
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/events"
+	"github.com/NdoleStudio/httpsms/pkg/repositories"
+	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/google/uuid"
+	"github.com/ncruces/go-sqlite3/gormlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/stripe/stripe-go/v87"
+	"github.com/stripe/stripe-go/v87/webhook"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+const stripePrices = `{"pro-monthly":"price_1","pro-yearly":"price_2","ultra-monthly":"price_3","ultra-yearly":"price_4","20k-monthly":"price_5","20k-yearly":"price_6","50k-monthly":"price_7","100k-monthly":"price_8","200k-monthly":"price_9"}`
+
+func stripeEnv(t *testing.T) {
+	t.Setenv("ENV", "local")
+	t.Setenv("STRIPE_SANDBOX", "true")
+	t.Setenv("STRIPE_SECRET_KEY", "sk_test_fixture")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_fixture")
+	t.Setenv("STRIPE_WEB_URL", "http://localhost:3000")
+	t.Setenv("STRIPE_PRICE_IDS", stripePrices)
+}
+
+func TestStripeConfiguration(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"ENV", "production"},
+		{"STRIPE_SECRET_KEY", "sk_live_invalid"},
+		{"STRIPE_WEBHOOK_SECRET", ""},
+		{"STRIPE_WEB_URL", "https://localhost.example.org"},
+		{"STRIPE_WEB_URL", "http://localhost:3000/path"},
+		{"STRIPE_PRICE_IDS", "{}"},
+		{"STRIPE_PRICE_IDS", `{"pro-monthly":"price_extra",` + stripePrices[1:]},
+		{"STRIPE_PRICE_IDS", strings.Replace(stripePrices, "price_1", "price_2", 1)},
+		{"STRIPE_PRICE_IDS", strings.Replace(stripePrices, "pro-yearly", "pro-lifetime", 1)},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			stripeEnv(t)
+			t.Setenv(tc.key, tc.value)
+			_, err := NewStripeService(&testLogger{}, nil, nil)
+			require.Error(t, err)
+		})
+	}
+	t.Setenv("STRIPE_SANDBOX", "")
+	s, err := NewStripeService(nil, nil, nil)
+	require.NoError(t, err)
+	status, err := s.Status(t.Context(), "owner")
+	require.NoError(t, err)
+	require.False(t, status.Enabled)
+	_, err = s.Checkout(t.Context(), "owner", "pro-monthly")
+	require.Error(t, err)
+}
+
+type stripeFixture struct {
+	*StripeService
+	db                                                                  *gorm.DB
+	session, payment, subscription, invoice, price, invoicePrice, owner string
+	cancel, failCheckout, failFetch                                     bool
+	checkouts, expirations, customers                                   int
+	keys                                                                []string
+}
+
+func newStripeFixture(t *testing.T) *stripeFixture {
+	t.Helper()
+	db, err := gorm.Open(gormlite.Open(":memory:"))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	return stripeFixtureDB(t, db)
+}
+
+func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
+	t.Helper()
+	stripeEnv(t)
+	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.StripeBilling{}, &entities.StripeEvent{}, &entities.BillingUsage{}))
+	require.NoError(t, db.Create(&entities.User{ID: "owner", SubscriptionName: "free", Email: "test@example.org", APIKey: "test"}).Error)
+	logger := &testLogger{}
+	tracer := telemetry.NewOtelLogger("test", logger)
+	s, err := NewStripeService(logger, tracer, repositories.NewStripeBillingRepository(logger, tracer, db))
+	require.NoError(t, err)
+	f := &stripeFixture{StripeService: s, db: db, owner: "owner", session: "open", payment: "unpaid", subscription: "active", invoice: "open", price: "price_1", invoicePrice: "price_1"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, r.ParseForm())
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1/customers":
+			f.customers++
+			assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
+			assert.Equal(t, "owner", r.Form.Get("metadata[user_id]"))
+			fmt.Fprint(w, `{"id":"cus_1","metadata":{"user_id":"owner"}}`)
+		case "POST /v1/checkout/sessions":
+			key := r.Header.Get("Idempotency-Key")
+			assert.NotEmpty(t, key)
+			f.keys = append(f.keys, key)
+			assert.Equal(t, "cus_1", r.Form.Get("customer"))
+			assert.Equal(t, "subscription", r.Form.Get("mode"))
+			assert.Equal(t, "true", r.Form.Get("managed_payments[enabled]"))
+			assert.Equal(t, "true", r.Form.Get("allow_promotion_codes"))
+			assert.Equal(t, "owner", r.Form.Get("metadata[user_id]"))
+			assert.Equal(t, "owner", r.Form.Get("subscription_data[metadata][user_id]"))
+			assert.Equal(t, "1", r.Form.Get("line_items[0][quantity]"))
+			assert.Equal(t, f.price, r.Form.Get("line_items[0][price]"))
+			assert.Equal(t, "http://localhost:3000/billing?stripe=success", r.Form.Get("success_url"))
+			assert.Equal(t, "http://localhost:3000/billing?stripe=cancel", r.Form.Get("cancel_url"))
+			if f.failCheckout {
+				http.Error(w, `{"error":{"message":"lost response"}}`, 503)
+				return
+			}
+			f.checkouts++
+			f.session = "open"
+			f.writeSession(w)
+		case fmt.Sprintf("GET /v1/checkout/sessions/cs_%d", f.checkouts):
+			f.writeSession(w)
+		case fmt.Sprintf("POST /v1/checkout/sessions/cs_%d/expire", f.checkouts):
+			assert.Equal(t, "open", f.session)
+			f.session = "expired"
+			f.expirations++
+			f.writeSession(w)
+		case "GET /v1/subscriptions/sub_1":
+			if f.failFetch {
+				http.Error(w, `{"error":{"message":"retry"}}`, 503)
+				return
+			}
+			assert.Contains(t, r.URL.RawQuery, "latest_invoice")
+			fmt.Fprintf(w, `{"id":"sub_1","customer":"cus_1","metadata":{"user_id":%q},"status":%q,"cancel_at_period_end":%t,
+				"items":{"data":[{"quantity":1,"price":{"id":%q},"current_period_end":2000000000}]},
+				"latest_invoice":{"id":"in_1","customer":"cus_1","status":%q,"parent":{"subscription_details":{"subscription":"sub_1"}},
+				"lines":{"data":[{"pricing":{"price_details":{"price":%q}},"quantity":1,"amount":1000}]}}}`,
+				f.owner, f.subscription, f.cancel, f.price, f.invoice, f.invoicePrice)
+		case "POST /v1/billing_portal/sessions":
+			assert.Equal(t, "cus_1", r.Form.Get("customer"))
+			assert.Equal(t, "http://localhost:3000/billing", r.Form.Get("return_url"))
+			fmt.Fprint(w, `{"customer":"cus_1","url":"https://billing.stripe.com/session"}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	s.client = stripe.NewClient("sk_test_fixture", stripe.WithBackends(stripe.NewBackendsWithConfig(&stripe.BackendConfig{
+		URL: stripe.String(server.URL), MaxNetworkRetries: stripe.Int64(0), LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull},
+	})))
+	return f
+}
+
+func (f *stripeFixture) writeSession(w http.ResponseWriter) {
+	sub := "null"
+	if f.session == "complete" {
+		sub = `"sub_1"`
+	}
+	fmt.Fprintf(w, `{"id":"cs_%d","mode":"subscription","customer":"cus_1","status":%q,"payment_status":%q,"subscription":%s,"metadata":{"user_id":"owner"},"url":"https://checkout.stripe.com/%d"}`, f.checkouts, f.session, f.payment, sub, f.checkouts)
+}
+
+func (f *stripeFixture) user(t *testing.T) entities.User {
+	var user entities.User
+	require.NoError(t, f.db.Where("id = ?", "owner").First(&user).Error)
+	return user
+}
+
+func (f *stripeFixture) event(t *testing.T, id, kind, customer string, live bool) error {
+	t.Helper()
+	obj := map[string]any{"id": "sub_1", "customer": customer}
+	switch {
+	case strings.HasPrefix(kind, "checkout."):
+		obj["id"], obj["subscription"] = "cs_1", "sub_1"
+	case strings.HasPrefix(kind, "invoice."):
+		obj["id"], obj["parent"] = "in_1", map[string]any{"subscription_details": map[string]string{"subscription": "sub_1"}}
+	}
+	body, err := json.Marshal(map[string]any{"id": id, "object": "event", "type": kind, "livemode": live, "api_version": stripe.APIVersion, "data": map[string]any{"object": obj}})
+	require.NoError(t, err)
+	sig := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: body, Secret: "whsec_fixture"})
+	return f.Event(t.Context(), body, sig.Header)
+}
+
+func TestStripeCheckout(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	for _, plan := range []entities.SubscriptionName{"free", "pro-lifetime", "50k-yearly", "price_1"} {
+		_, err := f.Checkout(ctx, "owner", plan)
+		require.Error(t, err)
+	}
+	_, err := f.Portal(ctx, "owner")
+	require.Error(t, err)
+	for i, plan := range []entities.SubscriptionName{"pro-monthly", "pro-yearly", "ultra-monthly", "ultra-yearly", "20k-monthly", "20k-yearly", "50k-monthly", "100k-monthly", "200k-monthly"} {
+		f.price = fmt.Sprintf("price_%d", i+1)
+		first, err := f.Checkout(ctx, "owner", plan)
+		require.NoError(t, err)
+		retry, err := f.Checkout(ctx, "owner", plan)
+		require.NoError(t, err)
+		require.Equal(t, first, retry)
+		require.Equal(t, fmt.Sprintf("https://checkout.stripe.com/%d", i+1), first)
+		require.Equal(t, i, f.expirations)
+	}
+	require.Equal(t, 1, f.customers)
+	require.NotEqual(t, f.keys[0], f.keys[1])
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+}
+
+func TestStripeCheckoutLostResponseAndConcurrentRetry(t *testing.T) {
+	f := newStripeFixture(t)
+	f.failCheckout = true
+	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	require.Error(t, err)
+	f.failCheckout = false
+	checkStripeConcurrentRetry(t, f)
+	require.Len(t, f.keys, 2)
+	require.Equal(t, f.keys[0], f.keys[1])
+	require.Equal(t, 1, f.customers, "a failed session request must not lose the customer association")
+}
+
+func checkStripeConcurrentRetry(t *testing.T, f *stripeFixture) {
+	t.Helper()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			url, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			assert.NoError(t, err)
+			assert.Equal(t, "https://checkout.stripe.com/1", url)
+		})
+	}
+	wg.Wait()
+}
+
+func TestStripePostgresConcurrency(t *testing.T) {
+	dsn := os.Getenv("TEST_STRIPE_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("requires an isolated PostgreSQL test database")
+	}
+	db, err := gorm.Open(postgres.Open(dsn))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
+	f := stripeFixtureDB(t, db)
+	defer db.Where("id = ?", "owner").Delete(&entities.User{})
+	defer db.Where("user_id = ?", "owner").Delete(&entities.StripeBilling{})
+	checkStripeConcurrentRetry(t, f)
+	require.Equal(t, 1, f.customers)
+	require.Equal(t, 1, f.checkouts)
+}
+
+func TestStripePendingBeforeWebhook(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session, f.invoice, f.payment = "complete", "paid", "paid"
+	status, err := f.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.True(t, status.Pending)
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	_, err = f.Checkout(ctx, "owner", "pro-yearly")
+	require.Error(t, err)
+	require.Equal(t, 1, f.checkouts)
+}
+
+func TestStripeWrongInitialPrice(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session, f.invoice, f.payment = "complete", "paid", "paid"
+	f.price, f.invoicePrice = "price_9", "price_9"
+	require.Error(t, f.event(t, "evt_mismatch", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+}
+
+func TestStripeEvent(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	usage := entities.BillingUsage{ID: uuid.New(), UserID: "owner", SentMessages: 120, StartTimestamp: time.Now().UTC().Truncate(time.Second), EndTimestamp: time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)}
+	require.NoError(t, f.db.Create(&usage).Error)
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session = "complete"
+	require.ErrorIs(t, f.Event(ctx, []byte(fmt.Sprintf(`{"id":"evt_unsigned","object":"event","type":"charge.refunded","api_version":%q,"data":{"object":{}}}`, stripe.APIVersion)), "bad"), ErrStripeEvent)
+	require.NoError(t, f.event(t, "evt_refund", "charge.refunded", "cus_1", false))
+	require.Error(t, f.event(t, "evt_live", "invoice.paid", "cus_1", true))
+	require.Error(t, f.event(t, "evt_other", "invoice.paid", "cus_other", false))
+	require.NoError(t, f.event(t, "evt_pending", "checkout.session.completed", "cus_1", false))
+	status, err := f.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.True(t, status.Pending)
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	_, err = f.Checkout(ctx, "owner", "pro-monthly")
+	require.Error(t, err)
+	f.invoice, f.payment = "paid", "paid"
+	f.failFetch = true
+	require.Error(t, f.event(t, "evt_paid", "checkout.session.async_payment_succeeded", "cus_1", false))
+	f.failFetch = false
+	require.NoError(t, f.event(t, "evt_paid", "checkout.session.async_payment_succeeded", "cus_1", false))
+	user := f.user(t)
+	require.Equal(t, entities.SubscriptionNameProMonthly, user.SubscriptionName)
+	require.Equal(t, int64(2000000000), user.SubscriptionRenewsAt.Unix())
+	var current entities.BillingUsage
+	require.NoError(t, f.db.First(&current).Error)
+	require.Equal(t, usage.SentMessages, current.SentMessages)
+	require.True(t, usage.StartTimestamp.Equal(current.StartTimestamp))
+	require.True(t, usage.EndTimestamp.Equal(current.EndTimestamp))
+	f.failFetch = true
+	require.NoError(t, f.event(t, "evt_paid", "checkout.session.async_payment_succeeded", "cus_1", false))
+	f.failFetch = false
+	f.cancel = true
+	require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.updated", "cus_1", false))
+	require.NotNil(t, f.user(t).SubscriptionEndsAt)
+	require.Nil(t, f.user(t).SubscriptionRenewsAt)
+	require.Equal(t, "cancelled", *f.user(t).SubscriptionStatus)
+	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	f.cancel = false
+	require.NoError(t, f.event(t, "evt_resume", "customer.subscription.updated", "cus_1", false))
+	require.NotNil(t, f.user(t).SubscriptionRenewsAt)
+	require.Equal(t, "active", *f.user(t).SubscriptionStatus)
+	f.subscription = "canceled"
+	require.NoError(t, f.event(t, "evt_deleted", "customer.subscription.deleted", "cus_1", false))
+	f.subscription = "active"
+	require.NoError(t, f.event(t, "evt_old", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+}
+
+func TestStripeUnpaidUpgrade(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session, f.payment, f.invoice = "complete", "paid", "paid"
+	require.NoError(t, f.event(t, "evt_created", "customer.subscription.created", "cus_1", false))
+	f.price = "price_3"
+	require.NoError(t, f.event(t, "evt_previous_invoice", "customer.subscription.updated", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	f.invoicePrice, f.subscription, f.invoice = "price_3", "past_due", "open"
+	require.NoError(t, f.event(t, "evt_failed", "invoice.payment_failed", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	f.subscription, f.invoice = "active", "paid"
+	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+	f.price = "price_unknown"
+	require.Error(t, f.event(t, "evt_unknown", "customer.subscription.updated", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+	f.price, f.owner = "price_3", "other"
+	require.Error(t, f.event(t, "evt_mismatch", "customer.subscription.updated", "cus_1", false))
+	f.owner, f.subscription, f.invoice = "owner", "unpaid", "open"
+	require.NoError(t, f.event(t, "evt_unpaid", "invoice.payment_failed", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	url, err := f.Portal(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, "https://billing.stripe.com/session", url)
+	require.NoError(t, f.db.Create(&entities.User{ID: "other", Email: "test@example.org", APIKey: "other", SubscriptionName: "free"}).Error)
+	_, err = f.Portal(ctx, "other")
+	require.Error(t, err)
+	f.subscription, f.invoice = "active", "paid"
+	require.NoError(t, f.event(t, "evt_recovery", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+}
+
+func TestStripeDeletion(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session = "complete"
+	logger := &testLogger{}
+	users := &UserService{stripe: f.StripeService, logger: logger, tracer: telemetry.NewOtelLogger("test", logger), repository: repositories.NewGormUserRepository(logger, telemetry.NewOtelLogger("test", logger), nil, f.db)}
+	require.ErrorContains(t, users.Delete(ctx, "test", "owner"), "billing is in progress")
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	require.NoError(t, f.event(t, "evt_pending", "checkout.session.completed", "cus_1", false))
+	require.Error(t, users.Delete(ctx, "test", "owner"))
+	f.subscription, f.invoice = "canceled", "void"
+	require.NoError(t, f.event(t, "evt_failed", "checkout.session.async_payment_failed", "cus_1", false))
+	require.NoError(t, f.deleteUser(ctx, "owner"))
+	require.True(t, f.db.Find(&entities.User{}).RowsAffected == 0)
+
+	open := newStripeFixture(t)
+	_, err = open.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	require.NoError(t, open.deleteUser(ctx, "owner"))
+	require.Equal(t, 1, open.expirations)
+}
+
+func TestStripeProviderReservation(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	logger := &testLogger{}
+	tracer := telemetry.NewOtelLogger("test", logger)
+	users := &UserService{stripe: f.StripeService, logger: logger, tracer: tracer, repository: repositories.NewGormUserRepository(logger, tracer, nil, f.db)}
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	require.NoError(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "ultra-yearly", SubscriptionID: "123"}))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	f.session, f.subscription = "complete", "incomplete"
+	require.NoError(t, f.event(t, "evt_failure", "checkout.session.async_payment_failed", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	require.Error(t, users.Delete(ctx, "test", "owner"))
+	f.subscription, f.invoice = "incomplete_expired", "void"
+	require.NoError(t, f.event(t, "evt_expired", "customer.subscription.updated", "cus_1", false))
+	require.NoError(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "ultra-yearly", SubscriptionID: "123"}))
+	require.Equal(t, entities.SubscriptionNameUltraYearly, f.user(t).SubscriptionName)
+	_, err = f.Checkout(ctx, "owner", "pro-monthly")
+	require.Error(t, err)
+	_, err = f.Portal(ctx, "owner")
+	require.Error(t, err)
+	require.NoError(t, f.event(t, "evt_late", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameUltraYearly, f.user(t).SubscriptionName)
+}
+
+func TestStripeIgnoresStaleLemonEvents(t *testing.T) {
+	id := "sub_stripe"
+	repo := &notificationUserRepository{user: entities.User{
+		ID: "owner", SubscriptionName: entities.SubscriptionNameProMonthly, SubscriptionID: &id,
+	}}
+	logger := &testLogger{}
+	users := &UserService{repository: repo, logger: logger, tracer: telemetry.NewOtelLogger("test", logger)}
+	ctx := t.Context()
+	require.NoError(t, users.ExpireSubscription(ctx, &events.UserSubscriptionExpiredPayload{UserID: "owner", SubscriptionID: "123"}))
+	require.Equal(t, entities.SubscriptionNameProMonthly, repo.user.SubscriptionName)
+	require.NoError(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionID: "123"}))
+	require.NoError(t, users.CancelSubscription(ctx, &events.UserSubscriptionCancelledPayload{UserID: "owner", SubscriptionID: "123"}))
+	require.NoError(t, users.UpdateSubscription(ctx, &events.UserSubscriptionUpdatedPayload{UserID: "owner", SubscriptionID: "123", SubscriptionStatus: "active"}))
+	require.Equal(t, "sub_stripe", *repo.user.SubscriptionID)
+	_, err := users.GetSubscriptionUpdateURL(ctx, "owner")
+	require.Error(t, err)
+	require.Error(t, users.InitiateSubscriptionCancel(ctx, "owner"))
+	invoices, err := users.GetSubscriptionPayments(ctx, "owner")
+	require.NoError(t, err)
+	require.Empty(t, invoices)
+	_, err = users.GenerateReceipt(ctx, &UserInvoiceGenerateParams{UserID: "owner", SubscriptionInvoiceID: "in_stripe"})
+	require.Error(t, err)
+}

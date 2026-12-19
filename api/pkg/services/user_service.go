@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"firebase.google.com/go/auth"
@@ -33,6 +34,7 @@ type UserService struct {
 	lemonsqueezyClient *lemonsqueezy.Client
 	plunkClient        *plunk.Client
 	httpClient         *http.Client
+	stripe             *StripeService
 }
 
 // NewUserService creates a new UserService
@@ -47,6 +49,7 @@ func NewUserService(
 	dispatcher *EventDispatcher,
 	authClient *auth.Client,
 	httpClient *http.Client,
+	stripe *StripeService,
 ) (s *UserService) {
 	return &UserService{
 		logger:             logger.WithService(fmt.Sprintf("%T", s)),
@@ -59,6 +62,7 @@ func NewUserService(
 		lemonsqueezyClient: lemonsqueezyClient,
 		plunkClient:        plunkClient,
 		httpClient:         httpClient,
+		stripe:             stripe,
 	}
 }
 
@@ -72,7 +76,7 @@ func (service *UserService) GetSubscriptionPayments(ctx context.Context, userID 
 		return invoices, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get [%T] with with ID [%s]", user, userID))
 	}
 
-	if user.SubscriptionID == nil {
+	if !hasLemonSubscription(user) {
 		ctxLogger.Info(fmt.Sprintf("no subscription ID found for [%T] with ID [%s], returning empty invoices", user, user.ID))
 		return invoices, nil
 	}
@@ -104,6 +108,14 @@ type UserInvoiceGenerateParams struct {
 func (service *UserService) GenerateReceipt(ctx context.Context, params *UserInvoiceGenerateParams) (io.Reader, error) {
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
 	defer span.End()
+
+	user, err := service.GetByID(ctx, params.UserID)
+	if err != nil {
+		return nil, stacktrace.Propagatef(err, "cannot check billing provider")
+	}
+	if !hasLemonSubscription(user) || strings.HasPrefix(params.SubscriptionInvoiceID, "in_") {
+		return nil, stacktrace.NewErrorf("a Lemon Squeezy subscription and invoice are required")
+	}
 
 	payload := map[string]string{
 		"name":     params.Name,
@@ -201,10 +213,11 @@ func (service *UserService) Update(ctx context.Context, source string, authUser 
 		service.dispatchUserCreatedEvent(ctx, source, user)
 	}
 
-	user.Timezone = params.Timezone.String()
-	user.ActivePhoneID = params.ActivePhoneID
-
-	if err = service.repository.Update(ctx, user); err != nil {
+	err = service.updateProfile(ctx, user, func(u *entities.User) {
+		u.Timezone = params.Timezone.String()
+		u.ActivePhoneID = params.ActivePhoneID
+	})
+	if err != nil {
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot save user with id [%s]", user.ID))
 	}
 
@@ -230,12 +243,13 @@ func (service *UserService) UpdateNotificationSettings(ctx context.Context, user
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not load [%T] with ID [%s]", user, userID))
 	}
 
-	user.NotificationWebhookEnabled = params.WebhookEnabled
-	user.NotificationHeartbeatEnabled = params.HeartbeatEnabled
-	user.NotificationMessageStatusEnabled = params.MessageStatusEnabled
-	user.NotificationNewsletterEnabled = params.NewsletterEnabled
-
-	if err = service.repository.Update(ctx, user); err != nil {
+	err = service.updateProfile(ctx, user, func(u *entities.User) {
+		u.NotificationWebhookEnabled = params.WebhookEnabled
+		u.NotificationHeartbeatEnabled = params.HeartbeatEnabled
+		u.NotificationMessageStatusEnabled = params.MessageStatusEnabled
+		u.NotificationNewsletterEnabled = params.NewsletterEnabled
+	})
+	if err != nil {
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot save user with id [%s] in [%T]", user.ID, service.repository))
 	}
 
@@ -295,7 +309,12 @@ func (service *UserService) Delete(ctx context.Context, source string, userID en
 		return service.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("cannot delete user with ID [%s] because they are have an active [%s] subscription which renews at [%s]", userID, user.SubscriptionName, user.SubscriptionRenewsAt))
 	}
 
-	if err = service.repository.Delete(ctx, user); err != nil {
+	if service.stripe != nil && service.stripe.repo != nil {
+		err = service.stripe.deleteUser(ctx, userID)
+	} else {
+		err = service.repository.Delete(ctx, user)
+	}
+	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not delete user with ID [%s] from the [%T]", userID, service.repository))
 	}
 
@@ -375,27 +394,67 @@ func (service *UserService) SendPhoneDeadEmail(ctx context.Context, params *User
 	return nil
 }
 
-// StartSubscription starts a subscription for an entities.User
-func (service *UserService) StartSubscription(ctx context.Context, params *events.UserSubscriptionCreatedPayload) error {
+func hasLemonSubscription(user *entities.User) bool {
+	return user.SubscriptionID != nil && !strings.HasPrefix(*user.SubscriptionID, "sub_")
+}
+
+// The legacy repository saves the whole user. Re-read under the billing lock
+// so a concurrent settings change cannot roll back a paid entitlement.
+func (service *UserService) updateProfile(ctx context.Context, user *entities.User, update func(*entities.User)) error {
+	if service.stripe != nil && service.stripe.repo != nil {
+		return service.stripe.repo.Update(ctx, user.ID, "", func(current *entities.User, _ *entities.StripeBilling) error {
+			update(current)
+			*user = *current
+			return nil
+		})
+	}
+	update(user)
+	return service.repository.Update(ctx, user)
+}
+
+func (service *UserService) updateLemon(ctx context.Context, id entities.UserID, subscriptionID string, creating bool, update func(*entities.User)) error {
 	ctx, span := service.tracer.Start(ctx)
 	defer span.End()
-
-	user, err := service.repository.Load(ctx, params.UserID)
+	eligible := func(user *entities.User) bool {
+		if strings.HasPrefix(subscriptionID, "sub_") {
+			return false
+		}
+		if creating {
+			return user.SubscriptionID == nil || hasLemonSubscription(user)
+		}
+		return hasLemonSubscription(user) && *user.SubscriptionID == subscriptionID
+	}
+	if service.stripe != nil && service.stripe.repo != nil {
+		return service.stripe.repo.Update(ctx, id, "", func(user *entities.User, b *entities.StripeBilling) error {
+			if b.AttemptID == "" && eligible(user) {
+				update(user)
+			}
+			return nil
+		})
+	}
+	user, err := service.repository.Load(ctx, id)
 	if err != nil {
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get [%T] with with ID [%s]", user, params.UserID))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load subscription owner [%s]", id))
 	}
-
-	user.SubscriptionID = &params.SubscriptionID
-	user.SubscriptionName = params.SubscriptionName
-	user.SubscriptionRenewsAt = &params.SubscriptionRenewsAt
-	user.SubscriptionStatus = &params.SubscriptionStatus
-	user.SubscriptionEndsAt = nil
-
+	if !eligible(user) {
+		return nil
+	}
+	update(user)
 	if err = service.repository.Update(ctx, user); err != nil {
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not update [%T] with with ID [%s] after update", user, params.UserID))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot update subscription for [%s]", id))
 	}
-
 	return nil
+}
+
+// StartSubscription starts a subscription for an entities.User
+func (service *UserService) StartSubscription(ctx context.Context, params *events.UserSubscriptionCreatedPayload) error {
+	return service.updateLemon(ctx, params.UserID, params.SubscriptionID, true, func(user *entities.User) {
+		user.SubscriptionID = &params.SubscriptionID
+		user.SubscriptionName = params.SubscriptionName
+		user.SubscriptionRenewsAt = &params.SubscriptionRenewsAt
+		user.SubscriptionStatus = &params.SubscriptionStatus
+		user.SubscriptionEndsAt = nil
+	})
 }
 
 // InitiateSubscriptionCancel initiates the cancelling of a subscription on lemonsqueezy
@@ -408,6 +467,9 @@ func (service *UserService) InitiateSubscriptionCancel(ctx context.Context, user
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get [%T] with with ID [%s]", user, userID))
 	}
 
+	if !hasLemonSubscription(user) {
+		return stacktrace.NewErrorf("no Lemon Squeezy subscription")
+	}
 	if _, _, err = service.lemonsqueezyClient.Subscriptions.Cancel(ctx, *user.SubscriptionID); err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not cancel subscription [%s] for [%T] with with ID [%s]", *user.SubscriptionID, user, user.ID))
 	}
@@ -426,6 +488,9 @@ func (service *UserService) GetSubscriptionUpdateURL(ctx context.Context, userID
 		return "", service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get [%T] with with ID [%s]", user, userID))
 	}
 
+	if !hasLemonSubscription(user) {
+		return "", stacktrace.NewErrorf("no Lemon Squeezy subscription")
+	}
 	subscription, _, err := service.lemonsqueezyClient.Subscriptions.Get(ctx, *user.SubscriptionID)
 	if err != nil {
 		return url, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get subscription [%s] for [%T] with with ID [%s]", *user.SubscriptionID, user, user.ID))
@@ -436,77 +501,36 @@ func (service *UserService) GetSubscriptionUpdateURL(ctx context.Context, userID
 
 // CancelSubscription starts a subscription for an entities.User
 func (service *UserService) CancelSubscription(ctx context.Context, params *events.UserSubscriptionCancelledPayload) error {
-	ctx, span := service.tracer.Start(ctx)
-	defer span.End()
-
-	user, err := service.repository.Load(ctx, params.UserID)
-	if err != nil {
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get [%T] with with ID [%s]", user, params.UserID))
-	}
-
-	user.SubscriptionID = &params.SubscriptionID
-	user.SubscriptionName = params.SubscriptionName
-	user.SubscriptionRenewsAt = nil
-	user.SubscriptionStatus = &params.SubscriptionStatus
-	user.SubscriptionEndsAt = &params.SubscriptionEndsAt
-
-	if err = service.repository.Update(ctx, user); err != nil {
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not update [%T] with with ID [%s] after update", user, params.UserID))
-	}
-
-	return nil
+	return service.updateLemon(ctx, params.UserID, params.SubscriptionID, false, func(user *entities.User) {
+		user.SubscriptionName = params.SubscriptionName
+		user.SubscriptionRenewsAt = nil
+		user.SubscriptionStatus = &params.SubscriptionStatus
+		user.SubscriptionEndsAt = &params.SubscriptionEndsAt
+	})
 }
 
 // ExpireSubscription finishes a subscription for an entities.User
 func (service *UserService) ExpireSubscription(ctx context.Context, params *events.UserSubscriptionExpiredPayload) error {
-	ctx, span := service.tracer.Start(ctx)
-	defer span.End()
-
-	user, err := service.repository.Load(ctx, params.UserID)
-	if err != nil {
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get [%T] with with ID [%s]", user, params.UserID))
-	}
-
-	user.SubscriptionID = nil
-	user.SubscriptionName = entities.SubscriptionNameFree
-	user.SubscriptionRenewsAt = nil
-	user.SubscriptionStatus = nil
-	user.SubscriptionEndsAt = nil
-
-	if err = service.repository.Update(ctx, user); err != nil {
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not update [%T] with with ID [%s] after expired subscription update", user, params.UserID))
-	}
-
-	return nil
+	return service.updateLemon(ctx, params.UserID, params.SubscriptionID, false, func(user *entities.User) {
+		user.SubscriptionID = nil
+		user.SubscriptionName = entities.SubscriptionNameFree
+		user.SubscriptionRenewsAt = nil
+		user.SubscriptionStatus = nil
+		user.SubscriptionEndsAt = nil
+	})
 }
 
 // UpdateSubscription updates a subscription for an entities.User
 func (service *UserService) UpdateSubscription(ctx context.Context, params *events.UserSubscriptionUpdatedPayload) error {
-	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
-	defer span.End()
-
-	user, err := service.repository.Load(ctx, params.UserID)
-	if err != nil {
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get [%T] with with ID [%s]", user, params.UserID))
-	}
-
 	if params.SubscriptionStatus != "active" {
-		msg := fmt.Sprintf("subscription status is [%s] for [%T] with with ID [%s]", params.SubscriptionStatus, user, params.UserID)
-		ctxLogger.Info(msg)
 		return nil
 	}
-
-	user.SubscriptionID = &params.SubscriptionID
-	user.SubscriptionName = params.SubscriptionName
-	user.SubscriptionEndsAt = params.SubscriptionEndsAt
-	user.SubscriptionRenewsAt = &params.SubscriptionRenewsAt
-	user.SubscriptionStatus = &params.SubscriptionStatus
-
-	if err = service.repository.Update(ctx, user); err != nil {
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not update [%T] with with ID [%s] after subscription update", user, params.UserID))
-	}
-
-	return nil
+	return service.updateLemon(ctx, params.UserID, params.SubscriptionID, false, func(user *entities.User) {
+		user.SubscriptionName = params.SubscriptionName
+		user.SubscriptionEndsAt = params.SubscriptionEndsAt
+		user.SubscriptionRenewsAt = &params.SubscriptionRenewsAt
+		user.SubscriptionStatus = &params.SubscriptionStatus
+	})
 }
 
 // DeleteAuthUser deletes an entities.AuthContext from firebase

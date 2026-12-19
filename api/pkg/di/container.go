@@ -95,6 +95,7 @@ type Container struct {
 	logger                telemetry.Logger
 	attachmentRepository  repositories.AttachmentRepository
 	contactService        *services.ContactService
+	stripeService         *services.StripeService
 	userRistrettoCache    *ristretto.Cache[string, entities.AuthContext]
 	phoneRistrettoCache   *ristretto.Cache[string, *entities.Phone]
 	contactRistrettoCache *ristretto.Cache[string, services.ContactCacheEntry]
@@ -230,6 +231,10 @@ func (container *Container) App() (app *fiber.App) {
 			},
 		),
 	)
+	// Signature verification needs the raw body; never log webhook bodies.
+	if isLocal() && os.Getenv("STRIPE_SANDBOX") == "true" {
+		app.Post("/stripe/event", handlers.NewStripeHandler(container.Logger(), container.Tracer(), container.StripeService()).Event)
+	}
 	app.Use(middlewares.HTTPRequestLogger(container.Tracer(), container.Logger()))
 	app.Use(middlewares.BearerAuth(container.Logger(), container.Tracer(), container.FirebaseAuthClient()))
 	app.Use(middlewares.APIKeyAuth(container.Logger(), container.Tracer(), container.UserRepository()))
@@ -434,6 +439,12 @@ ALTER TABLE discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (
 
 	if err = db.AutoMigrate(&entities.User{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.User{}))
+	}
+
+	if isLocal() && os.Getenv("STRIPE_SANDBOX") == "true" {
+		if err = db.AutoMigrate(&entities.StripeBilling{}, &entities.StripeEvent{}); err != nil {
+			container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate Stripe sandbox state"))
+		}
 	}
 
 	if err = db.AutoMigrate(&entities.MessageSendSchedule{}); err != nil {
@@ -1204,6 +1215,22 @@ func (container *Container) MarketingService() (service *services.MarketingServi
 	)
 }
 
+func (container *Container) StripeService() *services.StripeService {
+	if container.stripeService == nil {
+		var repo *repositories.StripeBillingRepository
+		// Keep local deletion/provider guards after the sandbox is switched off.
+		if isLocal() && (os.Getenv("STRIPE_SANDBOX") == "true" || container.DB().Migrator().HasTable(&entities.StripeBilling{})) {
+			repo = repositories.NewStripeBillingRepository(container.Logger(), container.Tracer(), container.DB())
+		}
+		service, err := services.NewStripeService(container.Logger(), container.Tracer(), repo)
+		if err != nil {
+			container.logger.Fatal(stacktrace.Propagatef(err, "invalid Stripe sandbox configuration"))
+		}
+		container.stripeService = service
+	}
+	return container.stripeService
+}
+
 // UserService creates a new instance of services.UserService
 func (container *Container) UserService() (service *services.UserService) {
 	container.logger.Debug(fmt.Sprintf("creating %T", service))
@@ -1218,6 +1245,7 @@ func (container *Container) UserService() (service *services.UserService) {
 		container.EventDispatcher(),
 		container.FirebaseAuthClient(),
 		container.HTTPClient("lemonsqueezy"),
+		container.StripeService(),
 	)
 }
 
@@ -1871,6 +1899,7 @@ func (container *Container) RegisterHeartbeatRoutes() {
 func (container *Container) RegisterBillingRoutes() {
 	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.BillingHandler{}))
 	container.BillingHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
+	handlers.NewStripeHandler(container.Logger(), container.Tracer(), container.StripeService()).RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
 }
 
 // RegisterWebhookRoutes registers routes for the /webhooks prefix
