@@ -77,6 +77,8 @@ func (h *StripeHandler) failure(c fiber.Ctx, err error) error {
 	cause := stacktrace.RootCause(err)
 	switch cause {
 	case services.ErrStripeEvent, services.ErrStripePlan:
+	case services.ErrStripeConfiguration:
+		code = fiber.StatusUnprocessableEntity
 	case services.ErrStripePending:
 		code = fiber.StatusConflict
 	case services.ErrStripeUnavailable:

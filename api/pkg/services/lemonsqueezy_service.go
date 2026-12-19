@@ -22,6 +22,7 @@ type LemonsqueezyService struct {
 	tracer          telemetry.Tracer
 	eventDispatcher *EventDispatcher
 	userRepository  repositories.UserRepository
+	users           *UserService
 }
 
 // NewLemonsqueezyService creates a new LemonsqueezyService
@@ -30,12 +31,14 @@ func NewLemonsqueezyService(
 	tracer telemetry.Tracer,
 	repository repositories.UserRepository,
 	eventDispatcher *EventDispatcher,
+	users *UserService,
 ) (s *LemonsqueezyService) {
 	return &LemonsqueezyService{
 		logger:          logger.WithService(fmt.Sprintf("%T", s)),
 		tracer:          tracer,
 		userRepository:  repository,
 		eventDispatcher: eventDispatcher,
+		users:           users,
 	}
 }
 
@@ -75,6 +78,15 @@ func (service *LemonsqueezyService) HandleSubscriptionCreatedEvent(ctx context.C
 		SubscriptionName:      service.subscriptionName(request.Data.Attributes.VariantName),
 		SubscriptionRenewsAt:  request.Data.Attributes.RenewsAt,
 		SubscriptionStatus:    request.Data.Attributes.Status,
+	}
+
+	// The async listener only logs conflicts. During coexistence, let Lemon
+	// retry the webhook instead of acknowledging a purchase we couldn't apply.
+	if service.users.tracksStripeBilling() {
+		if err := service.users.StartSubscription(ctx, payload); err != nil {
+			return stacktrace.Propagatef(err, "cannot start Lemon subscription for user [%s]", userID)
+		}
+		return nil
 	}
 
 	event, err := service.createEvent(events.UserSubscriptionCreated, source, payload)

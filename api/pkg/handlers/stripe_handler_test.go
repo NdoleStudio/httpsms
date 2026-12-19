@@ -99,7 +99,7 @@ func TestStripeRoutes(t *testing.T) {
 		require.NoError(t, resp.Body.Close())
 		require.Equal(t, tc.code, resp.StatusCode, string(body))
 		if tc.code == 200 {
-			require.Contains(t, string(body), `"data":{"enabled":false,"portal":false,"pending":false}`)
+			require.Contains(t, string(body), `"data":{"enabled":false,"portal":false,"pending":false,"checkout":false}`)
 		}
 	}
 }

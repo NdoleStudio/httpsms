@@ -312,7 +312,7 @@ func (service *UserService) Delete(ctx context.Context, source string, userID en
 		return service.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("cannot delete user with ID [%s] because they are have an active [%s] subscription which renews at [%s]", userID, user.SubscriptionName, user.SubscriptionRenewsAt))
 	}
 
-	if service.stripe != nil && service.stripe.repo != nil {
+	if service.tracksStripeBilling() {
 		err = service.stripe.deleteUser(ctx, userID)
 	} else {
 		err = service.repository.Delete(ctx, user)
@@ -401,10 +401,14 @@ func hasLemonSubscription(user *entities.User) bool {
 	return user.SubscriptionID != nil && !strings.HasPrefix(*user.SubscriptionID, "sub_")
 }
 
+func (service *UserService) tracksStripeBilling() bool {
+	return service.stripe != nil && service.stripe.repo != nil
+}
+
 // The legacy repository saves the whole user. Re-read under the billing lock
 // so a concurrent settings change cannot roll back a paid entitlement.
 func (service *UserService) updateProfile(ctx context.Context, user *entities.User, update func(*entities.User)) error {
-	if service.stripe != nil && service.stripe.repo != nil {
+	if service.tracksStripeBilling() {
 		return service.stripe.repo.Update(ctx, user.ID, "", func(current *entities.User, _ *entities.StripeBilling) error {
 			update(current)
 			*user = *current
@@ -427,14 +431,17 @@ func (service *UserService) updateLemon(ctx context.Context, id entities.UserID,
 		}
 		return hasLemonSubscription(user) && *user.SubscriptionID == subscriptionID
 	}
-	if service.stripe != nil && service.stripe.repo != nil {
+	if service.tracksStripeBilling() {
 		return service.stripe.repo.Update(ctx, id, "", func(user *entities.User, b *entities.StripeBilling) error {
-			if creating && eligible(user) {
-				if service.stripe.client == nil && b.AttemptID != "" {
+			if creating && b.AttemptID != "" {
+				if service.stripe.client == nil || !eligible(user) {
 					return ErrStripePending
 				}
 				if err := service.stripe.refreshReservation(ctx, user, b); err != nil {
 					return stacktrace.Propagatef(err, "cannot verify checkout before starting Lemon subscription")
+				}
+				if b.AttemptID != "" {
+					return ErrStripePending
 				}
 			}
 			if b.AttemptID == "" && eligible(user) {

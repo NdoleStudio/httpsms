@@ -1420,6 +1420,7 @@ func (container *Container) LemonsqueezyService() (service *services.Lemonsqueez
 		container.Tracer(),
 		container.UserRepository(),
 		container.EventDispatcher(),
+		container.UserService(),
 	)
 }
 

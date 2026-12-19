@@ -223,7 +223,7 @@ const canManage = computed(
 const canCheckout = computed(
   () =>
     stripe.value?.enabled &&
-    !stripe.value.portal &&
+    stripe.value.checkout &&
     !awaitingPayment.value &&
     billingAccount.value?.subscription_name === 'free' &&
     !billingAccount.value.subscription_id,
@@ -281,17 +281,39 @@ const enterpriseCheckoutURL = computed(() => {
   )
 })
 
+type StripeReturn = 'success' | 'portal'
+
 let session = new AbortController()
 let poll: ReturnType<typeof setTimeout> | undefined
+let loadingAccount = false
+let providerRequest = 0
 
-function resetBilling() {
-  session.abort()
+function resetProvider() {
   clearTimeout(poll)
-  billingStore.billingUsage = null
-  billingStore.billingUsageHistory = []
   stripe.value = undefined
   statusFailed.value = false
   awaitingPayment.value = false
+}
+
+watch(
+  [
+    () => billingAccount.value?.subscription_id,
+    () => billingAccount.value?.subscription_name,
+    () => billingAccount.value?.subscription_status,
+  ],
+  () => {
+    resetProvider()
+    if (!loadingAccount && !session.signal.aborted && billingAccount.value) {
+      void refreshProvider(session.signal)
+    }
+  },
+)
+
+function resetBilling() {
+  session.abort()
+  resetProvider()
+  billingStore.billingUsage = null
+  billingStore.billingUsageHistory = []
   sessionError.value = ''
   submitting.value = false
   payments.value = null
@@ -300,15 +322,16 @@ function resetBilling() {
   dialog.value = false
 }
 
-async function loadData(success = false) {
+async function loadData(returnFrom?: StripeReturn) {
   resetBilling()
   if (!accountId.value) return
   session = new AbortController()
   const { signal } = session
   loading.value = true
   try {
+    if (!(await loadAccount(signal))) return
     await Promise.all([
-      refreshBilling(signal, success),
+      refreshProvider(signal, returnFrom),
       billingStore.loadBillingUsage(signal),
       billingStore.loadBillingUsageHistory(signal),
     ])
@@ -327,40 +350,54 @@ async function loadData(success = false) {
   }
 }
 
-async function refreshBilling(
+async function loadAccount(signal: AbortSignal) {
+  loadingAccount = true
+  const loaded = await authStore.loadUser(signal).then(
+    () => !!billingAccount.value,
+    () => false,
+  )
+  if (signal.aborted) return false
+  loadingAccount = false
+  if (!loaded) {
+    resetProvider()
+    statusFailed.value = true
+  }
+  return loaded
+}
+
+async function refreshProvider(
   signal: AbortSignal,
-  success: boolean,
+  returnFrom?: StripeReturn,
   retries = 5,
 ) {
-  const [provider, account] = await Promise.allSettled([
-    billingStore.getStripeBilling(signal),
-    authStore.loadUser(),
-  ])
-  if (signal.aborted) return
-  if (account.status === 'rejected' || !billingAccount.value) {
-    stripe.value = undefined
-    statusFailed.value = true
-    return
-  }
-  if (provider.status === 'fulfilled') {
-    const status = provider.value
-    stripe.value = status
-    awaitingPayment.value =
-      status.pending ||
-      (success &&
-        retries > 0 &&
-        status.enabled &&
-        (!status.portal || isOnFreePlan.value))
-    if (status.enabled && awaitingPayment.value && retries > 0) {
-      poll = setTimeout(() => {
-        void refreshBilling(signal, success, retries - 1)
-      }, 2000)
-    }
-  } else {
-    stripe.value = undefined
-    statusFailed.value = true
+  const request = ++providerRequest
+  const status = await billingStore
+    .getStripeBilling(signal)
+    .catch(() => undefined)
+  if (signal.aborted || request !== providerRequest) return
+  stripe.value = status
+  statusFailed.value = !status
+  const canPoll = status?.enabled === true && retries > 0
+  awaitingPayment.value =
+    !!status?.pending ||
+    (canPoll &&
+      returnFrom === 'success' &&
+      (!status.portal || isOnFreePlan.value))
+  if (canPoll && (awaitingPayment.value || returnFrom === 'portal')) {
+    poll = setTimeout(() => {
+      void pollBilling(signal, returnFrom, retries - 1)
+    }, 2000)
   }
   if (legacySubscription.value) await loadSubscriptionInvoices(signal)
+}
+
+async function pollBilling(
+  signal: AbortSignal,
+  returnFrom: StripeReturn | undefined,
+  retries: number,
+) {
+  if (await loadAccount(signal))
+    await refreshProvider(signal, returnFrom, retries)
 }
 
 async function loadSubscriptionInvoices(signal: AbortSignal) {
@@ -541,7 +578,12 @@ function showInvoiceDialog(payment: SubscriptionPayment) {
 }
 
 watch(accountId, () => loadData(), { flush: 'sync' })
-onMounted(() => loadData(route.query.stripe === 'success'))
+onMounted(() => {
+  const marker = route.query.stripe
+  return loadData(
+    marker === 'success' || marker === 'portal' ? marker : undefined,
+  )
+})
 onBeforeUnmount(resetBilling)
 </script>
 
@@ -612,7 +654,13 @@ onBeforeUnmount(resetBilling)
                       "
                       class="text-medium-emphasis mt-1"
                     >
-                      Your next bill is for <b>${{ plan.price }}</b> on
+                      <template v-if="legacySubscription">
+                        Your next bill is for <b>${{ plan.price }}</b> on
+                      </template>
+                      <template v-else>
+                        Base price: <b>${{ plan.price }}</b
+                        >. Renews on
+                      </template>
                       <b>{{
                         new Date(
                           billingAccount.subscription_renews_at!,
@@ -641,7 +689,7 @@ onBeforeUnmount(resetBilling)
                       messages
                     </p>
                   </div>
-                  <div class="d-flex mb-1 mt-1">
+                  <div class="d-flex flex-wrap ga-2 mb-1 mt-1">
                     <VBtn
                       v-if="canManage"
                       color="primary"
@@ -651,7 +699,7 @@ onBeforeUnmount(resetBilling)
                       Manage billing
                     </VBtn>
                     <VBtn
-                      v-else-if="canCheckout"
+                      v-if="canCheckout"
                       color="primary"
                       :loading="submitting"
                       @click="selector?.checkout()"

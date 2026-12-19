@@ -53,10 +53,12 @@ export const useAuthStore = defineStore('auth', () => {
     await onAuthStateChanged(firebaseUser)
   }
 
-  async function loadUser() {
+  async function loadUser(signal?: AbortSignal) {
     const session = sessionVersion
-    const response = await apiFetch<{ data: EntitiesUser }>('/v1/users/me')
-    if (session !== sessionVersion) return
+    const response = await apiFetch<{ data: EntitiesUser }>('/v1/users/me', {
+      signal,
+    })
+    if (signal?.aborted || session !== sessionVersion) return
     setApiKey(response.data.api_key)
     user.value = response.data
   }

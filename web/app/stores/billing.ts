@@ -20,6 +20,7 @@ export interface StripeBilling {
   enabled: boolean
   portal: boolean
   pending: boolean
+  checkout: boolean
 }
 
 function stripeURL(url: string, host: 'checkout' | 'billing') {
@@ -70,7 +71,9 @@ export const useBillingStore = defineStore('billing', () => {
       typeof data?.enabled !== 'boolean' ||
       typeof data.portal !== 'boolean' ||
       typeof data.pending !== 'boolean' ||
-      (!data.enabled && data.portal)
+      typeof data.checkout !== 'boolean' ||
+      (!data.enabled && (data.portal || data.checkout)) ||
+      (data.pending && data.checkout)
     ) {
       throw new Error('Invalid Stripe billing status')
     }

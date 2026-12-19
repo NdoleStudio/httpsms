@@ -105,9 +105,15 @@ function find(
   ]
 }
 
-const disabled = { enabled: false, portal: false, pending: false }
-const enabled = { ...disabled, enabled: true }
-const portal = { ...enabled, portal: true }
+const disabled = {
+  enabled: false,
+  portal: false,
+  pending: false,
+  checkout: false,
+}
+const enabled = { ...disabled, enabled: true, checkout: true }
+const portal = { ...enabled, portal: true, checkout: false }
+const pending = { ...enabled, pending: true, checkout: false }
 const free = { subscription_name: 'free', subscription_id: null }
 
 function mountBilling(
@@ -117,6 +123,7 @@ function mountBilling(
     user?: { subscription_name: string; subscription_id: string | null }
     stripe?: typeof enabled
     query?: string
+    loadUser?: (signal: AbortSignal) => Promise<void>
     getStatus?: () => Promise<typeof enabled>
     checkout?: () => Promise<string>
   } = {},
@@ -134,7 +141,14 @@ function mountBilling(
       this.href = url
     },
   }
-  const calls = { portal: 0, invoices: 0, loadUser: 0, status: 0 }
+  const calls = {
+    portal: 0,
+    invoices: 0,
+    loadUser: 0,
+    status: 0,
+    usage: 0,
+    history: 0,
+  }
   const authStore = vue.reactive({
     user: {
       id: 'account-a',
@@ -148,20 +162,25 @@ function mountBilling(
     },
     authUser: { id: 'account-a' },
     authStateChanged: true,
-    loadUser: () => {
+    loadUser: (signal: AbortSignal) => {
       calls.loadUser++
-      return Promise.resolve()
+      return options.loadUser?.(signal) ?? Promise.resolve()
     },
   })
   let cancellationResponse: Partial<typeof authStore.user> = {}
   const billingStore = {
     billingUsage: null,
     billingUsageHistory: [],
-    loadBillingUsage: () =>
-      options.holdInitialLoad
+    loadBillingUsage: () => {
+      calls.usage++
+      return options.holdInitialLoad
         ? Promise.withResolvers<never>().promise
-        : Promise.resolve(),
-    loadBillingUsageHistory: () => Promise.resolve(),
+        : Promise.resolve()
+    },
+    loadBillingUsageHistory: () => {
+      calls.history++
+      return Promise.resolve()
+    },
     cancelSubscription: () => Promise.resolve(),
     getStripeBilling: () => {
       calls.status++
@@ -448,6 +467,67 @@ void test('Stripe customers including free recovery accounts use the portal, not
   }
 })
 
+void test('a former Stripe customer can retrieve invoices and buy again', async (t) => {
+  const { app, root, checkoutCalls } = mountBilling({
+    user: free,
+    stripe: { ...portal, checkout: true },
+  })
+  t.after(() => app.unmount())
+  await setImmediate()
+  assert.equal(buttons(root, 'Manage billing').length, 1)
+  assert.equal(buttons(root, 'Continue to Stripe').length, 1)
+  await click(buttons(root, 'Upgrade Plan')[0])
+  assert.deepEqual(checkoutCalls, ['pro-monthly'])
+})
+
+void test('portal return polls paid accounts for delayed changes without claiming a payment is pending', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { app, root, calls, authStore } = mountBilling({
+    user: { subscription_name: 'pro-monthly', subscription_id: 'sub_paid' },
+    stripe: portal,
+    query: 'portal',
+  })
+  t.after(() => app.unmount())
+  await setImmediate()
+  assert.doesNotMatch(text(root), /pending/i)
+  authStore.loadUser = () => {
+    calls.loadUser++
+    authStore.user.subscription_name = 'ultra-monthly'
+    return Promise.resolve()
+  }
+  for (let i = 0; i < 10; i++) {
+    t.mock.timers.tick(2000)
+    await setImmediate()
+  }
+  assert.match(text(root), /Ultra - Monthly.*Manage billing/)
+  assert.match(text(root), /base price.*\$20/i)
+  assert.doesNotMatch(text(root), /pending|Your next bill/i)
+  assert.equal(calls.loadUser, calls.status)
+  assert.equal(calls.usage, 1)
+  const total = calls.status
+  t.mock.timers.tick(20000)
+  await setImmediate()
+  assert.equal(calls.status, total)
+})
+
+void test('billing requests wait for account creation and stop on unmount', async () => {
+  const account = Promise.withResolvers<undefined>()
+  let signal: AbortSignal | undefined
+  const { app, calls } = mountBilling({
+    loadUser: (request) => {
+      signal = request
+      return account.promise
+    },
+  })
+  await setImmediate()
+  assert.equal(calls.status + calls.usage + calls.history, 0)
+  app.unmount()
+  account.resolve(undefined)
+  await setImmediate()
+  assert.equal(signal?.aborted, true)
+  assert.equal(calls.status + calls.usage + calls.history, 0)
+})
+
 void test('disabled Stripe blocks legacy checkout only while a reservation remains', async (t) => {
   const { app, root, billingStore } = mountBilling({
     user: free,
@@ -532,7 +612,7 @@ void test('a failed Stripe status check preserves Lemon management but blocks ne
   assert.equal(calls.invoices, 1)
   assert.match(text(root), /Lemon Squeezy/)
   authStore.user.subscription_status = 'cancelled'
-  await vue.nextTick()
+  await setImmediate()
   assert.equal(buttons(root, 'Upgrade Plan').length, 0)
   assert.equal(buttons(root, 'Retry').length, 1)
 })
@@ -592,7 +672,7 @@ void test('unresolved payments stay blocked after the last poll and can be check
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { app, root, billingStore, checkoutCalls } = mountBilling({
     user: free,
-    stripe: { ...enabled, pending: true },
+    stripe: pending,
     query: 'success',
   })
   t.after(() => {
@@ -618,7 +698,7 @@ void test('pending blocks checkout until the refreshed user and provider confirm
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { app, root, calls, authStore, billingStore } = mountBilling({
     user: free,
-    stripe: { ...enabled, pending: true },
+    stripe: pending,
     query: 'success',
   })
   t.after(() => {
@@ -692,6 +772,22 @@ void test('an old provider response cannot override the new account or show its 
   assert.doesNotMatch(text(root), /Enterprise Plan|120\/200|9231/)
 })
 
+void test('a late provider result cannot restore Lemon checkout after the subscription changes', async (t) => {
+  const old = Promise.withResolvers<typeof disabled>()
+  const { app, root, authStore, billingStore } = mountBilling({
+    getStatus: () => old.promise,
+  })
+  t.after(() => app.unmount())
+  await setImmediate()
+  billingStore.getStripeBilling = () => Promise.resolve(enabled)
+  authStore.user = { ...authStore.user, ...free }
+  await setImmediate()
+  old.resolve(disabled)
+  await setImmediate()
+  assert.match(text(root), /Continue to Stripe/)
+  assert.doesNotMatch(text(root), /Enterprise Plan/)
+})
+
 void test('a session cannot redirect after the user is cleared during reauthentication', async (t) => {
   const checkout = Promise.withResolvers<string>()
   const { app, root, authStore, location, billingStore } = mountBilling({
@@ -738,7 +834,7 @@ void test('configured promotion updates the yearly price, code, and checkout lin
     await setImmediate()
     authStore.user.subscription_name = 'free'
     promotion.active = true
-    await vue.nextTick()
+    await setImmediate()
     assert.match(text(root), /\$75\/year.*BF2027/)
     const checkoutLinks = () =>
       find(
@@ -801,14 +897,14 @@ void test('the mounted billing page keeps the dialog persistent, then renders pe
     assert.equal(notifications.length, 1)
 
     authStore.user.subscription_status = 'cancelled'
-    await vue.nextTick()
+    await setImmediate()
     assert.doesNotMatch(text(root), /still updating/)
     assert.match(text(root), /You will be downgraded/)
     assert.ok(buttons(root, 'Upgrade Plan').length > 0)
 
     authStore.user.subscription_name = 'free'
     authStore.user.subscription_status = 'expired'
-    await vue.nextTick()
+    await setImmediate()
     assert.doesNotMatch(text(root), /still updating|Your next bill/)
     assert.equal(buttons(root, 'Cancel Plan').length, 0)
     assert.ok(buttons(root, 'Upgrade Plan').length > 0)
@@ -839,21 +935,29 @@ void test('unrelated billing loading does not lock the cancellation dialog', asy
 })
 
 void test('a confirmed free cancellation clears the paid card until a replacement subscription arrives', async (t) => {
-  const { app, root, authStore, confirmCancellation } = mountBilling()
+  const { app, root, authStore, billingStore, confirmCancellation } =
+    mountBilling()
   t.after(() => {
     app.unmount()
   })
   await setImmediate()
   await click(buttons(root, 'Cancel Plan')[0])
   await vue.nextTick()
+  const status = Promise.withResolvers<typeof enabled>()
+  billingStore.getStripeBilling = () => status.promise
   confirmCancellation({ ...free, subscription_status: 'expired' })
-  await click(buttons(root, 'Cancel Plan').at(-1))
-  await vue.nextTick()
+  const cancel = click(buttons(root, 'Cancel Plan').at(-1))
+  await setImmediate()
   assert.match(text(root), /Free.*0\/200 messages/)
   assert.doesNotMatch(
     text(root),
-    /Your next bill|Cancel Plan|Update Plan|Subscription Payments/,
+    /Your next bill|Cancel Plan|Update Plan|Subscription Payments|Upgrade Plan|Enterprise Plan|Continue to Stripe/,
   )
+  status.resolve(enabled)
+  await cancel
+  await setImmediate()
+  assert.match(text(root), /Continue to Stripe/)
+  assert.doesNotMatch(text(root), /Enterprise Plan/)
   assert.equal(authStore.user.subscription_id, '12345')
 
   authStore.user = {
@@ -920,7 +1024,7 @@ void test('confirmed cancellation updates the mounted billing card without modif
       subscription_name: 'free',
       subscription_status: 'expired',
     }
-    await vue.nextTick()
+    await setImmediate()
     assert.doesNotMatch(text(root), /You will be downgraded/)
     assert.equal(buttons(root, 'Cancel Plan').length, 0)
     assert.ok(buttons(root, 'Upgrade Plan').length > 0)

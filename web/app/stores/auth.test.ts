@@ -29,6 +29,7 @@ function firebaseUser(id: string, token = Promise.resolve(`token-${id}`)) {
 
 function setupStore() {
   const calls: Headers[] = []
+  const signals: (AbortSignal | undefined)[] = []
   let response = Promise.resolve<UserResponse>({
     data: { id: 'account-a', api_key: 'key-a' },
   })
@@ -44,7 +45,8 @@ function setupStore() {
           headers: HeadersInit
           onRequest: (context: { options: { headers: Headers } }) => void
         }) =>
-        async () => {
+        async (_url: string, request?: { signal?: AbortSignal }) => {
+          signals.push(request?.signal)
           const options = { headers: new Headers(config.headers) }
           config.onRequest({ options })
           calls.push(options.headers)
@@ -63,11 +65,30 @@ function setupStore() {
   return {
     store,
     calls,
+    signals,
     respondWith: (next: Promise<UserResponse>) => {
       response = next
     },
   }
 }
+
+test('an aborted account refresh cannot overwrite a newer user or API key', async () => {
+  const { store, calls, signals, respondWith } = setupStore()
+  const stale = deferred<UserResponse>()
+  const request = new AbortController()
+  respondWith(stale.promise)
+  const load = store.loadUser(request.signal)
+  request.abort()
+  respondWith(Promise.resolve({ data: { id: 'account-a', api_key: 'new' } }))
+  await store.loadUser()
+  stale.resolve({ data: { id: 'account-a', api_key: 'old' } })
+  await load
+  await useApi().apiFetch('/v1/messages')
+
+  assert.equal(store.user?.api_key, 'new')
+  assert.equal(calls.at(-1)?.get('x-api-key'), 'new')
+  assert.equal(signals[0], request.signal)
+})
 
 test('loading a user sends its API key alongside bearer auth on shared requests', async () => {
   const { store, calls, respondWith } = setupStore()

@@ -27,7 +27,7 @@ function setupStore(...responses: unknown[]) {
 }
 
 void test('Stripe billing uses the authenticated API with just the selected plan', async () => {
-  const status = { enabled: true, portal: false, pending: false }
+  const status = { enabled: true, portal: true, pending: false, checkout: true }
   const checkout = 'https://checkout.stripe.com/c/pay/cs_test_123#abc'
   const portal = 'https://billing.stripe.com/p/session/test_123'
   const { store, calls } = setupStore(
@@ -50,7 +50,7 @@ void test('Stripe billing uses the authenticated API with just the selected plan
 })
 
 void test('disabled Stripe can still report a reserved account', async () => {
-  const data = { enabled: false, portal: false, pending: true }
+  const data = { enabled: false, portal: false, pending: true, checkout: false }
   const { store } = setupStore({ data })
   assert.deepEqual(await store.getStripeBilling(), data)
 })
@@ -81,9 +81,12 @@ void test('aborted usage requests stop quietly while active failures propagate',
 void test('invalid billing responses never enable legacy checkout or redirect', async () => {
   for (const data of [
     {},
-    { enabled: 'false', portal: false, pending: false },
-    { enabled: false, portal: true, pending: false },
-    { enabled: true, portal: false },
+    { enabled: 'false', portal: false, pending: false, checkout: false },
+    { enabled: false, portal: true, pending: false, checkout: false },
+    { enabled: true, portal: false, checkout: false },
+    { enabled: true, portal: true, pending: false },
+    { enabled: false, portal: false, pending: false, checkout: true },
+    { enabled: true, portal: false, pending: true, checkout: true },
   ]) {
     const { store } = setupStore({ data })
     await assert.rejects(() => store.getStripeBilling())

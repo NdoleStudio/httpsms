@@ -15,7 +15,10 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/events"
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/NdoleStudio/lemonsqueezy-go"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,6 +74,7 @@ type stripeFixture struct {
 	session, payment, subscription, invoice, price, invoicePrice, owner string
 	cancel, failCheckout, failFetch                                     bool
 	replayComplete, autoAdvance, failPaymentLookup                      bool
+	earlierDraft, failCustomer                                          bool
 	rejectedParam, earlierIntent                                        string
 	checkoutLines                                                       string
 	paidHistory                                                         []string
@@ -108,6 +112,11 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 			f.customers++
 			assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
 			assert.Equal(t, "owner", r.Form.Get("metadata[user_id]"))
+			if f.failCustomer {
+				w.Header().Set("Request-Id", "req_customer")
+				http.Error(w, `{"error":{"type":"api_error","message":"private fixture data","code":"rate_limit"}}`, http.StatusServiceUnavailable)
+				return
+			}
 			_, _ = fmt.Fprint(w, `{"id":"cus_1","metadata":{"user_id":"owner"}}`)
 		case "POST /v1/checkout/sessions":
 			key := r.Header.Get("Idempotency-Key")
@@ -164,6 +173,14 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 		case "GET /v1/invoices":
 			assert.Equal(t, "sub_1", r.Form.Get("subscription"))
 			assert.Equal(t, "cus_1", r.Form.Get("customer"))
+			if r.Form.Get("status") == "draft" {
+				if f.earlierDraft {
+					_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"in_draft","status":"draft","customer":"cus_1","auto_advance":true,"parent":{"subscription_details":{"subscription":"sub_1"}}}]}`)
+				} else {
+					_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
+				}
+				return
+			}
 			if r.Form.Get("status") == "open" {
 				if f.earlierIntent == "" {
 					_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
@@ -204,7 +221,8 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 			_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"invoice":%q,"status":"open","payment":{"type":"payment_intent","payment_intent":{"id":"pi_1","customer":"cus_1","status":%q}}}]}`, id, intent)
 		case "POST /v1/billing_portal/sessions":
 			assert.Equal(t, "cus_1", r.Form.Get("customer"))
-			assert.Equal(t, "http://localhost:3000/billing", r.Form.Get("return_url"))
+			assert.Equal(t, "http://localhost:3000/billing?stripe=portal", r.Form.Get("return_url"))
+			assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
 			_, _ = fmt.Fprint(w, `{"customer":"cus_1","url":"https://billing.stripe.com/session"}`)
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -259,6 +277,96 @@ func TestStripeUnrelatedInvoices(t *testing.T) {
 			assert.NoError(t, f.signedEvent(t, "evt_one_off", "invoice.paid", map[string]any{"id": "in_other", "customer": "cus_1", "parent": parent}, false))
 		})
 	}
+}
+
+func TestStripeGuestCheckout(t *testing.T) {
+	f := newStripeFixture(t)
+	require.NoError(t, f.signedEvent(t, "evt_guest", "checkout.session.completed", map[string]any{
+		"id": "cs_guest", "mode": "payment", "customer": nil, "subscription": nil,
+	}, false))
+}
+
+func TestStripeZeroCreditProration(t *testing.T) {
+	var invoice stripe.Invoice
+	require.NoError(t, json.Unmarshal([]byte(`{"status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true,"proration_details":{"credited_items":{"invoice":"in_old"}}}},"pricing":{"price_details":{"price":"price_1"}}},
+			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
+		]}}`), &invoice))
+	price, _ := stripePaidItem(&invoice)
+	require.Equal(t, "price_3", price)
+}
+
+func TestStripeEarlierDraftBlocksSettlement(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session, f.invoice, f.subscription, f.earlierDraft = "complete", "paid", "canceled", true
+	require.NoError(t, f.event(t, "evt_deleted", "customer.subscription.deleted", "cus_1", false))
+	require.Error(t, f.deleteUser(ctx, "owner"))
+	f.earlierDraft = false
+	require.NoError(t, f.deleteUser(ctx, "owner"))
+}
+
+func TestStripeUnmappedPriceCannotKeepPaidAccess(t *testing.T) {
+	for _, status := range []string{"unpaid", "canceled"} {
+		t.Run(status, func(t *testing.T) {
+			f := newStripeFixture(t)
+			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			require.NoError(t, err)
+			f.session, f.invoice = "complete", "paid"
+			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+			require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+			f.price, f.subscription = "price_unknown", status
+			require.NoError(t, f.event(t, "evt_end", "customer.subscription.updated", "cus_1", false))
+			require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+		})
+	}
+}
+
+func TestStripeCustomerRetryStartsCheckoutWindow(t *testing.T) {
+	f := newStripeFixture(t)
+	f.failCustomer = true
+	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	require.Error(t, err)
+	var sdkErr *stripe.Error
+	assert.ErrorAs(t, err, &sdkErr)
+	assert.ErrorContains(t, err, "rate_limit")
+	assert.NotContains(t, err.Error(), "private fixture data")
+	require.NoError(t, f.db.Model(&entities.StripeBilling{}).Where("user_id = ?", "owner").Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
+	f.failCustomer = false
+	url, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	require.NoError(t, err)
+	require.NotEmpty(t, url)
+}
+
+func TestStripeAmbiguousDeletionConflict(t *testing.T) {
+	f := newStripeFixture(t)
+	f.failCheckout = true
+	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	require.Error(t, err)
+	require.NoError(t, f.db.Model(&entities.StripeBilling{}).Where("user_id = ?", "owner").Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
+	require.Equal(t, ErrStripePending, stacktrace.RootCause(f.deleteUser(t.Context(), "owner")))
+}
+
+func TestStripeTransactionRetriesSerializationFailure(t *testing.T) {
+	f := newStripeFixture(t)
+	attempts := 0
+	err := f.repo.Update(t.Context(), "owner", "evt_retry", func(_ *entities.User, b *entities.StripeBilling) error {
+		attempts++
+		if attempts == 1 {
+			b.Pending = true
+			return &pq.Error{Code: "40001"}
+		}
+		require.False(t, b.Pending)
+		b.CustomerID = "cus_retry"
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+	owner, err := f.repo.UserID(t.Context(), "cus_retry")
+	require.NoError(t, err)
+	require.Equal(t, entities.UserID("owner"), owner)
 }
 
 func TestStripeUnknownCustomerVsDatabaseError(t *testing.T) {
@@ -356,7 +464,11 @@ func TestStripeCanceledDraftRenewal(t *testing.T) {
 	f.earlierIntent = ""
 	status, err := f.Status(ctx, "owner")
 	require.NoError(t, err)
-	require.Equal(t, StripeStatus{Enabled: true}, status)
+	require.True(t, status.Portal)
+	require.True(t, status.Checkout)
+	require.False(t, status.Pending)
+	_, err = f.Portal(ctx, "owner")
+	require.NoError(t, err)
 	require.NoError(t, f.deleteUser(ctx, "owner"))
 }
 
@@ -386,7 +498,7 @@ func TestStripeCanceledOpenDebt(t *testing.T) {
 			status, err := f.Status(ctx, "owner")
 			require.NoError(t, err)
 			require.False(t, status.Pending)
-			require.False(t, status.Portal)
+			require.True(t, status.Portal)
 			require.NoError(t, f.deleteUser(ctx, "owner"))
 		})
 	}
@@ -455,6 +567,9 @@ func TestStripeRejectedPriceReleasesAttempt(t *testing.T) {
 			f.rejectedParam = param
 			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
 			require.Error(t, err)
+			if param == "managed_payments[enabled]" {
+				require.ErrorContains(t, err, "Managed Payments")
+			}
 			f.rejectedParam, f.price = "", "price_3"
 			url, err := f.Checkout(t.Context(), "owner", "ultra-monthly")
 			require.NoError(t, err)
@@ -682,6 +797,10 @@ func TestStripeUnpaidUpgrade(t *testing.T) {
 	f.owner, f.subscription, f.invoice = "owner", "unpaid", "open"
 	require.NoError(t, f.event(t, "evt_unpaid", "invoice.payment_failed", "cus_1", false))
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	status, err := f.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.True(t, status.Portal)
+	require.False(t, status.Checkout)
 	url, err := f.Portal(ctx, "owner")
 	require.NoError(t, err)
 	require.Equal(t, "https://billing.stripe.com/session", url)
@@ -725,7 +844,7 @@ func TestStripeProviderReservation(t *testing.T) {
 	users := &UserService{stripe: f.StripeService, logger: logger, tracer: tracer, repository: repositories.NewGormUserRepository(logger, tracer, nil, f.db)}
 	_, err := f.Checkout(ctx, "owner", "pro-monthly")
 	require.NoError(t, err)
-	require.NoError(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "ultra-yearly", SubscriptionID: "123"}))
+	require.ErrorIs(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "ultra-yearly", SubscriptionID: "123"}), ErrStripePending)
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 	f.session, f.subscription = "complete", "incomplete"
 	require.NoError(t, f.event(t, "evt_failure", "checkout.session.async_payment_failed", "cus_1", false))
@@ -741,6 +860,24 @@ func TestStripeProviderReservation(t *testing.T) {
 	require.Error(t, err)
 	require.NoError(t, f.event(t, "evt_late", "invoice.paid", "cus_1", false))
 	require.Equal(t, entities.SubscriptionNameUltraYearly, f.user(t).SubscriptionName)
+}
+
+func TestStripeLemonCreationWaitsForReservation(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	users := &UserService{stripe: f.StripeService, tracer: f.tracer}
+	lemon := NewLemonsqueezyService(&testLogger{}, f.tracer, nil, nil, users)
+	var request lemonsqueezy.WebhookRequestSubscription
+	require.NoError(t, json.Unmarshal([]byte(`{"meta":{"custom_data":{"user_id":"owner"}},"data":{"id":"158","attributes":{"variant_name":"Pro monthly","status":"active"}}}`), &request))
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session = "complete"
+	require.ErrorIs(t, lemon.HandleSubscriptionCreatedEvent(ctx, "/lemonsqueezy/event", &request), ErrStripePending)
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	f.subscription, f.invoice = "incomplete_expired", "void"
+	require.NoError(t, f.event(t, "evt_failed", "customer.subscription.deleted", "cus_1", false))
+	require.NoError(t, lemon.HandleSubscriptionCreatedEvent(ctx, "/lemonsqueezy/event", &request))
+	require.Equal(t, "158", *f.user(t).SubscriptionID)
 }
 
 func TestStripeIgnoresStaleLemonEvents(t *testing.T) {

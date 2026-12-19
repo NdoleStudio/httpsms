@@ -6,6 +6,7 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/stacktrace"
+	"github.com/cockroachdb/cockroach-go/v2/crdb/crdbgorm"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -48,7 +49,8 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 	ctx, span, _ := r.tracer.StartWithLogger(ctx, r.logger)
 	defer span.End()
 	var retryErr error
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := crdbgorm.ExecuteTx(ctx, r.db, nil, func(tx *gorm.DB) error {
+		retryErr = nil
 		var user entities.User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&user).Error; err != nil {
 			return stacktrace.Propagatef(err, "cannot lock account")

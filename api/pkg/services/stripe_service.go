@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,9 +30,10 @@ type StripeService struct {
 }
 
 type StripeStatus struct {
-	Enabled bool `json:"enabled"`
-	Portal  bool `json:"portal"`
-	Pending bool `json:"pending"`
+	Enabled  bool `json:"enabled"`
+	Portal   bool `json:"portal"`
+	Pending  bool `json:"pending"`
+	Checkout bool `json:"checkout"`
 }
 
 func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository) (*StripeService, error) {
@@ -79,11 +81,32 @@ func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *re
 }
 
 var (
-	ErrStripeUnavailable = errors.New("the Stripe sandbox is not available for this account")
-	ErrStripePending     = errors.New("billing is in progress; check your subscription before retrying")
-	ErrStripePlan        = errors.New("select a supported recurring plan")
-	ErrStripeEvent       = errors.New("invalid Stripe sandbox event or signature")
+	ErrStripeUnavailable   = errors.New("the Stripe sandbox is not available for this account")
+	ErrStripePending       = errors.New("billing is in progress; check your subscription before retrying")
+	ErrStripePlan          = errors.New("select a supported recurring plan")
+	ErrStripeConfiguration = errors.New("sandbox checkout rejected; verify the configured Stripe price and Managed Payments settings")
+	ErrStripeEvent         = errors.New("invalid Stripe sandbox event or signature")
 )
+
+// The SDK's Error() includes full payment objects. Keep the cause for errors.As
+// but log only the diagnostic fields needed to locate the request in Stripe.
+type stripeRequestError struct {
+	cause *stripe.Error
+}
+
+func (e stripeRequestError) Error() string {
+	return fmt.Sprintf("Stripe status=%d type=%s code=%s param=%s request=%s", e.cause.HTTPStatusCode, e.cause.Type, e.cause.Code, e.cause.Param, e.cause.RequestID)
+}
+
+func (e stripeRequestError) Unwrap() error { return e.cause }
+
+func stripeFailure(err error, operation string) error {
+	var sdkErr *stripe.Error
+	if errors.As(err, &sdkErr) {
+		err = stripeRequestError{cause: sdkErr}
+	}
+	return stacktrace.Propagatef(err, "cannot %s", operation)
+}
 
 func stripeOwner(user *entities.User, b *entities.StripeBilling) bool {
 	if user.SubscriptionID == nil {
@@ -107,7 +130,9 @@ func (s *StripeService) Checkout(ctx context.Context, userID entities.UserID, pl
 	// At most: reserve, bind customer, replace old choice, obtain open session.
 	for range 4 {
 		var outcome error
+		previous := reserved
 		err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+			result, reserved, outcome = "", previous, nil
 			if !user.IsOnFreePlan() || user.SubscriptionID != nil {
 				return ErrStripeUnavailable
 			}
@@ -120,9 +145,9 @@ func (s *StripeService) Checkout(ctx context.Context, userID entities.UserID, pl
 					return s.createCustomer(ctx, user, b)
 				}
 				session, err := s.checkoutSession(ctx, user, b)
-				if errors.Is(err, ErrStripePlan) {
+				if errors.Is(err, ErrStripeConfiguration) {
 					b.ReleaseAttempt()
-					outcome = ErrStripePlan
+					outcome = ErrStripeConfiguration
 					return nil
 				}
 				if err != nil {
@@ -172,10 +197,14 @@ func (s *StripeService) createCustomer(ctx context.Context, user *entities.User,
 	params := &stripe.CustomerCreateParams{Email: stripe.String(user.Email), Metadata: map[string]string{"user_id": user.ID.String()}}
 	params.SetIdempotencyKey("customer:" + b.AttemptID)
 	customer, err := s.client.V1Customers.Create(ctx, params)
-	if err != nil || customer.Livemode || customer.ID == "" || customer.Metadata["user_id"] != user.ID.String() {
+	if err != nil {
+		return stripeFailure(err, "create sandbox customer")
+	}
+	if customer == nil || customer.Livemode || customer.ID == "" || customer.Metadata["user_id"] != user.ID.String() {
 		return stacktrace.NewErrorf("could not create sandbox customer")
 	}
 	b.CustomerID = customer.ID
+	b.AttemptAt = time.Now().UTC()
 	return nil
 }
 
@@ -203,9 +232,13 @@ func (s *StripeService) checkoutSession(ctx context.Context, user *entities.User
 		var rejection *stripe.Error
 		if errors.As(err, &rejection) && rejection.HTTPStatusCode == http.StatusBadRequest && rejection.Type == "invalid_request_error" &&
 			rejection.Code != "idempotency_key_in_use" && rejection.Code != "lock_timeout" {
-			return nil, ErrStripePlan
+			s.logger.Warn(stripeFailure(err, "create sandbox checkout"))
+			return nil, ErrStripeConfiguration
 		}
-		if err != nil || session.ID == "" || session.Livemode {
+		if err != nil {
+			return nil, stripeFailure(err, "create sandbox checkout")
+		}
+		if session == nil || session.ID == "" || session.Livemode {
 			return nil, stacktrace.NewErrorf("could not create sandbox checkout; check price and Managed Payments configuration")
 		}
 		b.SessionID = session.ID
@@ -214,15 +247,23 @@ func (s *StripeService) checkoutSession(ctx context.Context, user *entities.User
 	params := &stripe.CheckoutSessionRetrieveParams{}
 	params.AddExpand("line_items")
 	session, err := s.client.V1CheckoutSessions.Retrieve(ctx, b.SessionID, params)
-	if err != nil || session.ID != b.SessionID || session.Livemode || session.Customer == nil || session.Customer.ID != b.CustomerID || session.Mode != "subscription" || session.Metadata["user_id"] != user.ID.String() {
+	if err != nil {
+		return nil, stripeFailure(err, "retrieve sandbox checkout")
+	}
+	if session == nil || session.ID != b.SessionID || session.Livemode || session.Customer == nil || session.Customer.ID != b.CustomerID || session.Mode != "subscription" || session.Metadata["user_id"] != user.ID.String() {
 		return nil, stacktrace.NewErrorf("cannot verify sandbox checkout ownership")
 	}
 	return session, nil
 }
 
 func (s *StripeService) expire(ctx context.Context, b *entities.StripeBilling) error {
-	session, err := s.client.V1CheckoutSessions.Expire(ctx, b.SessionID, nil)
-	if err != nil || session.ID != b.SessionID || session.Livemode || session.Status != "expired" {
+	params := &stripe.CheckoutSessionExpireParams{}
+	params.SetIdempotencyKey("expire:" + b.SessionID)
+	session, err := s.client.V1CheckoutSessions.Expire(ctx, b.SessionID, params)
+	if err != nil {
+		return stripeFailure(err, "expire sandbox checkout")
+	}
+	if session == nil || session.ID != b.SessionID || session.Livemode || session.Status != "expired" {
 		return stacktrace.NewErrorf("cannot confirm sandbox checkout expiration; retry later")
 	}
 	return nil
@@ -233,14 +274,21 @@ func (s *StripeService) Portal(ctx context.Context, userID entities.UserID) (str
 		return "", ErrStripeUnavailable
 	}
 	var result string
+	requestID := uuid.NewString()
 	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
-		if !stripeOwner(user, b) || b.CustomerID == "" || b.SubscriptionID == "" {
+		result = ""
+		if !stripeOwner(user, b) || b.CustomerID == "" {
 			return ErrStripeUnavailable
 		}
-		session, err := s.client.V1BillingPortalSessions.Create(ctx, &stripe.BillingPortalSessionCreateParams{
-			Customer: stripe.String(b.CustomerID), ReturnURL: stripe.String(s.billingURL),
-		})
-		if err != nil || session.Livemode || session.Customer != b.CustomerID || session.URL == "" {
+		params := &stripe.BillingPortalSessionCreateParams{
+			Customer: stripe.String(b.CustomerID), ReturnURL: stripe.String(s.billingURL + "?stripe=portal"),
+		}
+		params.SetIdempotencyKey("portal:" + requestID)
+		session, err := s.client.V1BillingPortalSessions.Create(ctx, params)
+		if err != nil {
+			return stripeFailure(err, "create sandbox portal session")
+		}
+		if session == nil || session.Livemode || session.Customer != b.CustomerID || session.URL == "" {
 			return stacktrace.NewErrorf("cannot open sandbox portal; check portal configuration")
 		}
 		result = session.URL
@@ -258,6 +306,7 @@ func (s *StripeService) Status(ctx context.Context, userID entities.UserID) (Str
 		return status, nil
 	}
 	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+		status = StripeStatus{}
 		if stripeOwner(user, b) {
 			if s.client == nil {
 				// Without Stripe we cannot confirm expiration or settlement.
@@ -267,7 +316,10 @@ func (s *StripeService) Status(ctx context.Context, userID entities.UserID) (Str
 			if err := s.refreshReservation(ctx, user, b); err != nil {
 				return stacktrace.Propagatef(err, "cannot confirm checkout status")
 			}
-			status = StripeStatus{Enabled: true, Portal: b.SubscriptionID != "", Pending: b.Pending}
+			status = StripeStatus{
+				Enabled: true, Portal: b.CustomerID != "", Pending: b.Pending,
+				Checkout: user.IsOnFreePlan() && user.SubscriptionID == nil && b.SubscriptionID == "" && !b.Pending,
+			}
 		}
 		return nil
 	})
@@ -345,6 +397,9 @@ func (s *StripeService) Event(ctx context.Context, body []byte, signature string
 		return nil
 	}
 	customerID := event.GetObjectValue("customer")
+	if sessionID != "" && customerID == "" {
+		return nil // Guest checkout from another integration.
+	}
 	if customerID == "" || (sessionID == "" && subID == "") {
 		return ErrStripeEvent
 	}
@@ -425,7 +480,10 @@ func (s *StripeService) subscription(ctx context.Context, b *entities.StripeBill
 	params := &stripe.SubscriptionRetrieveParams{}
 	params.AddExpand("latest_invoice")
 	sub, err := s.client.V1Subscriptions.Retrieve(ctx, b.SubscriptionID, params)
-	if err != nil || sub.Livemode || sub.ID != b.SubscriptionID || sub.Customer == nil || sub.Customer.ID != b.CustomerID || sub.Metadata["user_id"] != b.UserID.String() {
+	if err != nil {
+		return nil, stripeFailure(err, "retrieve sandbox subscription")
+	}
+	if sub == nil || sub.Livemode || sub.ID != b.SubscriptionID || sub.Customer == nil || sub.Customer.ID != b.CustomerID || sub.Metadata["user_id"] != b.UserID.String() {
 		return nil, stacktrace.NewErrorf("cannot verify Stripe subscription ownership")
 	}
 	if sub.Items == nil || sub.Items.HasMore || len(sub.Items.Data) != 1 || sub.Items.Data[0] == nil || sub.Items.Data[0].Quantity != 1 || sub.Items.Data[0].Price == nil || sub.Items.Data[0].Price.Livemode {
@@ -448,8 +506,12 @@ func stripePaidItem(invoice *stripe.Invoice) (string, int64) {
 		if line == nil || line.Livemode || line.Amount < 0 || line.Quantity != 1 || line.Pricing == nil || line.Pricing.PriceDetails == nil {
 			continue
 		}
-		if line.Parent != nil && (line.Parent.SubscriptionItemDetails == nil || line.Parent.SubscriptionItemDetails.Subscription != stripeInvoiceSubscription(invoice)) {
-			continue
+		if line.Parent != nil {
+			item := line.Parent.SubscriptionItemDetails
+			if item == nil || item.Subscription != stripeInvoiceSubscription(invoice) ||
+				(item.ProrationDetails != nil && item.ProrationDetails.CreditedItems != nil) {
+				continue
+			}
 		}
 		if p := line.Pricing.PriceDetails.Price; p != nil && !p.Livemode && p.ID != "" {
 			if line.Period != nil {
@@ -466,7 +528,10 @@ func stripePaidItem(invoice *stripe.Invoice) (string, int64) {
 func (s *StripeService) lastPaidItem(ctx context.Context, b *entities.StripeBilling) (string, int64, error) {
 	params := &stripe.InvoiceListParams{Customer: stripe.String(b.CustomerID), Subscription: stripe.String(b.SubscriptionID), Status: stripe.String("paid")}
 	for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
-		if err != nil || !stripeInvoiceOwned(invoice, b) {
+		if err != nil {
+			return "", 0, stripeFailure(err, "list paid subscription invoices")
+		}
+		if !stripeInvoiceOwned(invoice, b) {
 			return "", 0, stacktrace.NewErrorf("cannot verify paid subscription history")
 		}
 		if price, end := stripePaidItem(invoice); price != "" {
@@ -486,17 +551,21 @@ func (s *StripeService) settled(ctx context.Context, b *entities.StripeBilling, 
 	if err != nil || !ok {
 		return false, err
 	}
-	params := &stripe.InvoiceListParams{Customer: stripe.String(b.CustomerID), Subscription: stripe.String(b.SubscriptionID), Status: stripe.String("open")}
-	for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
-		if err != nil || !stripeInvoiceOwned(invoice, b) {
-			return false, stacktrace.NewErrorf("cannot verify open subscription invoices")
-		}
-		if invoice.ID == latest.ID && latest.Status == "open" {
-			continue
-		}
-		ok, err := s.invoiceSettled(ctx, invoice)
-		if err != nil || !ok {
-			return false, err
+	for _, status := range []string{"open", "draft"} {
+		params := &stripe.InvoiceListParams{Customer: stripe.String(b.CustomerID), Subscription: stripe.String(b.SubscriptionID), Status: stripe.String(status)}
+		for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
+			if err != nil {
+				return false, stripeFailure(err, "list outstanding subscription invoices")
+			}
+			if !stripeInvoiceOwned(invoice, b) {
+				return false, stacktrace.NewErrorf("cannot verify outstanding subscription invoices")
+			}
+			if invoice.ID == latest.ID && invoice.Status == latest.Status {
+				continue
+			}
+			if ok, err := s.invoiceSettled(ctx, invoice); err != nil || !ok {
+				return false, err
+			}
 		}
 	}
 	return true, nil
@@ -518,7 +587,10 @@ func (s *StripeService) invoiceSettled(ctx context.Context, invoice *stripe.Invo
 	params := &stripe.InvoicePaymentListParams{Invoice: stripe.String(invoice.ID), Status: stripe.String("open")}
 	params.AddExpand("data.payment.payment_intent")
 	for payment, err := range s.client.V1InvoicePayments.List(ctx, params).All(ctx) {
-		if err != nil || payment == nil || payment.Livemode || payment.Invoice == nil || payment.Invoice.ID != invoice.ID || payment.Payment == nil || payment.Payment.PaymentIntent == nil {
+		if err != nil {
+			return false, stripeFailure(err, "list outstanding invoice payments")
+		}
+		if payment == nil || payment.Livemode || payment.Invoice == nil || payment.Invoice.ID != invoice.ID || payment.Payment == nil || payment.Payment.PaymentIntent == nil {
 			return false, stacktrace.NewErrorf("cannot verify outstanding Stripe payments")
 		}
 		intent := payment.Payment.PaymentIntent
@@ -556,11 +628,6 @@ func (s *StripeService) releaseIfSettled(ctx context.Context, b *entities.Stripe
 }
 
 func (s *StripeService) applySubscription(ctx context.Context, user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription) error {
-	item := sub.Items.Data[0]
-	plan := s.plan(item.Price.ID)
-	if plan == "" {
-		return stacktrace.NewErrorf("unknown sandbox price; check STRIPE_PRICE_IDS")
-	}
 	if stripeTerminated(sub) || sub.Status == "unpaid" {
 		user.SubscriptionID, user.SubscriptionName, user.SubscriptionStatus = nil, entities.SubscriptionNameFree, nil
 		user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, nil
@@ -569,6 +636,11 @@ func (s *StripeService) applySubscription(ctx context.Context, user *entities.Us
 			return s.releaseIfSettled(ctx, b, sub.LatestInvoice)
 		}
 		return nil
+	}
+	item := sub.Items.Data[0]
+	plan := s.plan(item.Price.ID)
+	if plan == "" {
+		return stacktrace.NewErrorf("unknown sandbox price; check STRIPE_PRICE_IDS")
 	}
 	status := string(sub.Status)
 	switch sub.Status {
@@ -634,24 +706,37 @@ func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) 
 		}
 		if b.SubscriptionID != "" {
 			sub, err := s.subscription(ctx, b)
-			if err != nil || !stripeTerminated(sub) {
+			if err != nil {
+				s.logger.Warn(err)
+				return ErrStripePending
+			}
+			if !stripeTerminated(sub) {
 				return ErrStripePending
 			}
 			settled, err := s.settled(ctx, b, sub.LatestInvoice)
-			if err != nil || !settled {
+			if err != nil {
+				s.logger.Warn(err)
+				return ErrStripePending
+			}
+			if !settled {
 				return ErrStripePending
 			}
 			return nil
 		}
 		session, err := s.checkoutSession(ctx, user, b)
 		if err != nil {
-			return stacktrace.Propagatef(err, "cannot verify Stripe checkout before deletion")
+			s.logger.Warn(stacktrace.Propagatef(err, "cannot verify Stripe checkout before deletion"))
+			return ErrStripePending
 		}
 		switch session.Status {
 		case "expired":
 			return nil
 		case "open":
-			return s.expire(ctx, b)
+			if err := s.expire(ctx, b); err != nil {
+				s.logger.Warn(err)
+				return ErrStripePending
+			}
+			return nil
 		default:
 			return ErrStripePending
 		}
