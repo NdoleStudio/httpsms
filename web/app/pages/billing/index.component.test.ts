@@ -343,6 +343,14 @@ test('one picker sends each recurring plan, never a stale yearly choice, and all
       )
     }
     assert.deepEqual(text(root).match(/\$\d+\/\w+/g), [price])
+    assert.equal(
+      buttons(root, 'Monthly')[0]?.props['aria-pressed'],
+      period !== 'yearly',
+    )
+    assert.equal(
+      buttons(root, 'Yearly')[0]?.props['aria-pressed'],
+      period === 'yearly',
+    )
     await click(buttons(root, 'Continue to Stripe')[0]!)
     await setImmediate()
     assert.equal(checkoutCalls.at(-1), id)

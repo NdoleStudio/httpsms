@@ -45,32 +45,70 @@ defineExpose({ checkout })
 
 <template>
   <VCard>
-    <VCardText>
+    <VCardText class="plan-selector d-flex flex-column ga-4">
       <VSelect
         :model-value="allowance"
         :items="allowances"
         label="Messages per month"
         variant="outlined"
+        hide-details
         :disabled="busy"
         @update:model-value="selectAllowance"
       />
-      <VBtnToggle
-        v-model="period"
-        aria-label="Billed"
-        mandatory
-        color="primary"
-        :disabled="busy"
+      <div>
+        <div class="d-flex justify-space-between text-medium-emphasis mb-2">
+          Billing period
+          <span aria-live="polite">{{ yearly ? '' : 'Monthly only' }}</span>
+        </div>
+        <VBtnToggle
+          v-model="period"
+          role="group"
+          aria-label="Billing period"
+          class="w-100"
+          mandatory
+          border
+          variant="text"
+          color="blue-lighten-2"
+          :disabled="busy"
+        >
+          <VBtn
+            value="monthly"
+            class="w-50"
+            :aria-pressed="period === 'monthly'"
+          >
+            Monthly
+          </VBtn>
+          <VBtn
+            value="yearly"
+            class="w-50"
+            :aria-pressed="period === 'yearly'"
+            :disabled="!yearly"
+          >
+            Yearly
+          </VBtn>
+        </VBtnToggle>
+      </div>
+      <p
+        v-if="selected"
+        class="d-flex align-baseline justify-space-between ma-0"
+        aria-live="polite"
+        aria-atomic="true"
       >
-        <VBtn value="monthly">Monthly</VBtn>
-        <VBtn value="yearly" :disabled="!yearly">Yearly</VBtn>
-      </VBtnToggle>
-      <p v-if="!yearly" class="text-medium-emphasis">Monthly only</p>
-      <p v-if="selected" class="text-title-large my-3" aria-live="polite">
-        {{ selected.name.split(' - ')[0] }}
-        ${{ selected.price }}/{{ period === 'yearly' ? 'year' : 'month' }}
+        <span class="text-title-medium"
+          >{{ selected.name.split(' - ')[0] }} plan</span
+        >
+        <span class="text-title-large">
+          ${{ selected.price
+          }}<span class="text-body-medium text-medium-emphasis"
+            >/{{ period === 'yearly' ? 'year' : 'month' }}</span
+          >
+        </span>
       </p>
       <VBtn
         color="primary"
+        class="text-black"
+        variant="flat"
+        size="large"
         :loading="busy"
         :disabled="!selected"
         @click="checkout"
@@ -80,3 +118,14 @@ defineExpose({ checkout })
     </VCardText>
   </VCard>
 </template>
+
+<style scoped>
+.plan-selector {
+  font-variant-numeric: tabular-nums;
+}
+
+.v-btn:focus-visible {
+  outline: 2px solid currentcolor;
+  outline-offset: -4px;
+}
+</style>
