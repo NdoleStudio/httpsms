@@ -83,6 +83,7 @@ type stripeFixture struct {
 	checkoutLines                                                       string
 	paidHistory                                                         []string
 	paidStart, paidEnd                                                  int64
+	prorationStart                                                      int64
 	checkouts, expirations, customers                                   int
 	keys                                                                []string
 }
@@ -210,8 +211,15 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 			}
 			assert.Equal(t, "paid", r.Form.Get("status"))
 			if f.paidStart > 0 {
-				_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"id":"in_original","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},
-					"lines":{"data":[{"amount":1000,"quantity":1,"pricing":{"price_details":{"price":"price_1"}},"period":{"start":%d,"end":%d}}]}}]}`, f.paidStart, f.paidEnd)
+				_, _ = fmt.Fprint(w, `{"object":"list","data":[`)
+				if f.prorationStart > 0 {
+					_, _ = fmt.Fprintf(w, `{"id":"in_change","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},
+						"lines":{"data":[{"amount":500,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},
+						"pricing":{"price_details":{"price":"price_3"}},"period":{"start":%d,"end":%d}}]}},`, f.prorationStart, f.paidEnd)
+				}
+				_, _ = fmt.Fprintf(w, `{"id":"in_original","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},
+					"lines":{"data":[{"amount":1000,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":false}},
+					"pricing":{"price_details":{"price":"price_1"}},"period":{"start":%d,"end":%d}}]}}]}`, f.paidStart, f.paidEnd)
 				return
 			}
 			if f.discountedHistory {
@@ -310,9 +318,9 @@ func TestStripeZeroCreditProration(t *testing.T) {
 			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true,"proration_details":{"credited_items":{"invoice":"in_old"}}}},"pricing":{"price_details":{"price":"price_1"}}},
 			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
 		]}}`), &invoice))
-	price, _, err := (&StripeService{}).paidItem(t.Context(), &invoice, "price_1")
+	paid, err := (&StripeService{}).paidItem(t.Context(), &invoice, "price_1")
 	require.NoError(t, err)
-	require.Equal(t, "price_3", price)
+	require.Equal(t, "price_3", paid.price)
 }
 
 func TestStripeClassicProration(t *testing.T) {
@@ -398,6 +406,32 @@ func TestStripeFailedIntervalChangeUsesPaidAnchorOnFirstDelivery(t *testing.T) {
 	require.NoError(t, f.event(t, "evt_recovered", "invoice.paid", "cus_1", false))
 	require.NoError(t, f.db.First(&state).Error)
 	require.Equal(t, 4, state.BillingAnchorDay)
+}
+
+func TestStripePaidProrationKeepsFullCycleAnchor(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		start, change time.Time
+		day           int
+	}{
+		{"mid-month", time.Date(2026, 1, 31, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 10, 0, 0, 0, 0, time.UTC), 31},
+		{"cross-month", time.Date(2025, 2, 28, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 30, 0, 0, 0, 0, time.UTC), 28},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStripeFixture(t)
+			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			require.NoError(t, err)
+			f.paidStart, f.prorationStart = tc.start.Unix(), tc.change.Unix()
+			f.paidEnd = time.Date(2026, 2, 28, 0, 0, 0, 0, time.UTC).Unix()
+			f.anchor = time.Date(2026, 2, 14, 0, 0, 0, 0, time.UTC).Unix()
+			f.session, f.price, f.invoice, f.subscription = "complete", "price_2", "open", "past_due"
+			require.NoError(t, f.event(t, "evt_failed", "invoice.payment_failed", "cus_1", false))
+			var state entities.StripeBilling
+			require.NoError(t, f.db.First(&state).Error)
+			require.Equal(t, tc.day, state.BillingAnchorDay)
+			require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+		})
+	}
 }
 
 func TestStripeOriginalAnchorSurvivesShortMonth(t *testing.T) {

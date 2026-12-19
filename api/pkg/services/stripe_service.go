@@ -499,33 +499,38 @@ func (s *StripeService) subscription(ctx context.Context, b *entities.StripeBill
 	return sub, nil
 }
 
+type paidSubscriptionItem struct {
+	price     string
+	end       int64
+	anchorDay int
+}
+
 // A paid previous invoice is not evidence for an upgrade. Proration invoices
 // can include both a credit for the old price and a charge for the new one.
-func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, preferredPrice string) (string, *stripe.Period, error) {
+func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, preferredPrice string) (paidSubscriptionItem, error) {
+	var paid paidSubscriptionItem
 	if invoice.Status != "paid" {
-		return "", nil, nil
+		return paid, nil
 	}
 	var lines []*stripe.InvoiceLineItem
 	if invoice.Lines != nil && !invoice.Lines.HasMore {
 		lines = invoice.Lines.Data
 	} else {
 		if invoice.ID == "" {
-			return "", nil, stacktrace.NewErrorf("missing invoice ID for Stripe line lookup")
+			return paid, stacktrace.NewErrorf("missing invoice ID for Stripe line lookup")
 		}
 		params := &stripe.InvoiceListLinesParams{Invoice: stripe.String(invoice.ID)}
 		for line, err := range s.client.V1Invoices.ListLines(ctx, params).All(ctx) {
 			if err != nil {
-				return "", nil, stripeFailure(err, "list paid invoice lines")
+				return paid, stripeFailure(err, "list paid invoice lines")
 			}
 			if line == nil || (line.Invoice != "" && line.Invoice != invoice.ID) {
-				return "", nil, stacktrace.NewErrorf("cannot verify Stripe invoice line")
+				return paid, stacktrace.NewErrorf("cannot verify Stripe invoice line")
 			}
 			lines = append(lines, line)
 		}
 	}
-	var price string
-	var period *stripe.Period
-	ambiguous := false
+	var ambiguous, charged bool
 	for _, line := range lines {
 		if line == nil || line.Livemode || line.Amount < 0 || line.Subtotal < 0 || line.Quantity != 1 || line.Pricing == nil || line.Pricing.PriceDetails == nil {
 			continue
@@ -541,51 +546,65 @@ func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, p
 		if p == nil || p.Livemode || p.ID == "" {
 			continue
 		}
+		if line.Parent != nil && !line.Parent.SubscriptionItemDetails.Proration && line.Period != nil && line.Period.Start > 0 && line.Period.End > line.Period.Start {
+			paid.anchorDay = paidAnchorDay(line.Period)
+		}
+		if charged {
+			continue
+		}
 		// Classic prorations can omit credit metadata. For historical invoices
 		// the tie-breaker is the last confirmed tier, not an unpaid upgrade.
 		charge := line.Amount > 0 || line.Subtotal > 0
-		if !charge && price != "" && p.ID != price {
+		if !charge && paid.price != "" && p.ID != paid.price {
 			ambiguous = true
 			if p.ID != preferredPrice {
 				continue
 			}
 		}
-		price, period = p.ID, line.Period
-		if charge {
-			return price, period, nil
+		paid.price, paid.end, charged = p.ID, 0, charge
+		if line.Period != nil {
+			paid.end = line.Period.End
 		}
 	}
-	if ambiguous && price != preferredPrice {
+	if !charged && ambiguous && paid.price != preferredPrice {
 		if preferredPrice == "" {
 			// On first delivery, keep looking for an earlier proven tier rather
 			// than inferring an upgrade from an indistinguishable credit.
-			return "", nil, nil
+			return paidSubscriptionItem{}, nil
 		}
-		return "", nil, stacktrace.NewErrorf("cannot distinguish discounted Stripe subscription charges")
+		return paidSubscriptionItem{}, stacktrace.NewErrorf("cannot distinguish discounted Stripe subscription charges")
 	}
-	return price, period, nil
+	return paid, nil
 }
 
-// Stripe lists invoices newest first. Stop at the first paid plan, even when
-// an older invoice matches today's (possibly unpaid) upgrade.
-func (s *StripeService) lastPaidItem(ctx context.Context, b *entities.StripeBilling, knownPrice string) (string, *stripe.Period, error) {
+// The newest paid tier may be a proration. Only a full recurring line can
+// establish a missing usage anchor, independently of the selected tier.
+func (s *StripeService) lastPaidItem(ctx context.Context, b *entities.StripeBilling, knownPrice string) (paidSubscriptionItem, error) {
+	var latest paidSubscriptionItem
 	params := &stripe.InvoiceListParams{Customer: stripe.String(b.CustomerID), Subscription: stripe.String(b.SubscriptionID), Status: stripe.String("paid")}
 	for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
 		if err != nil {
-			return "", nil, stripeFailure(err, "list paid subscription invoices")
+			return paidSubscriptionItem{}, stripeFailure(err, "list paid subscription invoices")
 		}
 		if !stripeInvoiceOwned(invoice, b) {
-			return "", nil, stacktrace.NewErrorf("cannot verify paid subscription history")
+			return paidSubscriptionItem{}, stacktrace.NewErrorf("cannot verify paid subscription history")
 		}
-		price, period, err := s.paidItem(ctx, invoice, knownPrice)
+		item, err := s.paidItem(ctx, invoice, knownPrice)
 		if err != nil {
-			return "", nil, stacktrace.Propagatef(err, "cannot read paid invoice history")
+			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read paid invoice history")
 		}
-		if price != "" {
-			return price, period, nil
+		if latest.price == "" {
+			latest = item
+		}
+		if latest.price != "" {
+			knownPrice = "" // Older ambiguous tiers cannot override the newest paid one.
+		}
+		if latest.price != "" && (b.BillingAnchorDay != 0 || item.anchorDay != 0) {
+			latest.anchorDay = item.anchorDay
+			break
 		}
 	}
-	return "", nil, nil
+	return latest, nil
 }
 
 func paidAnchorDay(period *stripe.Period) int {
@@ -674,31 +693,31 @@ func (s *StripeService) applySubscription(ctx context.Context, user *entities.Us
 	}
 	var paidPrice string
 	if sub.Status == "active" {
-		price, _, err := s.paidItem(ctx, sub.LatestInvoice, item.Price.ID)
+		paid, err := s.paidItem(ctx, sub.LatestInvoice, item.Price.ID)
 		if err != nil {
 			return stacktrace.Propagatef(err, "cannot read latest subscription invoice")
 		}
-		paidPrice = price
+		paidPrice = paid.price
 	}
 	periodEnd := item.CurrentPeriodEnd
 	if sub.Status == "past_due" || (sub.Status == "active" && paidPrice != item.Price.ID) {
-		price, period, err := s.lastPaidItem(ctx, b, s.prices[user.SubscriptionName])
+		paid, err := s.lastPaidItem(ctx, b, s.prices[user.SubscriptionName])
 		if err != nil {
 			return stacktrace.Propagatef(err, "cannot reconcile last paid subscription price")
 		}
-		if price != "" {
-			plan = s.plan(price)
+		if paid.price != "" {
+			plan = s.plan(paid.price)
 			if plan == "" {
 				return stacktrace.NewErrorf("unknown last paid subscription price")
 			}
-			if period != nil && period.End > 0 {
-				periodEnd = period.End
-				if b.BillingAnchorDay == 0 {
-					b.BillingAnchorDay = paidAnchorDay(period)
-				}
+			if paid.end > 0 {
+				periodEnd = paid.end
+			}
+			if b.BillingAnchorDay == 0 {
+				b.BillingAnchorDay = paid.anchorDay
 			}
 		}
-		paidPrice = price
+		paidPrice = paid.price
 	}
 	if sub.Status != "incomplete" && paidPrice != "" {
 		if periodEnd <= 0 {
