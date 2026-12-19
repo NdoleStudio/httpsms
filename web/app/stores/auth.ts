@@ -16,6 +16,9 @@ export const useAuthStore = defineStore('auth', () => {
   const { apiFetch } = useApi()
   let sessionVersion = 0
   let userRequest = 0
+  let lastLoaded = 0
+  let profileVersion = 0
+  let keyVersion = 0
 
   function clearCredentials() {
     sessionVersion++
@@ -57,13 +60,23 @@ export const useAuthStore = defineStore('auth', () => {
   async function loadUser(signal?: AbortSignal) {
     const session = sessionVersion
     const request = ++userRequest
+    const profile = profileVersion
+    const key = keyVersion
     const response = await apiFetch<{ data: EntitiesUser }>('/v1/users/me', {
       signal,
     })
     if (signal?.aborted) return
-    if (session !== sessionVersion || request !== userRequest) return
-    setApiKey(response.data.api_key)
-    user.value = response.data
+    if (session !== sessionVersion || request < lastLoaded) return
+    lastLoaded = request
+    // A concurrent mutation owns only its fields, not the subscription snapshot.
+    const account = { ...response.data }
+    if (user.value && profile !== profileVersion) {
+      account.timezone = user.value.timezone
+      account.active_phone_id = user.value.active_phone_id
+    }
+    if (user.value && key !== keyVersion) account.api_key = user.value.api_key
+    setApiKey(account.api_key)
+    user.value = account
   }
 
   async function updateUser(payload: { owner?: string; timezone?: string }) {
@@ -85,9 +98,14 @@ export const useAuthStore = defineStore('auth', () => {
     })
 
     if (session !== sessionVersion) return
-    userRequest++
-    setApiKey(response.data.api_key)
-    user.value = response.data
+    profileVersion++
+    if (user.value) {
+      user.value.timezone = response.data.timezone
+      user.value.active_phone_id = response.data.active_phone_id
+    } else {
+      setApiKey(response.data.api_key)
+      user.value = response.data
+    }
   }
 
   async function deleteUserAccount(): Promise<string> {
@@ -106,8 +124,9 @@ export const useAuthStore = defineStore('auth', () => {
       },
     )
     if (session === sessionVersion) {
-      userRequest++
-      user.value = response.data
+      keyVersion++
+      if (user.value) user.value.api_key = response.data.api_key
+      else user.value = response.data
       setApiKey(response.data.api_key)
     }
     return response.data
