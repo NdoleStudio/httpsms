@@ -72,7 +72,7 @@ function setupStore() {
   }
 }
 
-test('an aborted account refresh cannot overwrite a newer user or API key', async () => {
+void test('an aborted account refresh cannot overwrite a newer user or API key', async () => {
   const { store, calls, signals, respondWith } = setupStore()
   const stale = deferred<UserResponse>()
   const request = new AbortController()

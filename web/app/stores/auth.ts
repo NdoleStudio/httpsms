@@ -58,7 +58,8 @@ export const useAuthStore = defineStore('auth', () => {
     const response = await apiFetch<{ data: EntitiesUser }>('/v1/users/me', {
       signal,
     })
-    if (signal?.aborted || session !== sessionVersion) return
+    if (signal?.aborted) return
+    if (session !== sessionVersion) return
     setApiKey(response.data.api_key)
     user.value = response.data
   }

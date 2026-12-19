@@ -123,7 +123,7 @@ function mountBilling(
     user?: { subscription_name: string; subscription_id: string | null }
     stripe?: typeof enabled
     query?: string
-    loadUser?: (signal: AbortSignal) => Promise<void>
+    accountReady?: Promise<void>
     getStatus?: () => Promise<typeof enabled>
     checkout?: () => Promise<string>
   } = {},
@@ -145,6 +145,7 @@ function mountBilling(
     portal: 0,
     invoices: 0,
     loadUser: 0,
+    accountSignal: undefined as AbortSignal | undefined,
     status: 0,
     usage: 0,
     history: 0,
@@ -164,7 +165,8 @@ function mountBilling(
     authStateChanged: true,
     loadUser: (signal: AbortSignal) => {
       calls.loadUser++
-      return options.loadUser?.(signal) ?? Promise.resolve()
+      calls.accountSignal = signal
+      return options.accountReady ?? Promise.resolve()
     },
   })
   let cancellationResponse: Partial<typeof authStore.user> = {}
@@ -472,7 +474,9 @@ void test('a former Stripe customer can retrieve invoices and buy again', async 
     user: free,
     stripe: { ...portal, checkout: true },
   })
-  t.after(() => app.unmount())
+  t.after(() => {
+    app.unmount()
+  })
   await setImmediate()
   assert.equal(buttons(root, 'Manage billing').length, 1)
   assert.equal(buttons(root, 'Continue to Stripe').length, 1)
@@ -487,7 +491,9 @@ void test('portal return polls paid accounts for delayed changes without claimin
     stripe: portal,
     query: 'portal',
   })
-  t.after(() => app.unmount())
+  t.after(() => {
+    app.unmount()
+  })
   await setImmediate()
   assert.doesNotMatch(text(root), /pending/i)
   authStore.loadUser = () => {
@@ -512,19 +518,13 @@ void test('portal return polls paid accounts for delayed changes without claimin
 
 void test('billing requests wait for account creation and stop on unmount', async () => {
   const account = Promise.withResolvers<undefined>()
-  let signal: AbortSignal | undefined
-  const { app, calls } = mountBilling({
-    loadUser: (request) => {
-      signal = request
-      return account.promise
-    },
-  })
+  const { app, calls } = mountBilling({ accountReady: account.promise })
   await setImmediate()
   assert.equal(calls.status + calls.usage + calls.history, 0)
   app.unmount()
   account.resolve(undefined)
   await setImmediate()
-  assert.equal(signal?.aborted, true)
+  assert.equal(calls.accountSignal?.aborted, true)
   assert.equal(calls.status + calls.usage + calls.history, 0)
 })
 
@@ -777,7 +777,9 @@ void test('a late provider result cannot restore Lemon checkout after the subscr
   const { app, root, authStore, billingStore } = mountBilling({
     getStatus: () => old.promise,
   })
-  t.after(() => app.unmount())
+  t.after(() => {
+    app.unmount()
+  })
   await setImmediate()
   billingStore.getStripeBilling = () => Promise.resolve(enabled)
   authStore.user = { ...authStore.user, ...free }

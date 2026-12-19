@@ -396,8 +396,22 @@ async function pollBilling(
   returnFrom: StripeReturn | undefined,
   retries: number,
 ) {
-  if (await loadAccount(signal))
-    await refreshProvider(signal, returnFrom, retries)
+  try {
+    if (await loadAccount(signal)) {
+      await refreshProvider(signal, returnFrom, retries)
+    }
+  } catch (error) {
+    if (signal.aborted) return
+    resetProvider()
+    statusFailed.value = true
+    notificationsStore.addNotification({
+      message: getApiErrorMessage(
+        error,
+        'Could not refresh your billing details.',
+      ),
+      type: 'error',
+    })
+  }
 }
 
 async function loadSubscriptionInvoices(signal: AbortSignal) {
