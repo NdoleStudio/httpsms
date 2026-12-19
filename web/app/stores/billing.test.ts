@@ -6,7 +6,7 @@ import { useBillingStore } from './billing'
 
 function setupStore(
   apiFetch: (
-    ...args: [
+    ..._args: [
       string,
       { method?: string; body?: unknown; signal?: AbortSignal }?,
     ]
@@ -45,6 +45,29 @@ void test('disabled Stripe can still report a reserved account', async () => {
   const data = { enabled: false, portal: false, pending: true }
   const store = setupStore(() => Promise.resolve({ data }))
   assert.deepEqual(await store.getStripeBilling(), data)
+})
+
+void test('Lemon portal redirects must use a trusted HTTPS destination', async () => {
+  const portal = 'https://httpsms.lemonsqueezy.com/billing?signature=test'
+  const store = setupStore(() => Promise.resolve({ data: portal }))
+  assert.equal(await store.getSubscriptionUpdateLink(), portal)
+  for (const data of [
+    'http://httpsms.lemonsqueezy.com/',
+    'https://notlemonsqueezy.com/',
+  ]) {
+    const invalid = setupStore(() => Promise.resolve({ data }))
+    await assert.rejects(() => invalid.getSubscriptionUpdateLink())
+  }
+})
+
+void test('aborted usage requests stop quietly while active failures propagate', async () => {
+  const failure = new Error('offline')
+  const store = setupStore(() => Promise.reject(failure))
+  const signal = AbortSignal.abort()
+  for (const load of [store.loadBillingUsage, store.loadBillingUsageHistory]) {
+    await assert.doesNotReject(() => load(signal))
+    await assert.rejects(() => load(), failure)
+  }
 })
 
 void test('invalid billing responses never enable legacy checkout or redirect', async () => {

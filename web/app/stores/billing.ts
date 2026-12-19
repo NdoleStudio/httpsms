@@ -16,7 +16,7 @@ import type {
   ResponsesUserSubscriptionPaymentsResponse,
 } from '~~/shared/types/api'
 
-interface StripeBilling {
+export interface StripeBilling {
   enabled: boolean
   portal: boolean
   pending: boolean
@@ -36,19 +36,27 @@ export const useBillingStore = defineStore('billing', () => {
   const notificationsStore = useNotificationsStore()
 
   async function loadBillingUsage(signal?: AbortSignal) {
-    const response = await apiFetch<{ data: EntitiesBillingUsage }>(
-      '/v1/billing/usage',
-      { signal },
-    )
-    if (!signal?.aborted) billingUsage.value = response.data
+    try {
+      const response = await apiFetch<{ data: EntitiesBillingUsage }>(
+        '/v1/billing/usage',
+        { signal },
+      )
+      if (!signal?.aborted) billingUsage.value = response.data
+    } catch (error) {
+      if (!signal?.aborted) throw error
+    }
   }
 
   async function loadBillingUsageHistory(signal?: AbortSignal) {
-    const response = await apiFetch<{ data: EntitiesBillingUsage[] }>(
-      '/v1/billing/usage-history',
-      { signal },
-    )
-    if (!signal?.aborted) billingUsageHistory.value = response.data
+    try {
+      const response = await apiFetch<{ data: EntitiesBillingUsage[] }>(
+        '/v1/billing/usage-history',
+        { signal },
+      )
+      if (!signal?.aborted) billingUsageHistory.value = response.data
+    } catch (error) {
+      if (!signal?.aborted) throw error
+    }
   }
 
   async function getStripeBilling(
@@ -89,7 +97,17 @@ export const useBillingStore = defineStore('billing', () => {
     const response = await apiFetch<{ data: string }>(
       '/v1/users/subscription-update-url',
     )
-    return response.data
+    const url = new URL(response.data)
+    if (
+      url.protocol !== 'https:' ||
+      !(
+        url.host === 'lemonsqueezy.com' ||
+        url.host.endsWith('.lemonsqueezy.com')
+      )
+    ) {
+      throw new Error('Invalid Lemon Squeezy portal URL')
+    }
+    return url.href
   }
 
   async function cancelSubscription(): Promise<void> {

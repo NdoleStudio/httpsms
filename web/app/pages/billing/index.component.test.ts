@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { mock, test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
@@ -30,18 +30,18 @@ function compile(id: string, source: string) {
 
 const page = compile(
   'billing',
-  readFileSync(new URL('./index.vue', import.meta.url), 'utf8'),
+  await readFile(new URL('./index.vue', import.meta.url), 'utf8'),
 )
 const selector = compile(
   'selector',
-  readFileSync(
+  await readFile(
     new URL('../../components/StripePlanSelector.vue', import.meta.url),
     'utf8',
   ),
 )
 const banner = compile(
   'banner',
-  readFileSync(
+  await readFile(
     new URL('../../components/BlackFridayBanner.vue', import.meta.url),
     'utf8',
   ),
@@ -134,7 +134,12 @@ function mountBilling(
   })
   const notifications: { message: string; type: string }[] = []
   const checkoutCalls: string[] = []
-  const location = { href: '' }
+  const location = {
+    href: '',
+    assign(url: string) {
+      this.href = url
+    },
+  }
   const calls = { portal: 0, invoices: 0, loadUser: 0, status: 0 }
   const authStore = vue.reactive({
     user: {
@@ -323,11 +328,11 @@ function buttons(root: RenderNode, label: string) {
   )
 }
 
-async function click(button: RenderNode | undefined) {
+function click(button: RenderNode | undefined) {
   assert.ok(button, 'Expected a rendered button')
   const handler = button.props.onClick
-  assert.equal(typeof handler, 'function')
-  if (typeof handler === 'function') return handler()
+  assert.ok(typeof handler === 'function')
+  return Promise.resolve(handler())
 }
 
 async function choose(

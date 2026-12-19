@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from '#imports'
+import type { StripeBilling } from '~/stores/billing'
 import {
   mdiAlert,
   mdiArrowLeft,
@@ -193,7 +194,6 @@ const subscriptionIsCancelled = computed(
   () => billingAccount.value?.subscription_status === 'cancelled',
 )
 
-type StripeBilling = Awaited<ReturnType<typeof billingStore.getStripeBilling>>
 const stripe = ref<StripeBilling | null>(null)
 const selector = ref<{ checkout: () => void } | null>(null)
 const submitting = ref(false)
@@ -352,10 +352,9 @@ async function refreshBilling(
         status.enabled &&
         (!status.portal || isOnFreePlan.value))
     if (status.enabled && awaitingPayment.value && retries > 0) {
-      poll = setTimeout(
-        () => refreshBilling(signal, success, retries - 1),
-        2000,
-      )
+      poll = setTimeout(() => {
+        void refreshBilling(signal, success, retries - 1)
+      }, 2000)
     }
   } else {
     stripe.value = null
@@ -369,6 +368,13 @@ async function loadSubscriptionInvoices(signal: AbortSignal) {
   try {
     const result = await billingStore.indexSubscriptionPayments()
     if (!signal.aborted && legacySubscription.value) payments.value = result
+  } catch (error) {
+    if (!signal.aborted) {
+      notificationsStore.addNotification({
+        message: getApiErrorMessage(error, 'Could not load your invoices.'),
+        type: 'error',
+      })
+    }
   } finally {
     if (!signal.aborted) loadingSubscriptionPayments.value = false
   }
@@ -385,7 +391,7 @@ async function openStripe(planId?: string) {
       ? await billingStore.startStripeCheckout(planId)
       : await billingStore.openStripePortal()
     if (signal.aborted) return
-    if (allowed.value) window.location.href = url
+    if (allowed.value) window.location.assign(url)
     else submitting.value = false
   } catch (error) {
     if (signal.aborted) return
@@ -399,11 +405,17 @@ async function openStripe(planId?: string) {
 
 async function updateDetails() {
   if (!legacySubscription.value) return
+  const subscription = billingAccount.value?.subscription_id
   const { signal } = session
   loading.value = true
   try {
     const url = await billingStore.getSubscriptionUpdateLink()
-    if (!signal.aborted && legacySubscription.value) window.location.href = url
+    if (signal.aborted) return
+    if (subscription === billingAccount.value?.subscription_id) {
+      window.location.assign(url)
+    } else {
+      loading.value = false
+    }
   } catch (error: unknown) {
     if (signal.aborted) return
     notificationsStore.addNotification({
