@@ -498,10 +498,12 @@ func (s *StripeService) subscription(ctx context.Context, b *entities.StripeBill
 
 // A paid previous invoice is not evidence for an upgrade. Proration invoices
 // can include both a credit for the old price and a charge for the new one.
-func stripePaidItem(invoice *stripe.Invoice) (string, int64) {
+func stripePaidItem(invoice *stripe.Invoice, currentPrice string) (string, int64) {
 	if invoice.Status != "paid" || invoice.Lines == nil {
 		return "", 0
 	}
+	var price string
+	var end int64
 	for _, line := range invoice.Lines.Data {
 		if line == nil || line.Livemode || line.Amount < 0 || line.Quantity != 1 || line.Pricing == nil || line.Pricing.PriceDetails == nil {
 			continue
@@ -513,19 +515,29 @@ func stripePaidItem(invoice *stripe.Invoice) (string, int64) {
 				continue
 			}
 		}
-		if p := line.Pricing.PriceDetails.Price; p != nil && !p.Livemode && p.ID != "" {
-			if line.Period != nil {
-				return p.ID, line.Period.End
-			}
-			return p.ID, 0
+		p := line.Pricing.PriceDetails.Price
+		if p == nil || p.Livemode || p.ID == "" {
+			continue
+		}
+		// Classic billing can omit credit metadata. Prefer a positive charge;
+		// for fully discounted lines use the subscription price as a tie-breaker.
+		if line.Amount == 0 && price != "" && p.ID != currentPrice {
+			continue
+		}
+		price, end = p.ID, 0
+		if line.Period != nil {
+			end = line.Period.End
+		}
+		if line.Amount > 0 {
+			break
 		}
 	}
-	return "", 0
+	return price, end
 }
 
 // Stripe lists invoices newest first. Stop at the first paid plan, even when
 // an older invoice matches today's (possibly unpaid) upgrade.
-func (s *StripeService) lastPaidItem(ctx context.Context, b *entities.StripeBilling) (string, int64, error) {
+func (s *StripeService) lastPaidItem(ctx context.Context, b *entities.StripeBilling, currentPrice string) (string, int64, error) {
 	params := &stripe.InvoiceListParams{Customer: stripe.String(b.CustomerID), Subscription: stripe.String(b.SubscriptionID), Status: stripe.String("paid")}
 	for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
 		if err != nil {
@@ -534,7 +546,7 @@ func (s *StripeService) lastPaidItem(ctx context.Context, b *entities.StripeBill
 		if !stripeInvoiceOwned(invoice, b) {
 			return "", 0, stacktrace.NewErrorf("cannot verify paid subscription history")
 		}
-		if price, end := stripePaidItem(invoice); price != "" {
+		if price, end := stripePaidItem(invoice, currentPrice); price != "" {
 			return price, end, nil
 		}
 	}
@@ -610,10 +622,10 @@ func (s *StripeService) applySubscription(ctx context.Context, user *entities.Us
 	default:
 		return stacktrace.NewErrorf("unsupported sandbox subscription status [%s]", status)
 	}
-	paidPrice, _ := stripePaidItem(sub.LatestInvoice)
+	paidPrice, _ := stripePaidItem(sub.LatestInvoice, item.Price.ID)
 	periodEnd := item.CurrentPeriodEnd
 	if sub.Status == "past_due" || (sub.Status == "active" && paidPrice != item.Price.ID) {
-		price, end, err := s.lastPaidItem(ctx, b)
+		price, end, err := s.lastPaidItem(ctx, b, item.Price.ID)
 		if err != nil {
 			return stacktrace.Propagatef(err, "cannot reconcile last paid subscription price")
 		}

@@ -278,8 +278,27 @@ func TestStripeZeroCreditProration(t *testing.T) {
 			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true,"proration_details":{"credited_items":{"invoice":"in_old"}}}},"pricing":{"price_details":{"price":"price_1"}}},
 			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
 		]}}`), &invoice))
-	price, _ := stripePaidItem(&invoice)
+	price, _ := stripePaidItem(&invoice, "price_1")
 	require.Equal(t, "price_3", price)
+}
+
+func TestStripeClassicProration(t *testing.T) {
+	for _, amount := range []int{0, 500} {
+		t.Run(fmt.Sprint(amount), func(t *testing.T) {
+			f := newStripeFixture(t)
+			var sub stripe.Subscription
+			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{
+				"id":"sub_1","status":"active","items":{"data":[{"price":{"id":"price_3"},"current_period_end":2000000000}]},
+				"latest_invoice":{"status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+					{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_1"}}},
+					{"amount":%d,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
+				]}}}`, amount)), &sub))
+			user := entities.User{SubscriptionName: entities.SubscriptionNameProMonthly}
+			billing := entities.StripeBilling{SubscriptionID: "sub_1", CustomerID: "cus_1"}
+			require.NoError(t, f.applySubscription(t.Context(), &user, &billing, &sub))
+			require.Equal(t, entities.SubscriptionNameUltraMonthly, user.SubscriptionName)
+		})
+	}
 }
 
 func TestStripeEarlierDraftBlocksSettlement(t *testing.T) {

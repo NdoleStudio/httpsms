@@ -1,6 +1,7 @@
 package entities
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -129,11 +130,15 @@ func (user User) Location() *time.Location {
 }
 
 // GetBillingAnchorDay returns the day-of-month that anchors this user's billing cycle.
-// For paid users with an active subscription, it uses the renewal date.
-// For free users or when SubscriptionRenewsAt is nil, it falls back to the account creation date.
+// Scheduled Stripe cancellations keep the paid period's anchor until expiration.
 func (user User) GetBillingAnchorDay() int {
-	if user.SubscriptionRenewsAt != nil && !user.IsOnFreePlan() {
-		return user.SubscriptionRenewsAt.Day()
+	if !user.IsOnFreePlan() {
+		if user.SubscriptionRenewsAt != nil {
+			return user.SubscriptionRenewsAt.Day()
+		}
+		if user.SubscriptionEndsAt != nil && user.SubscriptionID != nil && strings.HasPrefix(*user.SubscriptionID, "sub_") {
+			return user.SubscriptionEndsAt.Day()
+		}
 	}
 	return user.CreatedAt.Day()
 }
