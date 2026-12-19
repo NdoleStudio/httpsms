@@ -51,6 +51,7 @@ func (repository *gormBillingUsageRepository) RegisterSentMessage(ctx context.Co
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
+	timestamp = timestamp.UTC().Truncate(time.Second)
 	return crdbgorm.ExecuteTx(
 		ctx, repository.db, nil,
 		func(tx *gorm.DB) error {
@@ -78,6 +79,7 @@ func (repository *gormBillingUsageRepository) RegisterReceivedMessage(ctx contex
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
+	timestamp = timestamp.UTC().Truncate(time.Second)
 	return crdbgorm.ExecuteTx(
 		ctx, repository.db, nil,
 		func(tx *gorm.DB) error {
@@ -105,7 +107,7 @@ func (repository *gormBillingUsageRepository) GetCurrent(ctx context.Context, us
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	timestamp := time.Now().UTC()
+	timestamp := time.Now().UTC().Truncate(time.Second)
 
 	var usage entities.BillingUsage
 	err := crdbgorm.ExecuteTx(
@@ -144,7 +146,7 @@ func (repository *gormBillingUsageRepository) GetHistory(ctx context.Context, us
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	timestamp := time.Now().UTC()
+	timestamp := time.Now().UTC().Truncate(time.Second)
 	usages := new([]entities.BillingUsage)
 
 	err := repository.db.WithContext(ctx).
@@ -170,7 +172,37 @@ func (repository *gormBillingUsageRepository) createBillingUsageForUser(ctx cont
 		return nil, stacktrace.Propagatef(err, "cannot load user [%s] to compute billing cycle", userID)
 	}
 
+	// A changed renewal day can put the new monthly window across an existing
+	// one. Look both ways because delayed messages can create older windows.
+	var nearby []entities.BillingUsage
+	if err := tx.WithContext(ctx).Select("start_timestamp", "end_timestamp").
+		Where("user_id = ?", userID).
+		Where("end_timestamp >= ?", timestamp.AddDate(0, 0, -31)).
+		Where("start_timestamp <= ?", timestamp.AddDate(0, 0, 31)).
+		Order("end_timestamp DESC").Find(&nearby).Error; err != nil {
+		return nil, stacktrace.Propagatef(err, "cannot load adjacent billing cycles for user [%s]", userID)
+	}
+
 	start, end := computeBillingCycle(timestamp, user.GetBillingAnchorDay())
+	for _, row := range nearby {
+		if row.EndTimestamp.Before(start) || row.StartTimestamp.After(end) {
+			continue
+		}
+		// At most one of two consecutive monthly boundaries is clamped.
+		anchor := max(row.StartTimestamp.UTC().Day(), row.EndTimestamp.UTC().Add(time.Second).Day())
+		start, end = computeBillingCycle(timestamp, anchor)
+		break
+	}
+
+	// A late event may fall in a gap between two different historical anchors.
+	for _, row := range nearby {
+		if row.EndTimestamp.Before(timestamp) && !row.EndTimestamp.Before(start) {
+			start = row.EndTimestamp.UTC().Add(time.Second)
+		}
+		if row.StartTimestamp.After(timestamp) && !row.StartTimestamp.After(end) {
+			end = row.StartTimestamp.UTC().Add(-time.Second)
+		}
+	}
 
 	return &entities.BillingUsage{
 		ID:               uuid.New(),
@@ -191,7 +223,7 @@ func computeBillingCycle(now time.Time, anchorDay int) (start, end time.Time) {
 	if now.Day() >= clampedDay {
 		start = time.Date(now.Year(), now.Month(), clampedDay, 0, 0, 0, 0, time.UTC)
 	} else {
-		prev := now.AddDate(0, -1, 0)
+		prev := time.Date(now.Year(), now.Month(), 0, 0, 0, 0, 0, time.UTC)
 		prevClamped := min(anchorDay, daysInMonth(prev.Year(), prev.Month()))
 		start = time.Date(prev.Year(), prev.Month(), prevClamped, 0, 0, 0, 0, time.UTC)
 	}

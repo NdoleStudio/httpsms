@@ -4,8 +4,97 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestBillingUsageAnchorChange(t *testing.T) {
+	date := func(month time.Month, day int) time.Time {
+		return time.Date(2026, month, day, 0, 0, 0, 0, time.UTC)
+	}
+	oldRenewal, newRenewal := date(time.December, 31), date(time.December, 15)
+	for _, tc := range []struct {
+		name       string
+		createdDay int
+		before     *time.Time
+		after      *time.Time
+	}{
+		{"purchase", 31, nil, &newRenewal},
+		{"interval change", 4, &oldRenewal, &newRenewal},
+		{"scheduled cancellation", 4, &oldRenewal, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := gorm.Open(gormlite.Open(":memory:"))
+			require.NoError(t, err)
+			pool, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+			require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.BillingUsage{}))
+			logger := &messageThreadTestLogger{}
+			repo := NewGormBillingUsageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+			user := entities.User{
+				ID:                   "owner",
+				CreatedAt:            time.Date(2025, time.December, tc.createdDay, 0, 0, 0, 0, time.UTC),
+				SubscriptionName:     entities.SubscriptionNameProMonthly,
+				SubscriptionRenewsAt: tc.before,
+			}
+			if tc.before == nil {
+				user.SubscriptionName = entities.SubscriptionNameFree
+			} else if tc.after == nil {
+				user.SubscriptionName = entities.SubscriptionNameProYearly
+			}
+			require.NoError(t, db.Create(&user).Error)
+			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.January, 31), user.ID))
+
+			user.SubscriptionName, user.SubscriptionRenewsAt = entities.SubscriptionNameProYearly, tc.after
+			if tc.after == nil {
+				user.SubscriptionEndsAt = &oldRenewal
+			}
+			require.NoError(t, db.Save(&user).Error)
+			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.February, 28), user.ID))
+			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.February, 24), user.ID))
+			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.March, 31).Add(-time.Millisecond), user.ID))
+			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.March, 31), user.ID))
+			// An out-of-order event can also create the window before the first stored one.
+			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.January, 20), user.ID))
+
+			// After inactivity the new anchor fits. A delayed message in the gap
+			// must not extend either of its neighboring windows.
+			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.May, 20), user.ID))
+			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.May, 2), user.ID))
+			anchor := tc.createdDay
+			if tc.after != nil {
+				anchor = 15
+			}
+
+			var rows []entities.BillingUsage
+			require.NoError(t, db.Order("start_timestamp").Find(&rows).Error)
+			expected := []struct {
+				start, next    time.Time
+				sent, received uint
+			}{
+				{time.Date(2025, time.December, 31, 0, 0, 0, 0, time.UTC), date(time.January, 31), 0, 1},
+				{date(time.January, 31), date(time.February, 28), 1, 1},
+				{date(time.February, 28), date(time.March, 31), 1, 1},
+				{date(time.March, 31), date(time.April, 30), 1, 0},
+				{date(time.April, 30), date(time.May, anchor), 0, 1},
+				{date(time.May, anchor), date(time.June, anchor), 1, 0},
+			}
+			require.Len(t, rows, len(expected))
+			for i, row := range rows {
+				assert.Equal(t, expected[i].start, row.StartTimestamp)
+				assert.Equal(t, expected[i].next.Add(-time.Second), row.EndTimestamp)
+				assert.Equal(t, expected[i].sent, row.SentMessages)
+				assert.Equal(t, expected[i].received, row.ReceivedMessages)
+			}
+		})
+	}
+}
 
 func TestComputeBillingCycle(t *testing.T) {
 	tests := []struct {
@@ -49,6 +138,13 @@ func TestComputeBillingCycle(t *testing.T) {
 			anchorDay: 31,
 			wantStart: time.Date(2026, 1, 31, 0, 0, 0, 0, time.UTC),
 			wantEnd:   time.Date(2026, 2, 27, 23, 59, 59, 0, time.UTC),
+		},
+		{
+			name:      "day 31 before the March anchor follows a short month",
+			now:       time.Date(2026, 3, 30, 10, 0, 0, 0, time.UTC),
+			anchorDay: 31,
+			wantStart: time.Date(2026, 2, 28, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2026, 3, 30, 23, 59, 59, 0, time.UTC),
 		},
 		{
 			name:      "anchor day 31 in March (not clamped)",
