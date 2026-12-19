@@ -82,6 +82,7 @@ type stripeFixture struct {
 	anchor                                                              int64
 	checkoutLines                                                       string
 	paidHistory                                                         []string
+	paidStart, paidEnd                                                  int64
 	checkouts, expirations, customers                                   int
 	keys                                                                []string
 }
@@ -208,6 +209,11 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 				return
 			}
 			assert.Equal(t, "paid", r.Form.Get("status"))
+			if f.paidStart > 0 {
+				_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"id":"in_original","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},
+					"lines":{"data":[{"amount":1000,"quantity":1,"pricing":{"price_details":{"price":"price_1"}},"period":{"start":%d,"end":%d}}]}}]}`, f.paidStart, f.paidEnd)
+				return
+			}
 			if f.discountedHistory {
 				_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"id":"in_past0","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
 					{"amount":0,"quantity":1,"pricing":{"price_details":{"price":"price_1"}}},
@@ -373,6 +379,25 @@ func TestStripeAmbiguousHistoricalDiscount(t *testing.T) {
 	f.price, f.subscription, f.invoice, f.discountedHistory = "price_5", "past_due", "open", true
 	require.NoError(t, f.event(t, "evt_failed", "invoice.payment_failed", "cus_1", false))
 	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+}
+
+func TestStripeFailedIntervalChangeUsesPaidAnchorOnFirstDelivery(t *testing.T) {
+	f := newStripeFixture(t)
+	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.paidStart = time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC).Unix()
+	f.paidEnd = time.Date(2026, time.February, 28, 0, 0, 0, 0, time.UTC).Unix()
+	f.anchor = time.Date(2026, time.February, 4, 0, 0, 0, 0, time.UTC).Unix()
+	f.session, f.price, f.invoice, f.subscription = "complete", "price_2", "open", "past_due"
+	require.NoError(t, f.event(t, "evt_failed", "invoice.payment_failed", "cus_1", false))
+	var state entities.StripeBilling
+	require.NoError(t, f.db.First(&state).Error)
+	require.Equal(t, 31, state.BillingAnchorDay)
+	require.Equal(t, f.paidEnd, f.user(t).SubscriptionRenewsAt.Unix())
+	f.invoice, f.invoicePrice, f.subscription = "paid", "price_2", "active"
+	require.NoError(t, f.event(t, "evt_recovered", "invoice.paid", "cus_1", false))
+	require.NoError(t, f.db.First(&state).Error)
+	require.Equal(t, 4, state.BillingAnchorDay)
 }
 
 func TestStripeOriginalAnchorSurvivesShortMonth(t *testing.T) {
