@@ -73,12 +73,12 @@ type stripeFixture struct {
 	db                                                                  *gorm.DB
 	session, payment, subscription, invoice, price, invoicePrice, owner string
 	cancel, failCheckout, failFetch                                     bool
-	replayComplete, autoAdvance, failPaymentLookup                      bool
+	replayComplete, autoAdvance, failInvoiceLookup                      bool
 	earlierDraft, failCustomer                                          bool
-	rejectedParam, earlierIntent                                        string
+	rejectedParam                                                       string
+	earlierOpen                                                         bool
 	checkoutLines                                                       string
 	paidHistory                                                         []string
-	intent                                                              string
 	checkouts, expirations, customers                                   int
 	keys                                                                []string
 }
@@ -173,6 +173,10 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 		case "GET /v1/invoices":
 			assert.Equal(t, "sub_1", r.Form.Get("subscription"))
 			assert.Equal(t, "cus_1", r.Form.Get("customer"))
+			if f.failInvoiceLookup {
+				http.Error(w, `{"error":{"message":"invoice lookup failed"}}`, http.StatusServiceUnavailable)
+				return
+			}
 			if r.Form.Get("status") == "draft" {
 				if f.earlierDraft {
 					_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"in_draft","status":"draft","customer":"cus_1","auto_advance":true,"parent":{"subscription_details":{"subscription":"sub_1"}}}]}`)
@@ -182,7 +186,7 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 				return
 			}
 			if r.Form.Get("status") == "open" {
-				if f.earlierIntent == "" {
+				if !f.earlierOpen {
 					_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
 				} else {
 					_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"in_earlier","status":"open","customer":"cus_1","auto_advance":false,"parent":{"subscription_details":{"subscription":"sub_1"}}}]}`)
@@ -201,24 +205,6 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 					{"amount":1000,"quantity":1,"parent":{"type":"subscription_item_details","subscription_item_details":{"subscription":"sub_1"}},"pricing":{"price_details":{"price":%q}},"period":{"end":1900000000}}]}}`, i, price)
 			}
 			_, _ = fmt.Fprint(w, `]}`)
-		case "GET /v1/invoice_payments":
-			if f.failPaymentLookup {
-				http.Error(w, `{"error":{"message":"payment lookup failed"}}`, http.StatusServiceUnavailable)
-				return
-			}
-			id, intent := r.Form.Get("invoice"), f.intent
-			if id == "in_earlier" {
-				intent = f.earlierIntent
-			} else {
-				assert.Equal(t, "in_1", id)
-			}
-			assert.Equal(t, "open", r.Form.Get("status"))
-			assert.Contains(t, r.URL.RawQuery, "payment.payment_intent")
-			if intent == "" {
-				_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
-				return
-			}
-			_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"invoice":%q,"status":"open","payment":{"type":"payment_intent","payment_intent":{"id":"pi_1","customer":"cus_1","status":%q}}}]}`, id, intent)
 		case "POST /v1/billing_portal/sessions":
 			assert.Equal(t, "cus_1", r.Form.Get("customer"))
 			assert.Equal(t, "http://localhost:3000/billing?stripe=portal", r.Form.Get("return_url"))
@@ -394,6 +380,22 @@ func TestStripePastDueUsesLastPaidPlan(t *testing.T) {
 	require.Equal(t, int64(1900000000), user.SubscriptionRenewsAt.Unix())
 }
 
+func TestStripeActiveDelayedFirstDelivery(t *testing.T) {
+	for _, status := range []string{"open", "void"} {
+		t.Run(status, func(t *testing.T) {
+			f := newStripeFixture(t)
+			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			require.NoError(t, err)
+			f.session, f.invoice, f.price, f.invoicePrice = "complete", status, "price_3", "price_3"
+			f.paidHistory = []string{"price_1"}
+			require.NoError(t, f.event(t, "evt_late", "invoice.paid", "cus_1", false))
+			user := f.user(t)
+			require.Equal(t, entities.SubscriptionNameProMonthly, user.SubscriptionName)
+			require.Equal(t, int64(1900000000), user.SubscriptionRenewsAt.Unix())
+		})
+	}
+}
+
 func TestStripeExpiredReservation(t *testing.T) {
 	for _, path := range []string{"status", "webhook", "lemon"} {
 		t.Run(path, func(t *testing.T) {
@@ -457,11 +459,9 @@ func TestStripeCanceledDraftRenewal(t *testing.T) {
 	f.subscription, f.invoice, f.autoAdvance = "canceled", "draft", true
 	require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
 	require.Error(t, f.deleteUser(ctx, "owner"))
-	f.autoAdvance, f.intent = false, "processing"
-	require.Error(t, f.deleteUser(ctx, "owner"))
-	f.intent, f.earlierIntent = "", "processing"
-	require.Error(t, f.deleteUser(ctx, "owner"))
-	f.earlierIntent = ""
+	f.autoAdvance = false
+	require.Error(t, f.deleteUser(ctx, "owner"), "the draft can still be finalized manually")
+	f.invoice = "void"
 	status, err := f.Status(ctx, "owner")
 	require.NoError(t, err)
 	require.True(t, status.Portal)
@@ -479,12 +479,12 @@ func TestStripeCanceledOpenDebt(t *testing.T) {
 			ctx := t.Context()
 			_, err := f.Checkout(ctx, "owner", "pro-monthly")
 			require.NoError(t, err)
-			f.session, f.subscription, f.intent = "complete", "canceled", "processing"
+			f.session, f.subscription = "complete", "canceled"
 			require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
 			require.Error(t, f.deleteUser(ctx, "owner"))
 			_, err = f.Checkout(ctx, "owner", "pro-monthly")
 			require.Error(t, err)
-			f.intent = "requires_payment_method"
+			f.invoice = "paid"
 			if kind == "invoice.voided" {
 				f.invoice = "void"
 			}
@@ -509,11 +509,16 @@ func TestStripeCanceledCollectionStopsBeforeNextWebhook(t *testing.T) {
 	ctx := t.Context()
 	_, err := f.Checkout(ctx, "owner", "pro-monthly")
 	require.NoError(t, err)
-	f.session, f.subscription, f.autoAdvance, f.intent = "complete", "canceled", true, "requires_payment_method"
+	f.session, f.subscription, f.autoAdvance = "complete", "canceled", true
 	require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
 	require.Error(t, f.deleteUser(ctx, "owner"))
 	f.autoAdvance = false
 	status, err := f.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.True(t, status.Pending)
+	require.False(t, status.Checkout)
+	f.invoice = "paid"
+	status, err = f.Status(ctx, "owner")
 	require.NoError(t, err)
 	require.False(t, status.Pending)
 	_, err = f.Checkout(ctx, "owner", "pro-monthly")
@@ -529,7 +534,7 @@ func TestStripeCancellationPersistsOnLookupFailure(t *testing.T) {
 	f.session, f.invoice, f.payment = "complete", "paid", "paid"
 	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
 	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
-	f.subscription, f.invoice, f.failPaymentLookup = "canceled", "open", true
+	f.subscription, f.failInvoiceLookup = "canceled", true
 	require.Error(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 	var state entities.StripeBilling
@@ -537,7 +542,7 @@ func TestStripeCancellationPersistsOnLookupFailure(t *testing.T) {
 	require.True(t, state.Pending)
 	require.Equal(t, "sub_1", state.SubscriptionID)
 	require.Error(t, f.deleteUser(ctx, "owner"))
-	f.failPaymentLookup, f.intent = false, "requires_payment_method"
+	f.failInvoiceLookup = false
 	require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
 	_, err = f.Checkout(ctx, "owner", "pro-monthly")
 	require.NoError(t, err)
@@ -548,7 +553,7 @@ func TestStripeEarlierInvoiceBlocksReleaseAndDeletion(t *testing.T) {
 	ctx := t.Context()
 	_, err := f.Checkout(ctx, "owner", "pro-monthly")
 	require.NoError(t, err)
-	f.session, f.subscription, f.invoice, f.earlierIntent = "complete", "canceled", "paid", "processing"
+	f.session, f.subscription, f.invoice, f.earlierOpen = "complete", "canceled", "paid", true
 	require.NoError(t, f.event(t, "evt_terminated", "customer.subscription.deleted", "cus_1", false))
 	status, err := f.Status(ctx, "owner")
 	require.NoError(t, err)
@@ -556,7 +561,7 @@ func TestStripeEarlierInvoiceBlocksReleaseAndDeletion(t *testing.T) {
 	_, err = f.Checkout(ctx, "owner", "pro-monthly")
 	require.Error(t, err)
 	require.Error(t, f.deleteUser(ctx, "owner"))
-	f.earlierIntent = "requires_payment_method"
+	f.earlierOpen = false
 	require.NoError(t, f.deleteUser(ctx, "owner"))
 }
 

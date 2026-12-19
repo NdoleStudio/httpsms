@@ -545,14 +545,16 @@ func stripeTerminated(sub *stripe.Subscription) bool {
 	return sub.Status == "canceled" || sub.Status == "incomplete_expired"
 }
 
-// The latest invoice can be paid while an earlier debit is still processing.
+// Stopping automatic collection does not prevent manual finalization or payment.
 func (s *StripeService) settled(ctx context.Context, b *entities.StripeBilling, latest *stripe.Invoice) (bool, error) {
-	ok, err := s.invoiceSettled(ctx, latest)
-	if err != nil || !ok {
-		return false, err
+	switch latest.Status {
+	case "paid", "void", "uncollectible":
+	default:
+		return false, nil
 	}
 	for _, status := range []string{"open", "draft"} {
 		params := &stripe.InvoiceListParams{Customer: stripe.String(b.CustomerID), Subscription: stripe.String(b.SubscriptionID), Status: stripe.String(status)}
+		params.Limit = stripe.Int64(1)
 		for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
 			if err != nil {
 				return false, stripeFailure(err, "list outstanding subscription invoices")
@@ -560,46 +562,6 @@ func (s *StripeService) settled(ctx context.Context, b *entities.StripeBilling, 
 			if !stripeInvoiceOwned(invoice, b) {
 				return false, stacktrace.NewErrorf("cannot verify outstanding subscription invoices")
 			}
-			if invoice.ID == latest.ID && invoice.Status == latest.Status {
-				continue
-			}
-			if ok, err := s.invoiceSettled(ctx, invoice); err != nil || !ok {
-				return false, err
-			}
-		}
-	}
-	return true, nil
-}
-
-// A canceled subscription can leave a collectible debt but no further
-// automatic charges. Never release it while a payment is still processing.
-func (s *StripeService) invoiceSettled(ctx context.Context, invoice *stripe.Invoice) (bool, error) {
-	switch invoice.Status {
-	case "paid", "void", "uncollectible":
-		return true, nil
-	case "open", "draft":
-		if invoice.AutoAdvance || invoice.AutomaticallyFinalizesAt > 0 || invoice.NextPaymentAttempt > 0 || invoice.ID == "" {
-			return false, nil
-		}
-	default:
-		return false, nil
-	}
-	params := &stripe.InvoicePaymentListParams{Invoice: stripe.String(invoice.ID), Status: stripe.String("open")}
-	params.AddExpand("data.payment.payment_intent")
-	for payment, err := range s.client.V1InvoicePayments.List(ctx, params).All(ctx) {
-		if err != nil {
-			return false, stripeFailure(err, "list outstanding invoice payments")
-		}
-		if payment == nil || payment.Livemode || payment.Invoice == nil || payment.Invoice.ID != invoice.ID || payment.Payment == nil || payment.Payment.PaymentIntent == nil {
-			return false, stacktrace.NewErrorf("cannot verify outstanding Stripe payments")
-		}
-		intent := payment.Payment.PaymentIntent
-		if intent.Livemode || intent.Customer == nil || intent.Customer.ID != invoice.Customer.ID {
-			return false, stacktrace.NewErrorf("cannot verify Stripe payment owner")
-		}
-		switch intent.Status {
-		case "requires_payment_method", "canceled", "succeeded":
-		default:
 			return false, nil
 		}
 	}
@@ -650,10 +612,10 @@ func (s *StripeService) applySubscription(ctx context.Context, user *entities.Us
 	}
 	paidPrice, _ := stripePaidItem(sub.LatestInvoice)
 	periodEnd := item.CurrentPeriodEnd
-	if sub.Status == "past_due" {
+	if sub.Status == "past_due" || (sub.Status == "active" && paidPrice != item.Price.ID) {
 		price, end, err := s.lastPaidItem(ctx, b)
 		if err != nil {
-			return stacktrace.Propagatef(err, "cannot reconcile past due subscription")
+			return stacktrace.Propagatef(err, "cannot reconcile last paid subscription price")
 		}
 		if price != "" {
 			plan = s.plan(price)
@@ -666,7 +628,7 @@ func (s *StripeService) applySubscription(ctx context.Context, user *entities.Us
 		}
 		paidPrice = price
 	}
-	if (sub.Status == "active" && paidPrice == item.Price.ID) || (sub.Status == "past_due" && paidPrice != "") {
+	if sub.Status != "incomplete" && paidPrice != "" {
 		if periodEnd <= 0 {
 			return stacktrace.NewErrorf("missing Stripe billing period")
 		}

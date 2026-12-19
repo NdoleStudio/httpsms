@@ -469,6 +469,19 @@ void test('Stripe customers including free recovery accounts use the portal, not
   }
 })
 
+void test('a free account without a stored plan name can check out', async (t) => {
+  const { app, root, checkoutCalls } = mountBilling({
+    user: { ...free, subscription_name: '' },
+    stripe: enabled,
+  })
+  t.after(() => {
+    app.unmount()
+  })
+  await setImmediate()
+  await click(buttons(root, 'Continue to Stripe')[0])
+  assert.deepEqual(checkoutCalls, ['pro-monthly'])
+})
+
 void test('a former Stripe customer can retrieve invoices and buy again', async (t) => {
   const { app, root, checkoutCalls } = mountBilling({
     user: free,

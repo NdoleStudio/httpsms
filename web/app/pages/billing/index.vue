@@ -225,7 +225,8 @@ const canCheckout = computed(
     stripe.value?.enabled &&
     stripe.value.checkout &&
     !awaitingPayment.value &&
-    billingAccount.value?.subscription_name === 'free' &&
+    !!billingAccount.value &&
+    isOnFreePlan.value &&
     !billingAccount.value.subscription_id,
 )
 

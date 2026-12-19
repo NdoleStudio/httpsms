@@ -36,10 +36,10 @@ In that terminal, start the [listener](https://docs.stripe.com/cli/listen) and k
 
 ```powershell
 $events = 'checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,checkout.session.expired,invoice.paid,invoice.payment_failed,invoice.updated,invoice.voided,invoice.marked_uncollectible,customer.subscription.created,customer.subscription.updated,customer.subscription.deleted'
-stripe listen --events-from '@self' --events $events --forward-to http://localhost:8000/stripe/event
+stripe listen --events-from all --events $events --forward-to http://localhost:8000/stripe/event
 ```
 
-Use the `whsec_…` printed by **this listener**, not a Dashboard secret. The CLI uses the account's default API version; if incompatible, use `--latest` only if it matches the SDK, or use a versioned destination below.
+Use the `whsec_…` printed by **this listener**, not a Dashboard secret. `--events-from all` includes CLI replays delivered through the local Connect endpoint. The CLI uses the account's default API version; if incompatible, use `--latest` only if it matches the SDK, or use a versioned destination below.
 
 **ngrok alternative:** If explicitly authorized, use `ngrok http <proxy-port>` against a local proxy that forwards **only** `POST /stripe/event` unchanged to the API. Do not expose the whole app or log request bodies. In the same sandbox's **Workbench → Webhooks**, create a temporary **Your account → Snapshot** destination at `https://<ngrok-host>/stripe/event` with the version and all 12 events above. Use **that destination's** signing secret instead. Keep the browser return origin local.
 
@@ -87,5 +87,7 @@ For HTTP 400 check the signing secret, body, version and sandbox mode. For a pro
 Record passed, failed and unavailable cases separately. Mock tests are not proof of a real payment. Finish outstanding payments and cancellations, remove any temporary destination and tunnel, stop the listener, then unset `STRIPE_SANDBOX` and the Stripe settings and restart the API. Checkout is off by default.
 
 If you disable the sandbox with an outstanding Stripe reservation, that account cannot start a Lemon Squeezy checkout. Re-enable the same sandbox, reconcile any missing events and check billing status to confirm expiration or settlement. Account deletion returns HTTP 409 while billing is pending; retry after settlement and cancellation.
+
+Open and draft invoices still block deletion and another checkout after cancellation, even with automatic collection off. Resolve outstanding sandbox invoices in Stripe, then check billing status again. A paid, void or uncollectible invoice no longer blocks release.
 
 If a previously opened Lemon Squeezy checkout completes during a Stripe reservation, the local webhook returns an error for retry instead of acknowledging an unapplied purchase. Check both providers for payment before resolving the reservation. If automatic retries have ended, resend the Lemon Squeezy creation webhook after resolution.
