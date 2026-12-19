@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { mdiChevronRight, mdiClose } from '@mdi/js'
+import { computed, ref, watch } from 'vue'
+import { useBillingStore } from '~/stores/billing'
 import { isBlackFridayEligible } from '~/utils/black-friday'
 
 const route = useRoute()
@@ -34,13 +36,18 @@ watch(
   async (id, _, onCleanup) => {
     legacyCheckout.value = false
     if (!id) return
-    let current = true
+    const request = new AbortController()
     onCleanup(() => {
-      current = false
+      request.abort()
     })
-    const status = await billingStore.getStripeBilling().catch(() => null)
-    if (current && status) {
+    try {
+      const status = await billingStore.getStripeBilling(request.signal)
+      if (request.signal.aborted) return
       legacyCheckout.value = !status.enabled && !status.pending
+    } catch (error) {
+      if (!request.signal.aborted) {
+        console.warn('Could not verify promotion eligibility', error)
+      }
     }
   },
   { immediate: true },

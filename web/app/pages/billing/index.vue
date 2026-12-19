@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from '#imports'
 import {
   mdiAlert,
   mdiArrowLeft,
@@ -331,7 +333,7 @@ async function refreshBilling(
 ) {
   try {
     const [status] = await Promise.all([
-      billingStore.getStripeBilling(),
+      billingStore.getStripeBilling(signal),
       authStore.loadUser(),
     ])
     if (signal.aborted || !billingAccount.value) return

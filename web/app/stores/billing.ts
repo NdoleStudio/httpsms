@@ -51,9 +51,12 @@ export const useBillingStore = defineStore('billing', () => {
     if (!signal?.aborted) billingUsageHistory.value = response.data
   }
 
-  async function getStripeBilling(): Promise<StripeBilling> {
+  async function getStripeBilling(
+    signal?: AbortSignal,
+  ): Promise<StripeBilling> {
     const { data } = await apiFetch<{ data: StripeBilling }>(
       '/v1/billing/stripe',
+      { signal },
     )
     if (
       typeof data?.enabled !== 'boolean' ||
