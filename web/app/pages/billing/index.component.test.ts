@@ -629,6 +629,31 @@ void test('disabled Stripe subscription IDs never reach Lemon; legacy and lifeti
   }
 })
 
+void test('late invoices cannot replace payment history for a newer subscription', async (t) => {
+  const { app, root, authStore, billingStore } = mountBilling()
+  t.after(() => {
+    app.unmount()
+  })
+  const first = Promise.withResolvers<{ data: unknown[] }>()
+  const invoice = (id: string) => ({
+    data: [{ id, attributes: { status: 'paid', total_formatted: id } }],
+  })
+  Object.assign(billingStore, {
+    indexSubscriptionPayments: () =>
+      authStore.user.subscription_id === '12345'
+        ? first.promise
+        : Promise.resolve(invoice('current-invoice')),
+  })
+  await setImmediate()
+  authStore.user.subscription_id = '67890'
+  await setImmediate()
+  assert.match(text(root), /current-invoice/)
+  first.resolve(invoice('stale-invoice'))
+  await setImmediate()
+  assert.doesNotMatch(text(root), /stale-invoice/)
+  assert.match(text(root), /current-invoice/)
+})
+
 void test('a failed Stripe status check preserves Lemon management but blocks new checkout', async (t) => {
   const { app, root, calls, authStore } = mountBilling({
     getStatus: () => Promise.reject(new Error('offline')),

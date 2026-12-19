@@ -841,6 +841,27 @@ func TestStripeDeletion(t *testing.T) {
 	require.Equal(t, 1, open.expirations)
 }
 
+func TestStripeProfileEditPreservesConcurrentPurchase(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	stale := f.user(t)
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session, f.invoice, f.payment = "complete", "paid", "paid"
+	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+
+	users := &UserService{stripe: f.StripeService}
+	require.NoError(t, users.updateProfile(ctx, &stale, func(user *entities.User) {
+		user.Timezone = "Europe/Paris"
+	}))
+	for _, user := range []entities.User{stale, f.user(t)} {
+		require.Equal(t, "Europe/Paris", user.Timezone)
+		require.Equal(t, entities.SubscriptionNameProMonthly, user.SubscriptionName)
+		require.Equal(t, "sub_1", *user.SubscriptionID)
+		require.Equal(t, int64(2000000000), user.SubscriptionRenewsAt.Unix())
+	}
+}
+
 func TestStripeProviderReservation(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()

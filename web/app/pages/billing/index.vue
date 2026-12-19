@@ -291,9 +291,14 @@ let providerRequest = 0
 
 function resetProvider() {
   clearTimeout(poll)
+  providerRequest++
   stripe.value = undefined
   statusFailed.value = false
   awaitingPayment.value = false
+  payments.value = null
+  loadingSubscriptionPayments.value = false
+  selectedPayment.value = null
+  subscriptionInvoiceDialog.value = false
 }
 
 watch(
@@ -317,9 +322,6 @@ function resetBilling() {
   billingStore.billingUsageHistory = []
   sessionError.value = ''
   submitting.value = false
-  payments.value = null
-  selectedPayment.value = null
-  subscriptionInvoiceDialog.value = false
   dialog.value = false
 }
 
@@ -392,7 +394,7 @@ async function refreshProvider(
       void pollBilling(signal, returnFrom, retries - 1)
     }, 2000)
   }
-  if (legacySubscription.value) await loadSubscriptionInvoices(signal)
+  if (legacySubscription.value) await loadSubscriptionInvoices(signal, request)
 }
 
 async function pollBilling(
@@ -418,20 +420,22 @@ async function pollBilling(
   }
 }
 
-async function loadSubscriptionInvoices(signal: AbortSignal) {
+async function loadSubscriptionInvoices(signal: AbortSignal, request: number) {
+  const current = () =>
+    !signal.aborted && request === providerRequest && legacySubscription.value
   loadingSubscriptionPayments.value = true
   try {
     const result = await billingStore.indexSubscriptionPayments()
-    if (!signal.aborted && legacySubscription.value) payments.value = result
+    if (current()) payments.value = result
   } catch (error) {
-    if (!signal.aborted) {
+    if (current()) {
       notificationsStore.addNotification({
         message: getApiErrorMessage(error, 'Could not load your invoices.'),
         type: 'error',
       })
     }
   } finally {
-    if (!signal.aborted) loadingSubscriptionPayments.value = false
+    if (current()) loadingSubscriptionPayments.value = false
   }
 }
 
