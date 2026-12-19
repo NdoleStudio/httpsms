@@ -100,6 +100,8 @@ void test('aborted usage requests stop quietly while active failures propagate',
 
 void test('invalid billing responses never enable legacy checkout or redirect', async () => {
   for (const data of [
+    null,
+    undefined,
     {},
     { enabled: 'false', portal: false, pending: false, checkout: false },
     { enabled: false, portal: true, pending: false, checkout: false },

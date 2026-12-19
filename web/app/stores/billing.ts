@@ -63,9 +63,9 @@ export const useBillingStore = defineStore('billing', () => {
   async function getStripeBilling(
     signal?: AbortSignal,
   ): Promise<StripeBilling> {
-    let data: StripeBilling
+    let data: StripeBilling | null | undefined
     try {
-      const response = await apiFetch<{ data: StripeBilling }>(
+      const response = await apiFetch<{ data?: StripeBilling | null }>(
         '/v1/billing/stripe',
         { signal },
       )
