@@ -520,6 +520,24 @@ void test('disabled Stripe subscription IDs never reach Lemon; legacy and lifeti
   }
 })
 
+void test('a failed Stripe status check preserves Lemon management but blocks new checkout', async (t) => {
+  const { app, root, calls, authStore } = mountBilling({
+    getStatus: () => Promise.reject(new Error('offline')),
+  })
+  t.after(() => {
+    app.unmount()
+  })
+  await setImmediate()
+  assert.equal(buttons(root, 'Update Plan').length, 1)
+  assert.equal(buttons(root, 'Cancel Plan').length, 1)
+  assert.equal(calls.invoices, 1)
+  assert.match(text(root), /Lemon Squeezy/)
+  authStore.user.subscription_status = 'cancelled'
+  await vue.nextTick()
+  assert.equal(buttons(root, 'Upgrade Plan').length, 0)
+  assert.equal(buttons(root, 'Retry').length, 1)
+})
+
 void test('loading or failed provider checks hide checkout until a successful retry', async (t) => {
   const { app, root, billingStore } = mountBilling({
     user: free,

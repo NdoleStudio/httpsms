@@ -200,16 +200,17 @@ const submitting = ref(false)
 const sessionError = ref('')
 const statusFailed = ref(false)
 const awaitingPayment = ref(false)
-const legacy = computed(
+const legacyCheckout = computed(
   () =>
     !!billingAccount.value &&
     stripe.value?.enabled === false &&
     !stripe.value.pending &&
     !billingAccount.value.subscription_id?.startsWith('sub_'),
 )
-const legacyInvoices = computed(
-  () => legacy.value && !!billingAccount.value?.subscription_id,
-)
+const legacySubscription = computed(() => {
+  const id = billingAccount.value?.subscription_id
+  return !!id && !id.startsWith('sub_')
+})
 const canManage = computed(
   () =>
     stripe.value?.enabled &&
@@ -331,12 +332,18 @@ async function refreshBilling(
   success: boolean,
   retries = 5,
 ) {
-  try {
-    const [status] = await Promise.all([
-      billingStore.getStripeBilling(signal),
-      authStore.loadUser(),
-    ])
-    if (signal.aborted || !billingAccount.value) return
+  const [provider, account] = await Promise.allSettled([
+    billingStore.getStripeBilling(signal),
+    authStore.loadUser(),
+  ])
+  if (signal.aborted) return
+  if (account.status === 'rejected' || !billingAccount.value) {
+    stripe.value = null
+    statusFailed.value = true
+    return
+  }
+  if (provider.status === 'fulfilled') {
+    const status = provider.value
     stripe.value = status
     awaitingPayment.value =
       status.pending ||
@@ -350,20 +357,18 @@ async function refreshBilling(
         2000,
       )
     }
-  } catch {
-    if (signal.aborted) return
+  } else {
     stripe.value = null
     statusFailed.value = true
-    return
   }
-  if (legacyInvoices.value) await loadSubscriptionInvoices(signal)
+  if (legacySubscription.value) await loadSubscriptionInvoices(signal)
 }
 
 async function loadSubscriptionInvoices(signal: AbortSignal) {
   loadingSubscriptionPayments.value = true
   try {
     const result = await billingStore.indexSubscriptionPayments()
-    if (!signal.aborted && legacyInvoices.value) payments.value = result
+    if (!signal.aborted && legacySubscription.value) payments.value = result
   } finally {
     if (!signal.aborted) loadingSubscriptionPayments.value = false
   }
@@ -393,12 +398,12 @@ async function openStripe(planId?: string) {
 }
 
 async function updateDetails() {
-  if (!legacy.value) return
+  if (!legacySubscription.value) return
   const { signal } = session
   loading.value = true
   try {
     const url = await billingStore.getSubscriptionUpdateLink()
-    if (!signal.aborted && legacy.value) window.location.href = url
+    if (!signal.aborted && legacySubscription.value) window.location.href = url
   } catch (error: unknown) {
     if (signal.aborted) return
     notificationsStore.addNotification({
@@ -492,7 +497,7 @@ async function cancelPlan() {
 }
 
 async function generateInvoice() {
-  if (!legacyInvoices.value || !selectedPayment.value) return
+  if (!legacySubscription.value || !selectedPayment.value) return
   errorMessages.value = new Map()
   loading.value = true
   try {
@@ -643,7 +648,7 @@ onBeforeUnmount(resetBilling)
                     </VBtn>
                     <VBtn
                       v-else-if="
-                        legacy &&
+                        legacySubscription &&
                         !subscriptionIsCancelled &&
                         !isOnFreePlan &&
                         !isOnLifetimePlan
@@ -655,7 +660,7 @@ onBeforeUnmount(resetBilling)
                       Update Plan
                     </VBtn>
                     <VBtn
-                      v-else-if="legacy && !isOnLifetimePlan"
+                      v-else-if="legacyCheckout && !isOnLifetimePlan"
                       color="primary"
                       :href="checkoutURL"
                     >
@@ -664,7 +669,7 @@ onBeforeUnmount(resetBilling)
                     <VSpacer />
                     <VDialog
                       v-if="
-                        legacy &&
+                        legacySubscription &&
                         (dialog ||
                           (!subscriptionIsCancelled &&
                             !isOnFreePlan &&
@@ -714,7 +719,7 @@ onBeforeUnmount(resetBilling)
                             variant="text"
                             :loading="cancellingSubscription"
                             color="error"
-                            @click="legacy && cancelPlan()"
+                            @click="legacySubscription && cancelPlan()"
                           >
                             Cancel Plan
                           </VBtn>
@@ -728,9 +733,11 @@ onBeforeUnmount(resetBilling)
 
             <VAlert
               v-if="
-                statusFailed ||
+                (statusFailed &&
+                  (!legacySubscription || subscriptionIsCancelled)) ||
                 (stripe &&
-                  !legacy &&
+                  !legacyCheckout &&
+                  !legacySubscription &&
                   !canManage &&
                   !canCheckout &&
                   !awaitingPayment)
@@ -774,7 +781,7 @@ onBeforeUnmount(resetBilling)
               {{ sessionError }}
             </VAlert>
 
-            <template v-if="canCheckout || (legacy && isOnFreePlan)">
+            <template v-if="canCheckout || (legacyCheckout && isOnFreePlan)">
               <h2 id="upgrade-plan" class="text-headline-large mt-4 mb-2">
                 Upgrade Plan
               </h2>
@@ -898,7 +905,7 @@ onBeforeUnmount(resetBilling)
             </VRow>
 
             <!-- Subscription Payments -->
-            <template v-if="legacyInvoices">
+            <template v-if="legacySubscription">
               <h4 class="text-headline-large mb-3 mt-8">
                 Subscription Payments
               </h4>
@@ -1018,7 +1025,7 @@ onBeforeUnmount(resetBilling)
 
     <!-- Invoice Dialog -->
     <VDialog
-      v-if="legacyInvoices"
+      v-if="legacySubscription"
       v-model="subscriptionInvoiceDialog"
       persistent
       max-width="600"

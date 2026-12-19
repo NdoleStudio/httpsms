@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/middlewares"
@@ -45,6 +46,15 @@ func TestStripePendingDeletionConflict(t *testing.T) {
 	require.Equal(t, fiber.StatusConflict, resp.StatusCode, string(body))
 	require.Contains(t, strings.ToLower(string(body)), "billing")
 	require.Contains(t, strings.ToLower(string(body)), "retry")
+
+	renews := time.Now().UTC().AddDate(0, 1, 0)
+	require.NoError(t, db.Model(&entities.User{}).Where("id = ?", "user").Updates(map[string]any{
+		"subscription_id": "sub_active", "subscription_name": "pro-monthly", "subscription_renews_at": renews,
+	}).Error)
+	resp, err = app.Test(httptest.NewRequest("DELETE", "/v1/users/me", nil))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, fiber.StatusConflict, resp.StatusCode, "active Stripe subscriptions must return a billing conflict")
 }
 
 func TestStripeRoutes(t *testing.T) {
