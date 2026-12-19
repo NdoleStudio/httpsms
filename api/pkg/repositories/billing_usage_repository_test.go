@@ -63,8 +63,8 @@ func TestBillingUsageAnchorChange(t *testing.T) {
 			// An out-of-order event can also create the window before the first stored one.
 			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.January, 20), user.ID))
 
-			// After inactivity the new anchor fits. A delayed message in the gap
-			// must not extend either of its neighboring windows.
+			// The first gap after the old window ends is a partial cycle. All
+			// subsequent usage must follow the new anchor, even without a break.
 			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.May, 20), user.ID))
 			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.May, 2), user.ID))
 			anchor := tc.createdDay
@@ -78,11 +78,11 @@ func TestBillingUsageAnchorChange(t *testing.T) {
 				start, next    time.Time
 				sent, received uint
 			}{
-				{time.Date(2025, time.December, 31, 0, 0, 0, 0, time.UTC), date(time.January, 31), 0, 1},
+				{date(time.January, anchor), date(time.January, 31), 0, 1},
 				{date(time.January, 31), date(time.February, 28), 1, 1},
-				{date(time.February, 28), date(time.March, 31), 1, 1},
-				{date(time.March, 31), date(time.April, 30), 1, 0},
-				{date(time.April, 30), date(time.May, anchor), 0, 1},
+				{date(time.February, 28), date(time.March, anchor), 1, 0},
+				{date(time.March, anchor), date(time.April, anchor), 1, 1},
+				{date(time.April, anchor), date(time.May, anchor), 0, 1},
 				{date(time.May, anchor), date(time.June, anchor), 1, 0},
 			}
 			require.Len(t, rows, len(expected))

@@ -63,10 +63,34 @@ export const useBillingStore = defineStore('billing', () => {
   async function getStripeBilling(
     signal?: AbortSignal,
   ): Promise<StripeBilling> {
-    const { data } = await apiFetch<{ data: StripeBilling }>(
-      '/v1/billing/stripe',
-      { signal },
-    )
+    let data: StripeBilling
+    try {
+      const response = await apiFetch<{ data: StripeBilling }>(
+        '/v1/billing/stripe',
+        { signal },
+      )
+      data = response.data
+    } catch (error) {
+      // Only the hosted production API is known not to run the local sandbox.
+      const response =
+        error instanceof Error && 'response' in error ? error.response : null
+      if (
+        response &&
+        typeof response === 'object' &&
+        'status' in response &&
+        response.status === 404 &&
+        'url' in response &&
+        response.url === 'https://api.httpsms.com/v1/billing/stripe'
+      ) {
+        return {
+          enabled: false,
+          checkout: false,
+          portal: false,
+          pending: false,
+        }
+      }
+      throw error
+    }
     if (
       typeof data?.enabled !== 'boolean' ||
       typeof data.portal !== 'boolean' ||

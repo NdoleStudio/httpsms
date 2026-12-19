@@ -286,7 +286,7 @@ type StripeReturn = 'success' | 'portal'
 
 let session = new AbortController()
 let poll: ReturnType<typeof setTimeout> | undefined
-let loadingAccount = false
+let loadingAccount: AbortSignal | undefined
 let providerRequest = 0
 
 function resetProvider() {
@@ -352,18 +352,20 @@ async function loadData(returnFrom?: StripeReturn) {
 }
 
 async function loadAccount(signal: AbortSignal) {
-  loadingAccount = true
-  const loaded = await authStore.loadUser(signal).then(
-    () => !!billingAccount.value,
-    () => false,
-  )
-  if (signal.aborted) return false
-  loadingAccount = false
-  if (!loaded) {
+  loadingAccount = signal
+  try {
+    await authStore.loadUser(signal)
+    if (signal.aborted) return false
+    if (!billingAccount.value) throw new Error('Billing account unavailable')
+    return true
+  } catch (error) {
+    if (signal.aborted) return false
     resetProvider()
     statusFailed.value = true
+    throw error
+  } finally {
+    if (loadingAccount === signal) loadingAccount = undefined
   }
-  return loaded
 }
 
 async function refreshProvider(
@@ -377,7 +379,8 @@ async function refreshProvider(
     .catch(() => undefined)
   if (signal.aborted || request !== providerRequest) return
   stripe.value = status
-  statusFailed.value = !status
+  statusFailed.value =
+    !status && (!legacySubscription.value || subscriptionIsCancelled.value)
   const canPoll = status?.enabled === true && retries > 0
   awaitingPayment.value =
     !!status?.pending ||
@@ -808,8 +811,7 @@ onBeforeUnmount(resetBilling)
 
             <VAlert
               v-if="
-                (statusFailed &&
-                  (!legacySubscription || subscriptionIsCancelled)) ||
+                statusFailed ||
                 (stripe &&
                   !legacyCheckout &&
                   !legacySubscription &&

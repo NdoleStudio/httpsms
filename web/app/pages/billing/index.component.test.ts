@@ -529,6 +529,23 @@ void test('portal return polls paid accounts for delayed changes without claimin
   assert.equal(calls.status, total)
 })
 
+void test('a failed account load notifies a Lemon subscriber and allows retry', async (t) => {
+  const { app, root, calls, authStore, notifications } = mountBilling({
+    accountReady: Promise.reject(new Error('offline')),
+  })
+  t.after(() => {
+    app.unmount()
+  })
+  await setImmediate()
+  assert.equal(notifications[0]?.type, 'error')
+  assert.equal(calls.status + calls.usage + calls.invoices, 0)
+  authStore.loadUser = () => Promise.resolve()
+  await click(buttons(root, 'Retry')[0])
+  await setImmediate()
+  assert.equal(calls.invoices, 1)
+  assert.equal(calls.usage, 1)
+})
+
 void test('billing requests wait for account creation and stop on unmount', async () => {
   const account = Promise.withResolvers<undefined>()
   const { app, calls } = mountBilling({ accountReady: account.promise })

@@ -55,6 +55,26 @@ void test('disabled Stripe can still report a reserved account', async () => {
   assert.deepEqual(await store.getStripeBilling(), data)
 })
 
+void test('only a missing production Stripe endpoint falls back to Lemon checkout', async () => {
+  const missing = (origin: string, status: number) =>
+    Object.assign(new Error('status unavailable'), {
+      response: { status, url: `${origin}/v1/billing/stripe` },
+    })
+  const { store } = setupStore(
+    missing('https://api.httpsms.com', 404),
+    missing('http://localhost:8000', 404),
+    missing('https://api.httpsms.com', 500),
+  )
+  assert.deepEqual(await store.getStripeBilling(), {
+    enabled: false,
+    portal: false,
+    pending: false,
+    checkout: false,
+  })
+  await assert.rejects(() => store.getStripeBilling())
+  await assert.rejects(() => store.getStripeBilling())
+})
+
 void test('Lemon portal redirects must use a trusted HTTPS destination', async () => {
   const portal = 'https://httpsms.lemonsqueezy.com/billing?signature=test'
   const { store } = setupStore({ data: portal })
