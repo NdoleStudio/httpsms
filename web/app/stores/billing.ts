@@ -16,24 +16,70 @@ import type {
   ResponsesUserSubscriptionPaymentsResponse,
 } from '~~/shared/types/api'
 
+interface StripeBilling {
+  enabled: boolean
+  portal: boolean
+  pending: boolean
+}
+
+function stripeURL(url: string, host: 'checkout' | 'billing') {
+  if (new URL(url).origin !== `https://${host}.stripe.com`) {
+    throw new Error('Invalid Stripe session URL')
+  }
+  return url
+}
+
 export const useBillingStore = defineStore('billing', () => {
   const billingUsage = ref<EntitiesBillingUsage | null>(null)
   const billingUsageHistory = ref<EntitiesBillingUsage[]>([])
   const { apiFetch } = useApi()
   const notificationsStore = useNotificationsStore()
 
-  async function loadBillingUsage() {
+  async function loadBillingUsage(signal?: AbortSignal) {
     const response = await apiFetch<{ data: EntitiesBillingUsage }>(
       '/v1/billing/usage',
+      { signal },
     )
-    billingUsage.value = response.data
+    if (!signal?.aborted) billingUsage.value = response.data
   }
 
-  async function loadBillingUsageHistory() {
+  async function loadBillingUsageHistory(signal?: AbortSignal) {
     const response = await apiFetch<{ data: EntitiesBillingUsage[] }>(
       '/v1/billing/usage-history',
+      { signal },
     )
-    billingUsageHistory.value = response.data
+    if (!signal?.aborted) billingUsageHistory.value = response.data
+  }
+
+  async function getStripeBilling(): Promise<StripeBilling> {
+    const { data } = await apiFetch<{ data: StripeBilling }>(
+      '/v1/billing/stripe',
+    )
+    if (
+      typeof data?.enabled !== 'boolean' ||
+      typeof data.portal !== 'boolean' ||
+      typeof data.pending !== 'boolean' ||
+      (!data.enabled && (data.portal || data.pending))
+    ) {
+      throw new Error('Invalid Stripe billing status')
+    }
+    return data
+  }
+
+  async function startStripeCheckout(plan: string): Promise<string> {
+    const { data } = await apiFetch<{ data: string }>(
+      '/v1/billing/stripe/checkout',
+      { method: 'POST', body: { plan } },
+    )
+    return stripeURL(data, 'checkout')
+  }
+
+  async function openStripePortal(): Promise<string> {
+    const { data } = await apiFetch<{ data: string }>(
+      '/v1/billing/stripe/portal',
+      { method: 'POST' },
+    )
+    return stripeURL(data, 'billing')
   }
 
   async function getSubscriptionUpdateLink(): Promise<string> {
@@ -270,6 +316,9 @@ export const useBillingStore = defineStore('billing', () => {
     billingUsageHistory,
     loadBillingUsage,
     loadBillingUsageHistory,
+    getStripeBilling,
+    startStripeCheckout,
+    openStripePortal,
     getSubscriptionUpdateLink,
     cancelSubscription,
     indexSubscriptionPayments,

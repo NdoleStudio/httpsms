@@ -30,15 +30,23 @@ useHead({
 })
 
 const config = useRuntimeConfig()
+const route = useRoute()
 const { lgAndUp } = useVDisplay()
 const authStore = useAuthStore()
 const { apiFetch } = useApi()
 const billingUser = ref<EntitiesUser | null>(null)
-const billingAccount = computed(() =>
-  authStore.user && billingUser.value?.id === authStore.user.id
+const accountId = computed(() => {
+  const id = authStore.authUser?.id
+  return !authStore.user || authStore.user.id === id ? id : undefined
+})
+const billingAccount = computed(() => {
+  const user = authStore.user
+  if (!user || user.id !== accountId.value) return null
+  return billingUser.value?.id === user.id &&
+    billingUser.value.subscription_id === user.subscription_id
     ? billingUser.value
-    : authStore.user,
-)
+    : user
+})
 watch(
   () => authStore.user,
   (account) => {
@@ -72,12 +80,14 @@ onBeforeUnmount(() => {
 
 watch(
   () => authStore.user?.id,
-  () => {
+  (id, previousId) => {
+    if (!id && previousId === authStore.authUser?.id) resetBilling()
     billingUser.value = null
     cancellationPending.value = false
     cancellationRefresh?.abort()
     stopCancellationWait?.()
   },
+  { flush: 'sync' },
 )
 const subscriptionInvoiceDialog = ref(false)
 const payments = ref<ResponsesUserSubscriptionPaymentsResponse | null>(null)
@@ -177,6 +187,40 @@ const subscriptionIsCancelled = computed(
   () => billingAccount.value?.subscription_status === 'cancelled',
 )
 
+type StripeBilling = Awaited<ReturnType<typeof billingStore.getStripeBilling>>
+const stripe = ref<StripeBilling | null>(null)
+const selector = ref<{ checkout: () => void } | null>(null)
+const submitting = ref(false)
+const sessionError = ref('')
+const statusFailed = ref(false)
+const awaitingPayment = ref(false)
+const legacy = computed(
+  () =>
+    !!billingAccount.value &&
+    stripe.value?.enabled === false &&
+    !billingAccount.value.subscription_id?.startsWith('sub_'),
+)
+const legacyInvoices = computed(
+  () => legacy.value && !!billingAccount.value?.subscription_id,
+)
+const canManage = computed(
+  () =>
+    stripe.value?.enabled &&
+    stripe.value.portal &&
+    !isOnLifetimePlan.value &&
+    !!billingAccount.value &&
+    (!billingAccount.value.subscription_id ||
+      billingAccount.value.subscription_id.startsWith('sub_')),
+)
+const canCheckout = computed(
+  () =>
+    stripe.value?.enabled &&
+    !stripe.value.portal &&
+    !awaitingPayment.value &&
+    billingAccount.value?.subscription_name === 'free' &&
+    !billingAccount.value.subscription_id,
+)
+
 const invoiceStateOptions = computed(() =>
   getStateOptions(invoiceFormCountry.value),
 )
@@ -229,31 +273,124 @@ const enterpriseCheckoutURL = computed(() => {
   )
 })
 
-async function loadData() {
-  await Promise.all([
-    authStore.loadUser(),
-    billingStore.loadBillingUsage(),
-    billingStore.loadBillingUsageHistory(),
-  ])
-  loading.value = false
-  loadSubscriptionInvoices()
+let session = new AbortController()
+let poll: ReturnType<typeof setTimeout> | undefined
+
+function resetBilling() {
+  session.abort()
+  clearTimeout(poll)
+  billingStore.billingUsage = null
+  billingStore.billingUsageHistory = []
+  stripe.value = null
+  statusFailed.value = false
+  awaitingPayment.value = false
+  sessionError.value = ''
+  submitting.value = false
+  payments.value = null
+  selectedPayment.value = null
+  subscriptionInvoiceDialog.value = false
+  dialog.value = false
 }
 
-async function loadSubscriptionInvoices() {
-  if (!billingAccount.value?.subscription_id) return
+async function loadData(success = false) {
+  resetBilling()
+  if (!accountId.value) return
+  session = new AbortController()
+  const { signal } = session
+  loading.value = true
+  try {
+    await Promise.all([
+      refreshBilling(signal, success),
+      billingStore.loadBillingUsage(signal),
+      billingStore.loadBillingUsageHistory(signal),
+    ])
+  } catch (error) {
+    if (!signal.aborted) {
+      notificationsStore.addNotification({
+        message: getApiErrorMessage(
+          error,
+          'Could not load your billing details.',
+        ),
+        type: 'error',
+      })
+    }
+  } finally {
+    if (!signal.aborted) loading.value = false
+  }
+}
+
+async function refreshBilling(
+  signal: AbortSignal,
+  success: boolean,
+  retries = 5,
+) {
+  try {
+    const [status] = await Promise.all([
+      billingStore.getStripeBilling(),
+      authStore.loadUser(),
+    ])
+    if (signal.aborted || !billingAccount.value) return
+    stripe.value = status
+    awaitingPayment.value =
+      status.pending ||
+      (success && status.enabled && (!status.portal || isOnFreePlan.value))
+    if (awaitingPayment.value && retries > 0) {
+      poll = setTimeout(
+        () => refreshBilling(signal, success, retries - 1),
+        2000,
+      )
+    }
+  } catch {
+    if (signal.aborted) return
+    stripe.value = null
+    statusFailed.value = true
+    return
+  }
+  if (legacyInvoices.value) await loadSubscriptionInvoices(signal)
+}
+
+async function loadSubscriptionInvoices(signal: AbortSignal) {
   loadingSubscriptionPayments.value = true
   try {
-    payments.value = await billingStore.indexSubscriptionPayments()
+    const result = await billingStore.indexSubscriptionPayments()
+    if (!signal.aborted && legacyInvoices.value) payments.value = result
   } finally {
-    loadingSubscriptionPayments.value = false
+    if (!signal.aborted) loadingSubscriptionPayments.value = false
+  }
+}
+
+async function openStripe(planId?: string) {
+  const allowed = planId ? canCheckout : canManage
+  if (submitting.value || !allowed.value) return
+  const { signal } = session
+  submitting.value = true
+  sessionError.value = ''
+  try {
+    const url = planId
+      ? await billingStore.startStripeCheckout(planId)
+      : await billingStore.openStripePortal()
+    if (signal.aborted) return
+    if (allowed.value) window.location.href = url
+    else submitting.value = false
+  } catch (error) {
+    if (signal.aborted) return
+    sessionError.value = getApiErrorMessage(
+      error,
+      'We could not open Stripe. Please try again.',
+    )
+    submitting.value = false
   }
 }
 
 async function updateDetails() {
+  if (!legacy.value) return
+  const { signal } = session
   loading.value = true
   try {
-    window.location.href = await billingStore.getSubscriptionUpdateLink()
+    const url = await billingStore.getSubscriptionUpdateLink()
+    if (!signal.aborted && legacy.value) window.location.href = url
   } catch (error: unknown) {
+    if (signal.aborted) return
     notificationsStore.addNotification({
       message: getApiErrorMessage(
         error,
@@ -345,6 +482,7 @@ async function cancelPlan() {
 }
 
 async function generateInvoice() {
+  if (!legacyInvoices.value || !selectedPayment.value) return
   errorMessages.value = new Map()
   loading.value = true
   try {
@@ -375,9 +513,9 @@ function showInvoiceDialog(payment: SubscriptionPayment) {
   subscriptionInvoiceDialog.value = true
 }
 
-onMounted(async () => {
-  await loadData()
-})
+watch(accountId, () => loadData(), { flush: 'sync' })
+onMounted(() => loadData(route.query.stripe === 'success'))
+onBeforeUnmount(resetBilling)
 </script>
 
 <template>
@@ -478,7 +616,24 @@ onMounted(async () => {
                   </div>
                   <div class="d-flex mb-1 mt-1">
                     <VBtn
-                      v-if="
+                      v-if="canManage"
+                      color="primary"
+                      :loading="submitting"
+                      @click="openStripe()"
+                    >
+                      Manage billing
+                    </VBtn>
+                    <VBtn
+                      v-else-if="canCheckout"
+                      color="primary"
+                      :loading="submitting"
+                      @click="selector?.checkout()"
+                    >
+                      Upgrade Plan
+                    </VBtn>
+                    <VBtn
+                      v-else-if="
+                        legacy &&
                         !subscriptionIsCancelled &&
                         !isOnFreePlan &&
                         !isOnLifetimePlan
@@ -490,7 +645,7 @@ onMounted(async () => {
                       Update Plan
                     </VBtn>
                     <VBtn
-                      v-else-if="!isOnLifetimePlan"
+                      v-else-if="legacy && !isOnLifetimePlan"
                       color="primary"
                       :href="checkoutURL"
                     >
@@ -499,10 +654,11 @@ onMounted(async () => {
                     <VSpacer />
                     <VDialog
                       v-if="
-                        dialog ||
-                        (!subscriptionIsCancelled &&
-                          !isOnFreePlan &&
-                          !isOnLifetimePlan)
+                        legacy &&
+                        (dialog ||
+                          (!subscriptionIsCancelled &&
+                            !isOnFreePlan &&
+                            !isOnLifetimePlan))
                       "
                       v-model="dialog"
                       :persistent="cancellingSubscription"
@@ -548,7 +704,7 @@ onMounted(async () => {
                             variant="text"
                             :loading="cancellingSubscription"
                             color="error"
-                            @click="cancelPlan"
+                            @click="legacy && cancelPlan()"
                           >
                             Cancel Plan
                           </VBtn>
@@ -560,12 +716,55 @@ onMounted(async () => {
               </VCol>
             </VRow>
 
-            <!-- Upgrade Plan (only for free users) -->
-            <template v-if="isOnFreePlan">
+            <VAlert
+              v-if="
+                statusFailed ||
+                (stripe &&
+                  !legacy &&
+                  !canManage &&
+                  !canCheckout &&
+                  !awaitingPayment)
+              "
+              type="warning"
+              variant="tonal"
+              class="mt-4"
+            >
+              Billing is currently unavailable.
+              <VBtn variant="text" @click="loadData()">Retry</VBtn>
+            </VAlert>
+            <VAlert
+              v-else-if="awaitingPayment"
+              type="info"
+              variant="tonal"
+              class="mt-4"
+            >
+              Payment confirmation is pending. Your plan will update after
+              Stripe confirms payment.
+            </VAlert>
+            <VAlert
+              v-if="sessionError"
+              type="error"
+              variant="tonal"
+              class="mt-4"
+            >
+              {{ sessionError }}
+            </VAlert>
+
+            <template v-if="canCheckout || (legacy && isOnFreePlan)">
               <h2 id="upgrade-plan" class="text-headline-large mt-4 mb-2">
                 Upgrade Plan
               </h2>
-              <VRow>
+              <VRow v-if="canCheckout">
+                <VCol cols="12" md="6">
+                  <StripePlanSelector
+                    ref="selector"
+                    :plans="plans"
+                    :busy="submitting"
+                    @checkout="openStripe"
+                  />
+                </VCol>
+              </VRow>
+              <VRow v-else>
                 <VCol cols="12" md="6">
                   <VCard :href="checkoutURL" link>
                     <VCardText>
@@ -675,7 +874,7 @@ onMounted(async () => {
             </VRow>
 
             <!-- Subscription Payments -->
-            <template v-if="billingAccount?.subscription_id != null">
+            <template v-if="legacyInvoices">
               <h4 class="text-headline-large mb-3 mt-8">
                 Subscription Payments
               </h4>
@@ -795,6 +994,7 @@ onMounted(async () => {
 
     <!-- Invoice Dialog -->
     <VDialog
+      v-if="legacyInvoices"
       v-model="subscriptionInvoiceDialog"
       persistent
       max-width="600"
