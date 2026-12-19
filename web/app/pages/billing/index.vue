@@ -42,10 +42,14 @@ const accountId = computed(() => {
 const billingAccount = computed(() => {
   const user = authStore.user
   if (!user || user.id !== accountId.value) return null
-  return billingUser.value?.id === user.id &&
-    billingUser.value.subscription_id === user.subscription_id
-    ? billingUser.value
-    : user
+  const confirmed = billingUser.value
+  if (!confirmed || confirmed.id !== user.id) return user
+  if (
+    confirmed.subscription_name === 'free' &&
+    confirmed.subscription_id == null
+  )
+    return confirmed
+  return confirmed.subscription_id === user.subscription_id ? confirmed : user
 })
 watch(
   () => authStore.user,
@@ -79,8 +83,8 @@ onBeforeUnmount(() => {
 })
 
 watch(
-  () => authStore.user?.id,
-  (id, previousId) => {
+  [() => authStore.user?.id, () => authStore.user?.subscription_id],
+  ([id], [previousId]) => {
     if (!id && previousId === authStore.authUser?.id) resetBilling()
     billingUser.value = null
     cancellationPending.value = false
@@ -333,7 +337,10 @@ async function refreshBilling(
     stripe.value = status
     awaitingPayment.value =
       status.pending ||
-      (success && status.enabled && (!status.portal || isOnFreePlan.value))
+      (success &&
+        retries > 0 &&
+        status.enabled &&
+        (!status.portal || isOnFreePlan.value))
     if (awaitingPayment.value && retries > 0) {
       poll = setTimeout(
         () => refreshBilling(signal, success, retries - 1),
@@ -740,6 +747,14 @@ onBeforeUnmount(resetBilling)
             >
               Payment confirmation is pending. Your plan will update after
               Stripe confirms payment.
+              <VBtn
+                v-if="stripe?.pending"
+                variant="text"
+                :disabled="submitting"
+                @click="loadData()"
+              >
+                Check status
+              </VBtn>
             </VAlert>
             <VAlert
               v-if="sessionError"
