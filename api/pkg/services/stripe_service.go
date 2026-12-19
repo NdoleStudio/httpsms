@@ -201,7 +201,8 @@ func (s *StripeService) checkoutSession(ctx context.Context, user *entities.User
 		params.SetIdempotencyKey("checkout:" + b.AttemptID)
 		session, err := s.client.V1CheckoutSessions.Create(ctx, params)
 		var rejection *stripe.Error
-		if errors.As(err, &rejection) && rejection.HTTPStatusCode == http.StatusBadRequest && rejection.Type == "invalid_request_error" && rejection.Param == "line_items[0][price]" {
+		if errors.As(err, &rejection) && rejection.HTTPStatusCode == http.StatusBadRequest && rejection.Type == "invalid_request_error" &&
+			rejection.Code != "idempotency_key_in_use" && rejection.Code != "lock_timeout" {
 			return nil, ErrStripePlan
 		}
 		if err != nil || session.ID == "" || session.Livemode {
@@ -467,9 +468,31 @@ func stripeTerminated(sub *stripe.Subscription) bool {
 	return sub.Status == "canceled" || sub.Status == "incomplete_expired"
 }
 
+// The latest invoice can be paid while an earlier debit is still processing.
+func (s *StripeService) settled(ctx context.Context, b *entities.StripeBilling, latest *stripe.Invoice) (bool, error) {
+	ok, err := s.invoiceSettled(ctx, latest)
+	if err != nil || !ok {
+		return false, err
+	}
+	params := &stripe.InvoiceListParams{Customer: stripe.String(b.CustomerID), Subscription: stripe.String(b.SubscriptionID), Status: stripe.String("open")}
+	for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
+		if err != nil || !stripeInvoiceOwned(invoice, b) {
+			return false, stacktrace.NewErrorf("cannot verify open subscription invoices")
+		}
+		if invoice.ID == latest.ID && latest.Status == "open" {
+			continue
+		}
+		ok, err := s.invoiceSettled(ctx, invoice)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // A canceled subscription can leave a collectible debt but no further
 // automatic charges. Never release it while a payment is still processing.
-func (s *StripeService) settled(ctx context.Context, invoice *stripe.Invoice) (bool, error) {
+func (s *StripeService) invoiceSettled(ctx context.Context, invoice *stripe.Invoice) (bool, error) {
 	switch invoice.Status {
 	case "paid", "void", "uncollectible":
 		return true, nil
@@ -509,14 +532,13 @@ func (s *StripeService) plan(price string) entities.SubscriptionName {
 }
 
 func (s *StripeService) releaseIfSettled(ctx context.Context, b *entities.StripeBilling, invoice *stripe.Invoice) error {
-	settled, err := s.settled(ctx, invoice)
+	settled, err := s.settled(ctx, b, invoice)
+	b.Pending = !settled
 	if err != nil {
-		return stacktrace.Propagatef(err, "cannot confirm settlement after termination")
+		return stacktrace.PropagateWithCodef(err, repositories.ErrCodeStripeSettlementPending, "cannot confirm settlement after termination")
 	}
 	if settled {
 		b.ReleaseAttempt()
-	} else {
-		b.Pending = true
 	}
 	return nil
 }
@@ -603,7 +625,7 @@ func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) 
 			if err != nil || !stripeTerminated(sub) {
 				return ErrStripePending
 			}
-			settled, err := s.settled(ctx, sub.LatestInvoice)
+			settled, err := s.settled(ctx, b, sub.LatestInvoice)
 			if err != nil || !settled {
 				return ErrStripePending
 			}

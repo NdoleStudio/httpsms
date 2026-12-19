@@ -70,7 +70,8 @@ type stripeFixture struct {
 	db                                                                  *gorm.DB
 	session, payment, subscription, invoice, price, invoicePrice, owner string
 	cancel, failCheckout, failFetch                                     bool
-	rejectPrice, replayComplete, autoAdvance                            bool
+	replayComplete, autoAdvance, failPaymentLookup                      bool
+	rejectedParam, earlierIntent                                        string
 	paidHistory                                                         []string
 	intent                                                              string
 	checkouts, expirations, customers                                   int
@@ -125,8 +126,8 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 				http.Error(w, `{"error":{"message":"lost response"}}`, http.StatusServiceUnavailable)
 				return
 			}
-			if f.rejectPrice {
-				http.Error(w, `{"error":{"message":"No such price","type":"invalid_request_error","param":"line_items[0][price]","code":"resource_missing"}}`, http.StatusBadRequest)
+			if f.rejectedParam != "" {
+				http.Error(w, fmt.Sprintf(`{"error":{"message":"Invalid checkout parameter","type":"invalid_request_error","param":%q}}`, f.rejectedParam), http.StatusBadRequest)
 				return
 			}
 			if f.replayComplete {
@@ -158,6 +159,14 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 		case "GET /v1/invoices":
 			assert.Equal(t, "sub_1", r.Form.Get("subscription"))
 			assert.Equal(t, "cus_1", r.Form.Get("customer"))
+			if r.Form.Get("status") == "open" {
+				if f.earlierIntent == "" {
+					_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
+				} else {
+					_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"in_earlier","status":"open","customer":"cus_1","auto_advance":false,"parent":{"subscription_details":{"subscription":"sub_1"}}}]}`)
+				}
+				return
+			}
 			assert.Equal(t, "paid", r.Form.Get("status"))
 			_, _ = fmt.Fprint(w, `{"object":"list","data":[`)
 			for i, price := range f.paidHistory {
@@ -171,10 +180,19 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 			}
 			_, _ = fmt.Fprint(w, `]}`)
 		case "GET /v1/invoice_payments":
-			assert.Equal(t, "in_1", r.Form.Get("invoice"))
+			if f.failPaymentLookup {
+				http.Error(w, `{"error":{"message":"payment lookup failed"}}`, http.StatusServiceUnavailable)
+				return
+			}
+			id, intent := r.Form.Get("invoice"), f.intent
+			if id == "in_earlier" {
+				intent = f.earlierIntent
+			} else {
+				assert.Equal(t, "in_1", id)
+			}
 			assert.Equal(t, "open", r.Form.Get("status"))
 			assert.Contains(t, r.URL.RawQuery, "payment.payment_intent")
-			_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"invoice":"in_1","status":"open","payment":{"type":"payment_intent","payment_intent":{"id":"pi_1","customer":"cus_1","status":%q}}}]}`, f.intent)
+			_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"invoice":%q,"status":"open","payment":{"type":"payment_intent","payment_intent":{"id":"pi_1","customer":"cus_1","status":%q}}}]}`, id, intent)
 		case "POST /v1/billing_portal/sessions":
 			assert.Equal(t, "cus_1", r.Form.Get("customer"))
 			assert.Equal(t, "http://localhost:3000/billing", r.Form.Get("return_url"))
@@ -335,18 +353,61 @@ func TestStripeCanceledCollectionStopsBeforeNextWebhook(t *testing.T) {
 	require.Equal(t, 1, f.customers)
 }
 
-func TestStripeRejectedPriceReleasesAttempt(t *testing.T) {
+func TestStripeCancellationPersistsOnLookupFailure(t *testing.T) {
 	f := newStripeFixture(t)
-	f.rejectPrice = true
-	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
-	require.Error(t, err)
-	f.rejectPrice, f.price = false, "price_3"
-	url, err := f.Checkout(t.Context(), "owner", "ultra-monthly")
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
 	require.NoError(t, err)
-	require.NotEmpty(t, url)
-	require.Equal(t, 1, f.customers)
-	require.Len(t, f.keys, 2)
-	require.NotEqual(t, f.keys[0], f.keys[1])
+	f.session, f.invoice, f.payment = "complete", "paid", "paid"
+	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	f.subscription, f.invoice, f.failPaymentLookup = "canceled", "open", true
+	require.Error(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	var state entities.StripeBilling
+	require.NoError(t, f.db.First(&state).Error)
+	require.True(t, state.Pending)
+	require.Equal(t, "sub_1", state.SubscriptionID)
+	require.Error(t, f.deleteUser(ctx, "owner"))
+	f.failPaymentLookup, f.intent = false, "requires_payment_method"
+	require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
+	_, err = f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+}
+
+func TestStripeEarlierInvoiceBlocksReleaseAndDeletion(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session, f.subscription, f.invoice, f.earlierIntent = "complete", "canceled", "paid", "processing"
+	require.NoError(t, f.event(t, "evt_terminated", "customer.subscription.deleted", "cus_1", false))
+	status, err := f.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.True(t, status.Pending)
+	_, err = f.Checkout(ctx, "owner", "pro-monthly")
+	require.Error(t, err)
+	require.Error(t, f.deleteUser(ctx, "owner"))
+	f.earlierIntent = "requires_payment_method"
+	require.NoError(t, f.deleteUser(ctx, "owner"))
+}
+
+func TestStripeRejectedPriceReleasesAttempt(t *testing.T) {
+	for _, param := range []string{"line_items[0][price]", "line_items", "managed_payments[enabled]"} {
+		t.Run(param, func(t *testing.T) {
+			f := newStripeFixture(t)
+			f.rejectedParam = param
+			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			require.Error(t, err)
+			f.rejectedParam, f.price = "", "price_3"
+			url, err := f.Checkout(t.Context(), "owner", "ultra-monthly")
+			require.NoError(t, err)
+			require.NotEmpty(t, url)
+			require.Equal(t, 1, f.customers)
+			require.Len(t, f.keys, 2)
+			require.NotEqual(t, f.keys[0], f.keys[1])
+		})
+	}
 }
 
 func TestStripeLostCompletedSession(t *testing.T) {

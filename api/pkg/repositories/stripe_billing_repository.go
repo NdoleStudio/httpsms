@@ -32,6 +32,8 @@ func (r *StripeBillingRepository) UserID(ctx context.Context, customerID string)
 
 type StripeUpdate func(*entities.User, *entities.StripeBilling) error
 
+const ErrCodeStripeSettlementPending = stacktrace.ErrorCode(1001)
+
 func (r *StripeBillingRepository) Update(ctx context.Context, id entities.UserID, eventID string, update StripeUpdate) error {
 	return r.withUser(ctx, id, eventID, false, update)
 }
@@ -45,6 +47,7 @@ func (r *StripeBillingRepository) Delete(ctx context.Context, id entities.UserID
 func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.UserID, eventID string, deleting bool, update StripeUpdate) error {
 	ctx, span, _ := r.tracer.StartWithLogger(ctx, r.logger)
 	defer span.End()
+	var retryErr error
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var user entities.User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&user).Error; err != nil {
@@ -65,7 +68,15 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 		}
 		before, previous := user, state
 		if err := update(&user, &state); err != nil {
-			return stacktrace.Propagatef(err, "billing operation failed")
+			if eventID == "" || stacktrace.GetCode(err) != ErrCodeStripeSettlementPending {
+				return stacktrace.Propagatef(err, "billing operation failed")
+			}
+			// A confirmed cancellation must commit even if settlement lookup
+			// failed. Leave this delivery unacknowledged for Stripe's retry.
+			retryErr = err
+			if err := tx.Delete(&entities.StripeEvent{ID: eventID}).Error; err != nil {
+				return stacktrace.Propagatef(err, "cannot release Stripe event for retry")
+			}
 		}
 		if deleting {
 			if err := tx.Delete(&state).Error; err != nil {
@@ -90,6 +101,9 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 	})
 	if err != nil {
 		return r.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot commit billing operation for user [%s]", id))
+	}
+	if retryErr != nil {
+		return r.tracer.WrapErrorSpan(span, retryErr)
 	}
 	return nil
 }
