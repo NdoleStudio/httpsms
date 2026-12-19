@@ -77,6 +77,8 @@ type stripeFixture struct {
 	earlierDraft, failCustomer                                          bool
 	rejectedParam                                                       string
 	earlierOpen                                                         bool
+	paginated, discountedHistory, extraItem                             bool
+	anchor                                                              int64
 	checkoutLines                                                       string
 	paidHistory                                                         []string
 	checkouts, expirations, customers                                   int
@@ -165,11 +167,22 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 				return
 			}
 			assert.Contains(t, r.URL.RawQuery, "latest_invoice")
-			_, _ = fmt.Fprintf(w, `{"id":"sub_1","customer":"cus_1","metadata":{"user_id":%q},"status":%q,"cancel_at_period_end":%t,
-				"items":{"data":[{"quantity":1,"price":{"id":%q},"current_period_end":2000000000}]},
+			extra := ""
+			if f.extraItem {
+				extra = `,{"quantity":2,"price":{"id":"price_other"}}`
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"sub_1","customer":"cus_1","metadata":{"user_id":%q},"status":%q,"cancel_at_period_end":%t,"billing_cycle_anchor":%d,
+				"items":{"data":[{"quantity":1,"price":{"id":%q},"current_period_end":2000000000}%s]},
 				"latest_invoice":{"id":"in_1","customer":"cus_1","status":%q,"auto_advance":%t,"parent":{"subscription_details":{"subscription":"sub_1"}},
-				"lines":{"data":[{"pricing":{"price_details":{"price":%q}},"quantity":1,"amount":1000}]}}}`,
-				f.owner, f.subscription, f.cancel, f.price, f.invoice, f.autoAdvance, f.invoicePrice)
+				"lines":{"has_more":%t,"data":[{"id":"il_first","pricing":{"price_details":{"price":%q}},"quantity":1,"amount":1000}]}}}`,
+				f.owner, f.subscription, f.cancel, f.anchor, f.price, extra, f.invoice, f.autoAdvance, f.paginated, f.invoicePrice)
+		case "GET /v1/invoices/in_1/lines", "GET /v1/invoices/in_past0/lines":
+			if r.Form.Get("starting_after") == "" {
+				_, _ = fmt.Fprint(w, `{"object":"list","has_more":true,"data":[{"id":"il_first","amount":-100,"quantity":1}]}`)
+				return
+			}
+			assert.Equal(t, "il_first", r.Form.Get("starting_after"))
+			_, _ = fmt.Fprint(w, `{"object":"list","has_more":false,"data":[{"id":"il_last","amount":1000,"quantity":1,"pricing":{"price_details":{"price":"price_3"}},"period":{"end":1900000000}}]}`)
 		case "GET /v1/invoices":
 			assert.Equal(t, "sub_1", r.Form.Get("subscription"))
 			assert.Equal(t, "cus_1", r.Form.Get("customer"))
@@ -194,6 +207,17 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 				return
 			}
 			assert.Equal(t, "paid", r.Form.Get("status"))
+			if f.discountedHistory {
+				_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"in_past0","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+					{"amount":0,"quantity":1,"pricing":{"price_details":{"price":"price_1"}}},
+					{"amount":0,"quantity":1,"pricing":{"price_details":{"price":"price_3"}}}
+				]}}]}`)
+				return
+			}
+			if f.paginated && f.subscription == "past_due" {
+				_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"in_past0","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"has_more":true,"data":[{"id":"il_first","quantity":1,"amount":-100}]}}]}`)
+				return
+			}
 			_, _ = fmt.Fprint(w, `{"object":"list","data":[`)
 			for i, price := range f.paidHistory {
 				if i > 0 {
@@ -278,7 +302,8 @@ func TestStripeZeroCreditProration(t *testing.T) {
 			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true,"proration_details":{"credited_items":{"invoice":"in_old"}}}},"pricing":{"price_details":{"price":"price_1"}}},
 			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
 		]}}`), &invoice))
-	price, _ := stripePaidItem(&invoice, "price_1")
+	price, _, err := (&StripeService{}).paidItem(t.Context(), &invoice, "price_1")
+	require.NoError(t, err)
 	require.Equal(t, "price_3", price)
 }
 
@@ -288,7 +313,7 @@ func TestStripeClassicProration(t *testing.T) {
 			f := newStripeFixture(t)
 			var sub stripe.Subscription
 			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{
-				"id":"sub_1","status":"active","items":{"data":[{"price":{"id":"price_3"},"current_period_end":2000000000}]},
+				"id":"sub_1","status":"active","items":{"data":[{"price":{"id":"price_3"},"quantity":1,"current_period_end":2000000000}]},
 				"latest_invoice":{"status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
 					{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_1"}}},
 					{"amount":%d,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
@@ -297,6 +322,71 @@ func TestStripeClassicProration(t *testing.T) {
 			billing := entities.StripeBilling{SubscriptionID: "sub_1", CustomerID: "cus_1"}
 			require.NoError(t, f.applySubscription(t.Context(), &user, &billing, &sub))
 			require.Equal(t, entities.SubscriptionNameUltraMonthly, user.SubscriptionName)
+		})
+	}
+}
+
+func TestStripeInvoiceLinePagination(t *testing.T) {
+	for _, status := range []string{"active", "past_due"} {
+		t.Run(status, func(t *testing.T) {
+			f := newStripeFixture(t)
+			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			require.NoError(t, err)
+			f.session, f.price, f.invoice, f.subscription, f.paginated = "complete", "price_3", "paid", status, true
+			if status == "past_due" {
+				f.invoice = "open"
+			}
+			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+			require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+		})
+	}
+}
+
+func TestStripeAmbiguousHistoricalDiscount(t *testing.T) {
+	f := newStripeFixture(t)
+	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.session, f.price, f.invoicePrice, f.invoice = "complete", "price_3", "price_3", "paid"
+	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+	f.price, f.subscription, f.invoice, f.discountedHistory = "price_5", "past_due", "open", true
+	require.NoError(t, f.event(t, "evt_failed", "invoice.payment_failed", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+}
+
+func TestStripeOriginalAnchorSurvivesShortMonth(t *testing.T) {
+	f := newStripeFixture(t)
+	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	require.NoError(t, err)
+	f.anchor = time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC).Unix()
+	f.session, f.invoice = "complete", "paid"
+	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+	var state entities.StripeBilling
+	require.NoError(t, f.db.First(&state).Error)
+	require.Equal(t, 31, state.BillingAnchorDay)
+	f.anchor, f.invoice, f.subscription, f.paidHistory = 0, "open", "past_due", []string{"price_1"}
+	require.NoError(t, f.event(t, "evt_retry", "invoice.payment_failed", "cus_1", false))
+	require.NoError(t, f.db.First(&state).Error)
+	require.Equal(t, 31, state.BillingAnchorDay)
+}
+
+func TestStripeCustomerlessReservation(t *testing.T) {
+	for _, mode := range []string{"enabled", "disabled", "lemon"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newStripeFixture(t)
+			f.failCustomer = true
+			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			require.Error(t, err)
+			if mode == "disabled" {
+				f.client = nil
+			}
+			if mode != "lemon" {
+				status, err := f.Status(t.Context(), "owner")
+				require.NoError(t, err)
+				require.False(t, status.Pending)
+			}
+			users := &UserService{stripe: f.StripeService, tracer: f.tracer}
+			require.NoError(t, users.StartSubscription(t.Context(), &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "pro-monthly", SubscriptionID: "123"}))
+			require.Equal(t, "123", *f.user(t).SubscriptionID)
 		})
 	}
 }
@@ -322,7 +412,7 @@ func TestStripeUnmappedPriceCannotKeepPaidAccess(t *testing.T) {
 			f.session, f.invoice = "complete", "paid"
 			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
 			require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
-			f.price, f.subscription = "price_unknown", status
+			f.price, f.subscription, f.extraItem = "price_unknown", status, true
 			require.NoError(t, f.event(t, "evt_end", "customer.subscription.updated", "cus_1", false))
 			require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 		})

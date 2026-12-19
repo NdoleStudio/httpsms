@@ -2,8 +2,8 @@ package repositories
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
@@ -12,6 +12,7 @@ import (
 	"github.com/cockroachdb/cockroach-go/v2/crdb/crdbgorm"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // gormBillingUsageRepository is responsible for persisting entities.BillingUsage
@@ -51,27 +52,9 @@ func (repository *gormBillingUsageRepository) RegisterSentMessage(ctx context.Co
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	timestamp = timestamp.UTC().Truncate(time.Second)
-	return crdbgorm.ExecuteTx(
-		ctx, repository.db, nil,
-		func(tx *gorm.DB) error {
-			result := tx.WithContext(ctx).
-				Model(&entities.BillingUsage{}).
-				Where("user_id = ?", userID).
-				Where("start_timestamp <= ?", timestamp).
-				Where("end_timestamp >= ?", timestamp).
-				UpdateColumn("sent_messages", gorm.Expr("sent_messages + ?", 1))
-
-			if result.Error == nil && result.RowsAffected == 0 {
-				usage, err := repository.createBillingUsageForUser(ctx, tx, userID, timestamp, 1, 0)
-				if err != nil {
-					return err
-				}
-				return tx.Create(usage).Error
-			}
-			return result.Error
-		},
-	)
+	return repository.withBillingUsage(ctx, timestamp, userID, &entities.BillingUsage{SentMessages: 1}, func(query *gorm.DB) *gorm.DB {
+		return query.UpdateColumn("sent_messages", gorm.Expr("sent_messages + ?", 1))
+	})
 }
 
 // RegisterReceivedMessage registers a message as received
@@ -79,27 +62,9 @@ func (repository *gormBillingUsageRepository) RegisterReceivedMessage(ctx contex
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	timestamp = timestamp.UTC().Truncate(time.Second)
-	return crdbgorm.ExecuteTx(
-		ctx, repository.db, nil,
-		func(tx *gorm.DB) error {
-			result := tx.WithContext(ctx).
-				Model(&entities.BillingUsage{}).
-				Where("user_id = ?", userID).
-				Where("start_timestamp <= ?", timestamp).
-				Where("end_timestamp >= ?", timestamp).
-				UpdateColumn("received_messages", gorm.Expr("received_messages + ?", 1))
-
-			if result.Error == nil && result.RowsAffected == 0 {
-				usage, err := repository.createBillingUsageForUser(ctx, tx, userID, timestamp, 0, 1)
-				if err != nil {
-					return err
-				}
-				return tx.Create(usage).Error
-			}
-			return result.Error
-		},
-	)
+	return repository.withBillingUsage(ctx, timestamp, userID, &entities.BillingUsage{ReceivedMessages: 1}, func(query *gorm.DB) *gorm.DB {
+		return query.UpdateColumn("received_messages", gorm.Expr("received_messages + ?", 1))
+	})
 }
 
 // GetCurrent returns the current billing usage by entities.UserID
@@ -107,33 +72,10 @@ func (repository *gormBillingUsageRepository) GetCurrent(ctx context.Context, us
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	timestamp := time.Now().UTC().Truncate(time.Second)
-
 	var usage entities.BillingUsage
-	err := crdbgorm.ExecuteTx(
-		ctx, repository.db, nil,
-		func(tx *gorm.DB) error {
-			result := tx.WithContext(ctx).
-				Where("user_id = ?", userID).
-				Where("start_timestamp <= ?", timestamp).
-				Where("end_timestamp >= ?", timestamp).
-				First(&usage)
-
-			if errors.Is(result.Error, gorm.ErrRecordNotFound) {
-				newUsage, createErr := repository.createBillingUsageForUser(ctx, tx, userID, timestamp, 0, 0)
-				if createErr != nil {
-					return createErr
-				}
-				if err := tx.WithContext(ctx).Create(newUsage).Error; err != nil {
-					return err
-				}
-				usage = *newUsage
-				return nil
-			}
-
-			return result.Error
-		},
-	)
+	err := repository.withBillingUsage(ctx, time.Now(), userID, &usage, func(query *gorm.DB) *gorm.DB {
+		return query.Order("id").Limit(1).Find(&usage)
+	})
 	if err != nil {
 		return &usage, stacktrace.Propagatef(err, "cannot load billing usage for user [%s]", userID)
 	}
@@ -164,24 +106,65 @@ func (repository *gormBillingUsageRepository) GetHistory(ctx context.Context, us
 	return usages, nil
 }
 
-// createBillingUsageForUser loads the user to determine anchor day and computes cycle boundaries.
-// It accepts a tx to ensure the user read is part of the same transaction snapshot.
-func (repository *gormBillingUsageRepository) createBillingUsageForUser(ctx context.Context, tx *gorm.DB, userID entities.UserID, timestamp time.Time, sent uint, received uint) (*entities.BillingUsage, error) {
-	user := new(entities.User)
-	if err := tx.WithContext(ctx).First(user, userID).Error; err != nil {
-		return nil, stacktrace.Propagatef(err, "cannot load user [%s] to compute billing cycle", userID)
+// withBillingUsage applies existing to a matching window or inserts usage on a miss.
+func (repository *gormBillingUsageRepository) withBillingUsage(
+	ctx context.Context,
+	timestamp time.Time,
+	userID entities.UserID,
+	usage *entities.BillingUsage,
+	existing func(*gorm.DB) *gorm.DB,
+) error {
+	timestamp = timestamp.UTC().Truncate(time.Second)
+	initial := *usage
+	return crdbgorm.ExecuteTx(ctx, repository.db, nil, func(tx *gorm.DB) error {
+		*usage = initial // Discard IDs and counters from any prior transaction attempt.
+		tx = tx.WithContext(ctx)
+		window := tx.Model(&entities.BillingUsage{}).
+			Where("user_id = ?", userID).
+			Where("start_timestamp <= ?", timestamp).
+			Where("end_timestamp >= ?", timestamp).
+			Session(&gorm.Session{})
+		if result := existing(window); result.Error != nil || result.RowsAffected > 0 {
+			return result.Error
+		}
+
+		// Only creators need to serialize with anchor changes. Another creator
+		// may have filled the gap while we waited for the same user lock.
+		var user entities.User
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", userID).First(&user).Error; err != nil {
+			return stacktrace.Propagatef(err, "cannot lock user [%s] to compute billing cycle", userID)
+		}
+		if result := existing(window); result.Error != nil || result.RowsAffected > 0 {
+			return result.Error
+		}
+		return repository.createBillingUsageForUser(tx, &user, timestamp, usage)
+	})
+}
+
+func (repository *gormBillingUsageRepository) createBillingUsageForUser(tx *gorm.DB, user *entities.User, timestamp time.Time, usage *entities.BillingUsage) error {
+	anchor := user.GetBillingAnchorDay()
+	if !user.IsOnFreePlan() && user.SubscriptionID != nil && strings.HasPrefix(*user.SubscriptionID, "sub_") {
+		var state entities.StripeBilling
+		if err := tx.Select("billing_anchor_day").
+			Where("user_id = ? AND subscription_id = ?", user.ID, *user.SubscriptionID).
+			Find(&state).Error; err != nil {
+			return stacktrace.Propagatef(err, "cannot load Stripe billing anchor for user [%s]", user.ID)
+		}
+		if state.BillingAnchorDay >= 1 && state.BillingAnchorDay <= 31 {
+			anchor = state.BillingAnchorDay
+		}
 	}
 
 	// A changed renewal day can put the new monthly window across an existing
 	// one. Look both ways because delayed messages can create older windows.
-	start, end := computeBillingCycle(timestamp, user.GetBillingAnchorDay())
+	start, end := computeBillingCycle(timestamp, anchor)
 	var nearby []entities.BillingUsage
-	if err := tx.WithContext(ctx).Select("start_timestamp", "end_timestamp").
-		Where("user_id = ?", userID).
+	if err := tx.Select("start_timestamp", "end_timestamp").
+		Where("user_id = ?", user.ID).
 		Where("end_timestamp >= ?", start).
 		Where("start_timestamp <= ?", end).
 		Find(&nearby).Error; err != nil {
-		return nil, stacktrace.Propagatef(err, "cannot load adjacent billing cycles for user [%s]", userID)
+		return stacktrace.Propagatef(err, "cannot load adjacent billing cycles for user [%s]", user.ID)
 	}
 
 	// Clip just the transition window; subsequent cycles use the new renewal day.
@@ -194,14 +177,14 @@ func (repository *gormBillingUsageRepository) createBillingUsageForUser(ctx cont
 		}
 	}
 
-	return &entities.BillingUsage{
-		ID:               uuid.New(),
-		UserID:           userID,
-		SentMessages:     sent,
-		ReceivedMessages: received,
-		StartTimestamp:   start,
-		EndTimestamp:     end,
-	}, nil
+	usage.ID = uuid.New()
+	usage.UserID = user.ID
+	usage.StartTimestamp = start
+	usage.EndTimestamp = end
+	if err := tx.Create(usage).Error; err != nil {
+		return stacktrace.Propagatef(err, "cannot create billing usage for user [%s]", user.ID)
+	}
+	return nil
 }
 
 // computeBillingCycle returns the start and end timestamps of the billing cycle

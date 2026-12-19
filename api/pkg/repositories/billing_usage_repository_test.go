@@ -1,16 +1,127 @@
 package repositories
 
 import (
+	"context"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestBillingUsageConcurrentAnchorChange(t *testing.T) {
+	dsn := os.Getenv("TEST_BILLING_USAGE_SQL_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_BILLING_USAGE_SQL_DSN to an isolated PostgreSQL database")
+	}
+	db, err := gorm.Open(postgres.Open(dsn))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.BillingUsage{}))
+	logger := &messageThreadTestLogger{}
+	repo := NewGormBillingUsageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+	now := time.Now().UTC()
+	user := entities.User{
+		ID:               entities.UserID(uuid.NewString()),
+		APIKey:           uuid.NewString(),
+		CreatedAt:        now.Add(-24 * time.Hour),
+		SubscriptionName: entities.SubscriptionNameProMonthly,
+	}
+	require.NoError(t, db.Create(&user).Error)
+	t.Cleanup(func() {
+		require.NoError(t, db.Where("user_id = ?", user.ID).Delete(&entities.BillingUsage{}).Error)
+		require.NoError(t, db.Delete(&user).Error)
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tx := db.WithContext(ctx).Begin()
+	defer tx.Rollback()
+	renewal := now.Truncate(24 * time.Hour)
+	require.NoError(t, tx.Model(&user).Update("subscription_renews_at", renewal).Error)
+
+	results := make(chan error, 3)
+	go func() { results <- repo.RegisterSentMessage(ctx, now, user.ID) }()
+	go func() { results <- repo.RegisterReceivedMessage(ctx, now, user.ID) }()
+	var current *entities.BillingUsage
+	go func() {
+		var err error
+		current, err = repo.GetCurrent(ctx, user.ID)
+		results <- err
+	}()
+
+	// Release the anchor change only after all three operations have missed
+	// the window and are waiting for the user row.
+	require.Eventually(t, func() bool {
+		var waiting int64
+		err := db.WithContext(ctx).Table("pg_stat_activity").
+			Where("datname = current_database() AND wait_event_type = ?", "Lock").
+			Count(&waiting).Error
+		return err == nil && waiting == 3
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, tx.Commit().Error)
+	for range 3 {
+		require.NoError(t, <-results)
+	}
+
+	var rows []entities.BillingUsage
+	require.NoError(t, db.Where("user_id = ?", user.ID).Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, current.ID, rows[0].ID)
+	assert.Equal(t, renewal, rows[0].StartTimestamp.UTC())
+	assert.Equal(t, uint(1), rows[0].SentMessages)
+	assert.Equal(t, uint(1), rows[0].ReceivedMessages)
+}
+
+func TestBillingUsageStripeAnchor(t *testing.T) {
+	db, err := gorm.Open(gormlite.Open(":memory:"))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.BillingUsage{}, &entities.StripeBilling{}))
+	logger := &messageThreadTestLogger{}
+	repo := NewGormBillingUsageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+	subscriptionID := "sub_current"
+	renewal := time.Date(2026, time.February, 28, 0, 0, 0, 0, time.UTC)
+	user := entities.User{
+		ID: "owner", SubscriptionName: entities.SubscriptionNameProMonthly,
+		SubscriptionID: &subscriptionID, SubscriptionRenewsAt: &renewal,
+	}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&entities.StripeBilling{
+		UserID: user.ID, SubscriptionID: subscriptionID, BillingAnchorDay: 31,
+	}).Error)
+	purchase := time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, repo.RegisterSentMessage(t.Context(), purchase, user.ID))
+	require.NoError(t, repo.RegisterSentMessage(t.Context(), renewal, user.ID))
+	require.NoError(t, repo.RegisterReceivedMessage(t.Context(), time.Date(2026, time.March, 30, 0, 0, 0, 0, time.UTC), user.ID))
+
+	// After switching subscriptions, neither the old anchor nor another
+	// account's state should override the user's renewal day.
+	require.NoError(t, db.Model(&user).Update("subscription_id", "sub_new").Error)
+	require.NoError(t, db.Create(&entities.StripeBilling{
+		UserID: "other", SubscriptionID: "sub_new", BillingAnchorDay: 16,
+	}).Error)
+	require.NoError(t, repo.RegisterSentMessage(t.Context(), time.Date(2026, time.May, 30, 0, 0, 0, 0, time.UTC), user.ID))
+
+	var rows []entities.BillingUsage
+	require.NoError(t, db.Order("start_timestamp").Find(&rows).Error)
+	require.Len(t, rows, 3)
+	assert.Equal(t, purchase, rows[0].StartTimestamp)
+	assert.Equal(t, renewal, rows[1].StartTimestamp)
+	assert.Equal(t, time.Date(2026, time.March, 30, 23, 59, 59, 0, time.UTC), rows[1].EndTimestamp)
+	assert.Equal(t, time.Date(2026, time.May, 28, 0, 0, 0, 0, time.UTC), rows[2].StartTimestamp)
+}
 
 func TestBillingUsageAnchorChange(t *testing.T) {
 	date := func(month time.Month, day int) time.Time {

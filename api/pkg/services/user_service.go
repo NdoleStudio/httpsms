@@ -434,7 +434,7 @@ func (service *UserService) updateLemon(ctx context.Context, id entities.UserID,
 	if service.tracksStripeBilling() {
 		return service.stripe.repo.Update(ctx, id, "", func(user *entities.User, b *entities.StripeBilling) error {
 			if creating && b.AttemptID != "" {
-				if service.stripe.client == nil || !eligible(user) {
+				if !eligible(user) {
 					return ErrStripePending
 				}
 				if err := service.stripe.refreshReservation(ctx, user, b); err != nil {
