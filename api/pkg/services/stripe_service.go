@@ -535,10 +535,22 @@ func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, p
 		if line == nil || line.Livemode || line.Amount < 0 || line.Subtotal < 0 || line.Quantity != 1 || line.Pricing == nil || line.Pricing.PriceDetails == nil {
 			continue
 		}
-		if line.Parent != nil {
-			item := line.Parent.SubscriptionItemDetails
-			if item == nil || item.Subscription != stripeInvoiceSubscription(invoice) ||
-				(item.ProrationDetails != nil && item.ProrationDetails.CreditedItems != nil) {
+		recurring := false
+		if parent := line.Parent; parent != nil {
+			subscription := stripeInvoiceSubscription(invoice)
+			switch {
+			case parent.SubscriptionItemDetails != nil:
+				item := parent.SubscriptionItemDetails
+				if item.Subscription != subscription || (item.ProrationDetails != nil && item.ProrationDetails.CreditedItems != nil) {
+					continue
+				}
+				recurring = !item.Proration
+			case parent.InvoiceItemDetails != nil:
+				item := parent.InvoiceItemDetails
+				if !item.Proration || item.Subscription != subscription || (item.ProrationDetails != nil && item.ProrationDetails.CreditedItems != nil) {
+					continue
+				}
+			default:
 				continue
 			}
 		}
@@ -546,7 +558,7 @@ func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, p
 		if p == nil || p.Livemode || p.ID == "" {
 			continue
 		}
-		if line.Parent != nil && !line.Parent.SubscriptionItemDetails.Proration && line.Period != nil && line.Period.Start > 0 && line.Period.End > line.Period.Start {
+		if recurring && line.Period != nil && line.Period.Start > 0 && line.Period.End > line.Period.Start {
 			paid.anchorDay = paidAnchorDay(line.Period)
 		}
 		if charged {
@@ -630,7 +642,8 @@ func (s *StripeService) settled(ctx context.Context, b *entities.StripeBilling, 
 	default:
 		return false, nil
 	}
-	for _, status := range []string{"open", "draft"} {
+	// A draft can become open between reads, never the reverse.
+	for _, status := range []string{"draft", "open"} {
 		params := &stripe.InvoiceListParams{Customer: stripe.String(b.CustomerID), Subscription: stripe.String(b.SubscriptionID), Status: stripe.String(status)}
 		params.Limit = stripe.Int64(1)
 		for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {

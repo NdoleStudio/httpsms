@@ -77,6 +77,7 @@ type stripeFixture struct {
 	earlierDraft, failCustomer                                          bool
 	rejectedParam                                                       string
 	earlierOpen                                                         bool
+	finalizingDraft                                                     bool
 	paginated, discountedHistory, extraItem                             bool
 	discountedSubtotal                                                  int
 	anchor                                                              int64
@@ -202,6 +203,12 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 				return
 			}
 			if r.Form.Get("status") == "open" {
+				if f.finalizingDraft {
+					// The previously invisible draft finalizes after the open snapshot.
+					f.earlierDraft, f.earlierOpen = false, true
+					_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
+					return
+				}
 				if !f.earlierOpen {
 					_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
 				} else {
@@ -321,6 +328,29 @@ func TestStripeZeroCreditProration(t *testing.T) {
 	paid, err := (&StripeService{}).paidItem(t.Context(), &invoice, "price_1")
 	require.NoError(t, err)
 	require.Equal(t, "price_3", paid.price)
+}
+
+func TestStripeInvoiceItemProration(t *testing.T) {
+	var invoice stripe.Invoice
+	require.NoError(t, json.Unmarshal([]byte(`{"status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+		{"amount":1000,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_1","proration":false}},"pricing":{"price_details":{"price":"price_9"}}},
+		{"amount":500,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_other","proration":true}},"pricing":{"price_details":{"price":"price_8"}}},
+		{"amount":0,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_1","proration":true,"proration_details":{"credited_items":{"invoice":"in_old"}}}},"pricing":{"price_details":{"price":"price_1"}}},
+		{"amount":500,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}},"period":{"start":1800000000,"end":1900000000}}
+	]}}`), &invoice))
+	paid, err := (&StripeService{}).paidItem(t.Context(), &invoice, "price_3")
+	require.NoError(t, err)
+	require.Equal(t, "price_3", paid.price)
+	require.Zero(t, paid.anchorDay)
+}
+
+func TestStripeFinalizingDraftBlocksRelease(t *testing.T) {
+	f := newStripeFixture(t)
+	f.earlierDraft, f.finalizingDraft = true, true
+	state := entities.StripeBilling{CustomerID: "cus_1", SubscriptionID: "sub_1"}
+	settled, err := f.settled(t.Context(), &state, &stripe.Invoice{Status: "paid"})
+	require.NoError(t, err)
+	require.False(t, settled)
 }
 
 func TestStripeClassicProration(t *testing.T) {
@@ -1081,7 +1111,14 @@ func TestStripeProviderReservation(t *testing.T) {
 func TestStripeLemonCreationWaitsForReservation(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	users := &UserService{stripe: f.StripeService, tracer: f.tracer}
+	status := "active"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.True(t, strings.HasSuffix(r.URL.Path, "/subscriptions/158"))
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		_, _ = fmt.Fprintf(w, `{"data":{"id":"158","type":"subscriptions","attributes":{"variant_name":"Pro monthly","status":%q,"renews_at":"2035-03-20T00:00:00Z","ends_at":"2035-03-20T00:00:00Z"}}}`, status)
+	}))
+	t.Cleanup(server.Close)
+	users := &UserService{stripe: f.StripeService, tracer: f.tracer, lemonsqueezyClient: lemonsqueezy.New(lemonsqueezy.WithBaseURL(server.URL), lemonsqueezy.WithAPIKey("fixture"))}
 	lemon := NewLemonsqueezyService(&testLogger{}, f.tracer, nil, nil, users)
 	var request lemonsqueezy.WebhookRequestSubscription
 	require.NoError(t, json.Unmarshal([]byte(`{"meta":{"custom_data":{"user_id":"owner"}},"data":{"id":"158","attributes":{"variant_name":"Pro monthly","status":"active"}}}`), &request))
@@ -1092,8 +1129,20 @@ func TestStripeLemonCreationWaitsForReservation(t *testing.T) {
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 	f.subscription, f.invoice = "incomplete_expired", "void"
 	require.NoError(t, f.event(t, "evt_failed", "customer.subscription.deleted", "cus_1", false))
+	status = "cancelled"
 	require.NoError(t, lemon.HandleSubscriptionCreatedEvent(ctx, "/lemonsqueezy/event", &request))
-	require.Equal(t, "158", *f.user(t).SubscriptionID)
+	current := f.user(t)
+	require.Equal(t, "158", *current.SubscriptionID)
+	require.Nil(t, current.SubscriptionRenewsAt)
+	require.NotNil(t, current.SubscriptionEndsAt)
+	require.NoError(t, users.ExpireSubscription(ctx, &events.UserSubscriptionExpiredPayload{UserID: "owner", SubscriptionID: "158"}))
+	status = "expired"
+	require.NoError(t, lemon.HandleSubscriptionCreatedEvent(ctx, "/lemonsqueezy/event", &request))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	require.NoError(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionID: "159", SubscriptionName: "ultra-monthly"}))
+	status = "active"
+	require.NoError(t, lemon.HandleSubscriptionCreatedEvent(ctx, "/lemonsqueezy/event", &request))
+	require.Equal(t, "159", *f.user(t).SubscriptionID)
 }
 
 func TestStripeIgnoresStaleLemonEvents(t *testing.T) {

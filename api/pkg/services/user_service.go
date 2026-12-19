@@ -432,7 +432,11 @@ func (service *UserService) updateLemon(ctx context.Context, id entities.UserID,
 		return hasLemonSubscription(user) && *user.SubscriptionID == subscriptionID
 	}
 	if service.tracksStripeBilling() {
-		return service.stripe.repo.Update(ctx, id, "", func(user *entities.User, b *entities.StripeBilling) error {
+		eventID := ""
+		if creating {
+			eventID = "lemon:created:" + subscriptionID
+		}
+		return service.stripe.repo.Update(ctx, id, eventID, func(user *entities.User, b *entities.StripeBilling) error {
 			if creating && b.AttemptID != "" {
 				if !eligible(user) {
 					return ErrStripePending
@@ -443,6 +447,10 @@ func (service *UserService) updateLemon(ctx context.Context, id entities.UserID,
 				if b.AttemptID != "" {
 					return ErrStripePending
 				}
+			}
+			if creating && hasLemonSubscription(user) && *user.SubscriptionID != subscriptionID &&
+				(user.SubscriptionStatus == nil || *user.SubscriptionStatus != "cancelled") {
+				return stacktrace.NewErrorf("another Lemon subscription is already active for user [%s]", id)
 			}
 			if b.AttemptID == "" && eligible(user) {
 				update(user)
@@ -471,7 +479,10 @@ func (service *UserService) StartSubscription(ctx context.Context, params *event
 		user.SubscriptionName = params.SubscriptionName
 		user.SubscriptionRenewsAt = &params.SubscriptionRenewsAt
 		user.SubscriptionStatus = &params.SubscriptionStatus
-		user.SubscriptionEndsAt = nil
+		user.SubscriptionEndsAt = params.SubscriptionEndsAt
+		if params.SubscriptionEndsAt != nil {
+			user.SubscriptionRenewsAt = nil
+		}
 	})
 }
 

@@ -83,6 +83,33 @@ func (service *LemonsqueezyService) HandleSubscriptionCreatedEvent(ctx context.C
 	// The async listener only logs conflicts. During coexistence, let Lemon
 	// retry the webhook instead of acknowledging a purchase we couldn't apply.
 	if service.users.tracksStripeBilling() {
+		current, _, err := service.users.lemonsqueezyClient.Subscriptions.Get(ctx, payload.SubscriptionID)
+		if err != nil {
+			return stacktrace.Propagatef(err, "cannot verify Lemon subscription [%s]", payload.SubscriptionID)
+		}
+		attributes := current.Data.Attributes
+		if current.Data.ID != payload.SubscriptionID || attributes.CustomerID != request.Data.Attributes.CustomerID ||
+			attributes.StoreID != request.Data.Attributes.StoreID || attributes.TestMode != request.Data.Attributes.TestMode {
+			return stacktrace.NewErrorf("Lemon subscription ownership mismatch for [%s]", payload.SubscriptionID)
+		}
+		switch attributes.Status {
+		case "expired", "unpaid":
+			return nil
+		case "cancelled":
+			if attributes.EndsAt == nil || !attributes.EndsAt.After(time.Now()) {
+				return nil
+			}
+			payload.SubscriptionEndsAt = attributes.EndsAt
+		case "active", "on_trial", "past_due":
+		default:
+			return stacktrace.NewErrorf("cannot start Lemon subscription [%s] in state [%s]", payload.SubscriptionID, attributes.Status)
+		}
+		payload.SubscriptionName = service.subscriptionName(attributes.VariantName)
+		if payload.SubscriptionName == entities.SubscriptionNameFree {
+			return stacktrace.NewErrorf("cannot resolve current Lemon plan for [%s]", payload.SubscriptionID)
+		}
+		payload.SubscriptionRenewsAt = attributes.RenewsAt
+		payload.SubscriptionStatus = attributes.Status
 		if err := service.users.StartSubscription(ctx, payload); err != nil {
 			return stacktrace.Propagatef(err, "cannot start Lemon subscription for user [%s]", userID)
 		}

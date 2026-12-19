@@ -16,5 +16,6 @@ type UserSubscriptionCreatedPayload struct {
 	SubscriptionID        string                    `json:"subscription_id"`
 	SubscriptionName      entities.SubscriptionName `json:"subscription_name"`
 	SubscriptionRenewsAt  time.Time                 `json:"subscription_renews_at"`
+	SubscriptionEndsAt    *time.Time                `json:"subscription_ends_at,omitempty"`
 	SubscriptionStatus    string                    `json:"subscription_status"`
 }
