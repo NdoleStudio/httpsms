@@ -14,6 +14,10 @@ type StripeBilling struct {
 	Pending        bool
 }
 
+func (b *StripeBilling) ReleaseAttempt() {
+	*b = StripeBilling{UserID: b.UserID, CustomerID: b.CustomerID}
+}
+
 type StripeEvent struct {
 	ID        string `gorm:"primaryKey"`
 	CreatedAt time.Time

@@ -426,6 +426,11 @@ func (service *UserService) updateLemon(ctx context.Context, id entities.UserID,
 	}
 	if service.stripe != nil && service.stripe.repo != nil {
 		return service.stripe.repo.Update(ctx, id, "", func(user *entities.User, b *entities.StripeBilling) error {
+			if creating && eligible(user) {
+				if err := service.stripe.refreshReservation(ctx, user, b); err != nil {
+					return stacktrace.Propagatef(err, "cannot verify checkout before starting Lemon subscription")
+				}
+			}
 			if b.AttemptID == "" && eligible(user) {
 				update(user)
 			}

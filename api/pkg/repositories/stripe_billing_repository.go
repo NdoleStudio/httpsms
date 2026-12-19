@@ -24,8 +24,8 @@ func (r *StripeBillingRepository) UserID(ctx context.Context, customerID string)
 	ctx, span := r.tracer.Start(ctx)
 	defer span.End()
 	var state entities.StripeBilling
-	if err := r.db.WithContext(ctx).Where("customer_id = ?", customerID).First(&state).Error; err != nil {
-		return "", r.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "no billing account for Stripe customer"))
+	if err := r.db.WithContext(ctx).Where("customer_id = ?", customerID).Limit(1).Find(&state).Error; err != nil {
+		return "", r.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot look up Stripe customer"))
 	}
 	return state.UserID, nil
 }
