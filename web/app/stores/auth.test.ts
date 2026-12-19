@@ -72,6 +72,20 @@ function setupStore() {
   }
 }
 
+void test('an earlier page load without a signal cannot overwrite a newer billing refresh', async () => {
+  const { store, calls, respondWith } = setupStore()
+  const stale = deferred<UserResponse>()
+  respondWith(stale.promise)
+  const load = store.loadUser()
+  respondWith(Promise.resolve({ data: { id: 'account-a', api_key: 'new' } }))
+  await store.loadUser(new AbortController().signal)
+  stale.resolve({ data: { id: 'account-a', api_key: 'stale' } })
+  await load
+  await useApi().apiFetch('/v1/messages')
+  assert.equal(store.user?.api_key, 'new')
+  assert.equal(calls.at(-1)?.get('x-api-key'), 'new')
+})
+
 void test('an aborted account refresh cannot overwrite a newer user or API key', async () => {
   const { store, calls, signals, respondWith } = setupStore()
   const stale = deferred<UserResponse>()

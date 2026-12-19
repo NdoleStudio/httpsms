@@ -78,6 +78,7 @@ type stripeFixture struct {
 	rejectedParam                                                       string
 	earlierOpen                                                         bool
 	paginated, discountedHistory, extraItem                             bool
+	discountedSubtotal                                                  int
 	anchor                                                              int64
 	checkoutLines                                                       string
 	paidHistory                                                         []string
@@ -208,10 +209,11 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 			}
 			assert.Equal(t, "paid", r.Form.Get("status"))
 			if f.discountedHistory {
-				_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"in_past0","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+				_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"id":"in_past0","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
 					{"amount":0,"quantity":1,"pricing":{"price_details":{"price":"price_1"}}},
-					{"amount":0,"quantity":1,"pricing":{"price_details":{"price":"price_3"}}}
-				]}}]}`)
+					{"amount":0,"subtotal":%d,"quantity":1,"pricing":{"price_details":{"price":"price_3"}}}
+				]}},{"id":"in_original","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},
+				"lines":{"data":[{"amount":1000,"quantity":1,"pricing":{"price_details":{"price":"price_1"}}}]}}]}`, f.discountedSubtotal)
 				return
 			}
 			if f.paginated && f.subscription == "past_due" {
@@ -338,6 +340,26 @@ func TestStripeInvoiceLinePagination(t *testing.T) {
 			}
 			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
 			require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+		})
+	}
+}
+
+func TestStripeFirstDeliveryAfterDiscountAndFailedUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		subtotal int
+		want     entities.SubscriptionName
+	}{
+		{500, entities.SubscriptionNameUltraMonthly},
+		{0, entities.SubscriptionNameProMonthly},
+	} {
+		t.Run(fmt.Sprint(tc.subtotal), func(t *testing.T) {
+			f := newStripeFixture(t)
+			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			require.NoError(t, err)
+			f.session, f.price, f.subscription, f.invoice = "complete", "price_5", "past_due", "open"
+			f.discountedHistory, f.discountedSubtotal = true, tc.subtotal
+			require.NoError(t, f.event(t, "evt_late", "invoice.payment_failed", "cus_1", false))
+			require.Equal(t, tc.want, f.user(t).SubscriptionName)
 		})
 	}
 }

@@ -527,7 +527,7 @@ func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, p
 	var end int64
 	ambiguous := false
 	for _, line := range lines {
-		if line == nil || line.Livemode || line.Amount < 0 || line.Quantity != 1 || line.Pricing == nil || line.Pricing.PriceDetails == nil {
+		if line == nil || line.Livemode || line.Amount < 0 || line.Subtotal < 0 || line.Quantity != 1 || line.Pricing == nil || line.Pricing.PriceDetails == nil {
 			continue
 		}
 		if line.Parent != nil {
@@ -543,7 +543,8 @@ func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, p
 		}
 		// Classic prorations can omit credit metadata. For historical invoices
 		// the tie-breaker is the last confirmed tier, not an unpaid upgrade.
-		if line.Amount == 0 && price != "" && p.ID != price {
+		charge := line.Amount > 0 || line.Subtotal > 0
+		if !charge && price != "" && p.ID != price {
 			ambiguous = true
 			if p.ID != preferredPrice {
 				continue
@@ -553,11 +554,16 @@ func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, p
 		if line.Period != nil {
 			end = line.Period.End
 		}
-		if line.Amount > 0 {
+		if charge {
 			return price, end, nil
 		}
 	}
 	if ambiguous && price != preferredPrice {
+		if preferredPrice == "" {
+			// On first delivery, keep looking for an earlier proven tier rather
+			// than inferring an upgrade from an indistinguishable credit.
+			return "", 0, nil
+		}
 		return "", 0, stacktrace.NewErrorf("cannot distinguish discounted Stripe subscription charges")
 	}
 	return price, end, nil

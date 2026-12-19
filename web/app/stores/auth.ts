@@ -15,6 +15,7 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<EntitiesUser | null>(null)
   const { apiFetch } = useApi()
   let sessionVersion = 0
+  let userRequest = 0
 
   function clearCredentials() {
     sessionVersion++
@@ -55,11 +56,12 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function loadUser(signal?: AbortSignal) {
     const session = sessionVersion
+    const request = ++userRequest
     const response = await apiFetch<{ data: EntitiesUser }>('/v1/users/me', {
       signal,
     })
     if (signal?.aborted) return
-    if (session !== sessionVersion) return
+    if (session !== sessionVersion || request !== userRequest) return
     setApiKey(response.data.api_key)
     user.value = response.data
   }
@@ -83,6 +85,7 @@ export const useAuthStore = defineStore('auth', () => {
     })
 
     if (session !== sessionVersion) return
+    userRequest++
     setApiKey(response.data.api_key)
     user.value = response.data
   }
@@ -103,6 +106,7 @@ export const useAuthStore = defineStore('auth', () => {
       },
     )
     if (session === sessionVersion) {
+      userRequest++
       user.value = response.data
       setApiKey(response.data.api_key)
     }
