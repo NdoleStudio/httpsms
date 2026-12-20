@@ -31,19 +31,24 @@ func (s *stripeLedger) subscription(ctx context.Context, b *entities.StripeBilli
 }
 
 func (s *stripeLedger) paidItem(ctx context.Context, invoice *stripe.Invoice, preferredPrice string) (paidSubscriptionItem, error) {
-	if invoice.Status != "paid" {
-		return paidSubscriptionItem{}, nil
-	}
-	lines, err := s.invoiceLines(ctx, invoice)
-	if err != nil {
-		return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read Stripe invoice lines")
-	}
-	paid, err := selectPaidItem(lines, stripeInvoiceSubscription(invoice), preferredPrice)
+	selection, err := s.paidLines(ctx, invoice)
 	if err != nil {
 		return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot identify paid invoice item")
 	}
-	paid.invoiceID = invoice.ID
+	paid := selection.resolve(preferredPrice)
+	paid.anchorDay = selection.anchorDay
 	return paid, nil
+}
+
+func (s *stripeLedger) paidLines(ctx context.Context, invoice *stripe.Invoice) (invoiceSelection, error) {
+	if invoice.Status != "paid" {
+		return invoiceSelection{}, nil
+	}
+	lines, err := s.invoiceLines(ctx, invoice)
+	if err != nil {
+		return invoiceSelection{}, stacktrace.Propagatef(err, "cannot read Stripe invoice lines")
+	}
+	return selectInvoiceLines(invoice, lines), nil
 }
 
 func (s *stripeLedger) invoiceLines(ctx context.Context, invoice *stripe.Invoice) ([]*stripe.InvoiceLineItem, error) {
@@ -82,31 +87,25 @@ func stripeInvoicesByStatus(b *entities.StripeBilling, status string) *stripe.In
 // The newest paid tier may be a proration. Only a full recurring line can
 // establish the current usage anchor, independently of the selected tier.
 func (s *stripeLedger) lastPaidItem(ctx context.Context, b *entities.StripeBilling, knownPrice string) (paidSubscriptionItem, error) {
-	var latest paidSubscriptionItem
+	var history []invoiceSelection
 	params := stripeInvoicesByStatus(b, "paid")
 	for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
 		if err != nil {
 			return paidSubscriptionItem{}, stripeFailure(err, "list paid subscription invoices")
 		}
-		item, err := s.historicalItem(ctx, invoice, b, knownPrice)
+		if !stripeInvoiceOwned(invoice, b) {
+			return paidSubscriptionItem{}, stacktrace.NewErrorf("cannot verify paid subscription history")
+		}
+		selection, err := s.paidLines(ctx, invoice)
 		if err != nil {
 			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read paid invoice history")
 		}
-		if latest.addPayment(item) {
+		history = append(history, selection)
+		if selection.anchorDay != 0 {
 			break
 		}
-		if latest.price != "" {
-			knownPrice = "" // Older ambiguous tiers cannot override the newest paid one.
-		}
 	}
-	return latest, nil
-}
-
-func (s *stripeLedger) historicalItem(ctx context.Context, invoice *stripe.Invoice, b *entities.StripeBilling, knownPrice string) (paidSubscriptionItem, error) {
-	if !stripeInvoiceOwned(invoice, b) {
-		return paidSubscriptionItem{}, stacktrace.NewErrorf("cannot verify paid subscription history")
-	}
-	return s.paidItem(ctx, invoice, b.ConfirmedPrice(invoice.ID, knownPrice))
+	return resolvePaidHistory(history, b, knownPrice), nil
 }
 
 // Stopping automatic collection does not prevent manual finalization or payment.

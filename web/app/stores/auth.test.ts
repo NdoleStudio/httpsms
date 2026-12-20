@@ -102,6 +102,55 @@ for (const outcome of ['aborted', 'failed']) {
 }
 
 for (const operation of ['update', 'rotate']) {
+  void test(`an uncontested ${operation} accepts the current account snapshot`, async () => {
+    const { store, respondWith, calls } = setupStore()
+    await store.loadUser()
+    respondWith(
+      Promise.resolve({
+        data: {
+          id: 'account-a',
+          api_key: 'current-key',
+          timezone: 'UTC',
+          subscription_name: '10k-monthly',
+        },
+      }),
+    )
+    if (operation === 'rotate') await store.rotateApiKey('account-a')
+    else await store.updateUser({ timezone: 'UTC' })
+
+    await useApi().apiFetch('/v1/messages')
+    assert.equal(calls.at(-1)?.get('x-api-key'), 'current-key')
+    assert.equal(store.user?.subscription_name, '10k-monthly')
+    assert.equal(store.user?.timezone, 'UTC')
+  })
+
+  void test(`${operation} started during billing refresh keeps the paid tier`, async () => {
+    const { store, respondWith } = setupStore()
+    await store.loadUser()
+    const fresh = deferred<UserResponse>()
+    respondWith(fresh.promise)
+    const load = store.loadUser()
+    const mutation = deferred<UserResponse>()
+    respondWith(mutation.promise)
+    const save =
+      operation === 'rotate'
+        ? store.rotateApiKey('account-a')
+        : store.updateUser({ timezone: 'UTC' })
+    fresh.resolve({
+      data: {
+        id: 'account-a',
+        api_key: 'old',
+        subscription_name: '5k-monthly',
+      },
+    })
+    await load
+    mutation.resolve({
+      data: { id: 'account-a', api_key: 'new', subscription_name: 'free' },
+    })
+    await save
+    assert.equal(store.user?.subscription_name, '5k-monthly')
+  })
+
   for (const order of ['load first', 'mutation first']) {
     void test(`overlapping ${operation} and billing refresh preserve both results: ${order}`, async () => {
       const { store, respondWith, calls } = setupStore()

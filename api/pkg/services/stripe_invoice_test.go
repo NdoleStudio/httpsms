@@ -113,6 +113,33 @@ func TestStripeFirstDeliveryAfterDiscountAndFailedUpgrade(t *testing.T) {
 	}
 }
 
+func TestStripeDelayedPaidDowngrades(t *testing.T) {
+	f := newStripeFixture(t)
+	f.price, f.invoicePrice = "price_7", "price_7"
+	_, err := f.Checkout(t.Context(), "owner", "50k-monthly")
+	require.NoError(t, err)
+	f.session, f.invoice, f.payment = "complete", "paid", "paid"
+	require.NoError(t, f.event(t, "evt_original", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionName50KMonthly, f.user(t).SubscriptionName)
+
+	const change = `{"id":%q,"customer":"cus_1","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+		{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":%q}}},
+		{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":%q}}}
+	]}}`
+	f.paidInvoices = []string{
+		fmt.Sprintf(change, "in_3", "price_3", "price_5"),
+		fmt.Sprintf(change, "in_2", "price_7", "price_5"),
+		`{"id":"in_1","customer":"cus_1","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+			{"amount":8900,"quantity":1,"pricing":{"price_details":{"price":"price_7"}}}
+		]}}`,
+	}
+	f.price, f.subscription, f.invoice = "price_9", "past_due", "open"
+	for _, event := range []string{"evt_failed", "evt_retry"} {
+		require.NoError(t, f.event(t, event, "invoice.payment_failed", "cus_1", false))
+		require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
+	}
+}
+
 func TestStripeAmbiguousHistoricalDiscount(t *testing.T) {
 	f := newStripeFixture(t)
 	f.checkout5KMonthly(t)

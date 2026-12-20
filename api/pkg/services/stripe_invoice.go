@@ -4,7 +4,6 @@ import (
 	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
-	"github.com/NdoleStudio/stacktrace"
 	"github.com/stripe/stripe-go/v87"
 )
 
@@ -13,18 +12,6 @@ type paidSubscriptionItem struct {
 	price     string
 	end       int64
 	anchorDay int
-}
-
-// Payments arrive newest first. Stop searching once both tier and anchor are known.
-func (latest *paidSubscriptionItem) addPayment(item paidSubscriptionItem) bool {
-	if item.price == "" {
-		return false
-	}
-	if latest.price == "" {
-		*latest = item
-	}
-	latest.anchorDay = item.anchorDay
-	return latest.anchorDay != 0
 }
 
 func stripeInvoiceSubscription(invoice *stripe.Invoice) string {
@@ -85,14 +72,16 @@ func paidAnchorDay(period *stripe.Period) int {
 }
 
 type invoiceSelection struct {
-	paidSubscriptionItem
-	charged, ambiguous bool
+	invoiceID  string
+	anchorDay  int
+	charge     paidSubscriptionItem
+	discounts  []paidSubscriptionItem
+	prorations int
 }
 
-// Only the first charge determines the price. A later full recurring line
-// can still establish the usage anchor independently of a proration.
-func selectPaidItem(lines []*stripe.InvoiceLineItem, subscription, preferredPrice string) (paidSubscriptionItem, error) {
-	var selection invoiceSelection
+func selectInvoiceLines(invoice *stripe.Invoice, lines []*stripe.InvoiceLineItem) invoiceSelection {
+	selection := invoiceSelection{invoiceID: invoice.ID}
+	subscription := stripeInvoiceSubscription(invoice)
 	for _, line := range lines {
 		price := stripeLinePrice(line)
 		if price == "" || !stripeSubscriptionCharge(line.Parent, subscription) {
@@ -101,33 +90,88 @@ func selectPaidItem(lines []*stripe.InvoiceLineItem, subscription, preferredPric
 		if recurringStripeLine(line) {
 			selection.anchorDay = paidAnchorDay(line.Period)
 		}
-		if !selection.charged {
-			selection.consider(line, price, preferredPrice)
+		if selection.charge.price == "" {
+			selection.consider(line, price)
 		}
 	}
-	return selection.resolve(preferredPrice)
+	return selection
 }
 
-func (selection *invoiceSelection) consider(line *stripe.InvoiceLineItem, price, preferredPrice string) {
-	selection.charged = line.Amount > 0 || line.Subtotal > 0
-	if !selection.charged && selection.price != "" && price != selection.price {
-		selection.ambiguous = true
-		if price != preferredPrice {
-			return
-		}
-	}
-	selection.price, selection.end = price, 0
+func (selection *invoiceSelection) consider(line *stripe.InvoiceLineItem, price string) {
+	item := paidSubscriptionItem{invoiceID: selection.invoiceID, price: price}
 	if line.Period != nil {
-		selection.end = line.Period.End
+		item.end = line.Period.End
+	}
+	if line.Amount > 0 || line.Subtotal > 0 {
+		selection.charge = item
+		return
+	}
+	selection.discounts = append(selection.discounts, item)
+	if isStripeProration(line.Parent) {
+		selection.prorations++
 	}
 }
 
-func (selection invoiceSelection) resolve(preferredPrice string) (paidSubscriptionItem, error) {
-	if selection.charged || !selection.ambiguous || selection.price == preferredPrice {
-		return selection.paidSubscriptionItem, nil
+func isStripeProration(parent *stripe.InvoiceLineItemParent) bool {
+	if parent == nil {
+		return false
 	}
-	if preferredPrice == "" {
-		return paidSubscriptionItem{}, nil // No confirmed tier yet; check earlier paid invoices.
+	if item := parent.SubscriptionItemDetails; item != nil {
+		return item.Proration
 	}
-	return paidSubscriptionItem{}, stacktrace.NewErrorf("cannot distinguish discounted Stripe subscription charges")
+	return parent.InvoiceItemDetails != nil && parent.InvoiceItemDetails.Proration
+}
+
+func (selection invoiceSelection) resolve(preferred string) paidSubscriptionItem {
+	if selection.charge.price != "" {
+		return selection.charge
+	}
+	if len(selection.discounts) == 0 {
+		return paidSubscriptionItem{}
+	}
+	candidate := selection.discounts[0]
+	for _, item := range selection.discounts {
+		if item.price == preferred {
+			return item
+		}
+		if candidate.price != item.price {
+			candidate = paidSubscriptionItem{}
+		}
+	}
+	return candidate
+}
+
+// Stripe lists invoices newest first. Replay paid changes from the last
+// recurring charge so each credit can be matched against its preceding tier.
+func resolvePaidHistory(history []invoiceSelection, b *entities.StripeBilling, knownPrice string) paidSubscriptionItem {
+	var paid paidSubscriptionItem
+	for i := len(history) - 1; i >= 0; i-- {
+		invoice := history[i]
+		preferred := b.ConfirmedPrice(invoice.invoiceID, "")
+		if preferred == "" {
+			preferred = invoice.changedPrice(paid.price, knownPrice)
+		}
+		if item := invoice.resolve(preferred); item.price != "" {
+			item.anchorDay = paid.anchorDay
+			paid = item
+		}
+		if invoice.anchorDay != 0 {
+			paid.anchorDay = invoice.anchorDay
+		}
+	}
+	return paid
+}
+
+func (selection invoiceSelection) changedPrice(previous, fallback string) string {
+	if previous == "" || len(selection.discounts) != 2 || selection.prorations != 2 {
+		return fallback
+	}
+	first, second := selection.discounts[0], selection.discounts[1]
+	switch previous {
+	case first.price:
+		return second.price
+	case second.price:
+		return first.price
+	}
+	return fallback
 }

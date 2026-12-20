@@ -75,8 +75,7 @@ export const useAuthStore = defineStore('auth', () => {
       account.active_phone_id = user.value.active_phone_id
     }
     if (user.value && key !== keyVersion) account.api_key = user.value.api_key
-    setApiKey(account.api_key)
-    user.value = account
+    applyAccount(account)
   }
 
   async function updateUser(payload: { owner?: string; timezone?: string }) {
@@ -89,6 +88,9 @@ export const useAuthStore = defineStore('auth', () => {
     const activePhone = phonesStore.activePhone
     if (!activePhone) return
 
+    const request = ++userRequest
+    const loaded = lastLoaded
+    const key = keyVersion
     const response = await apiFetch<{ data: EntitiesUser }>('/v1/users/me', {
       method: 'PUT',
       body: {
@@ -97,14 +99,13 @@ export const useAuthStore = defineStore('auth', () => {
       },
     })
 
-    if (session !== sessionVersion) return
-    profileVersion++
-    if (user.value) {
+    if (session !== sessionVersion || request < profileVersion) return
+    profileVersion = request
+    if (user.value && (loaded !== lastLoaded || key !== keyVersion)) {
       user.value.timezone = response.data.timezone
       user.value.active_phone_id = response.data.active_phone_id
     } else {
-      setApiKey(response.data.api_key)
-      user.value = response.data
+      applyAccount(response.data)
     }
   }
 
@@ -117,19 +118,28 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function rotateApiKey(userId: string): Promise<EntitiesUser> {
     const session = sessionVersion
+    const request = ++userRequest
+    const loaded = lastLoaded
+    const profile = profileVersion
     const response = await apiFetch<{ data: EntitiesUser }>(
       `/v1/users/${userId}/api-keys`,
       {
         method: 'DELETE',
       },
     )
-    if (session === sessionVersion) {
-      keyVersion++
-      if (user.value) user.value.api_key = response.data.api_key
-      else user.value = response.data
-      setApiKey(response.data.api_key)
+    if (session !== sessionVersion || request < keyVersion) return response.data
+    keyVersion = request
+    if (user.value && (loaded !== lastLoaded || profile !== profileVersion)) {
+      applyAccount({ ...user.value, api_key: response.data.api_key })
+    } else {
+      applyAccount(response.data)
     }
     return response.data
+  }
+
+  function applyAccount(account: EntitiesUser) {
+    setApiKey(account.api_key)
+    user.value = account
   }
 
   function resetState() {

@@ -45,6 +45,7 @@ type stripeFixture struct {
 	anchor                                                              int64
 	checkoutLines                                                       string
 	paidHistory                                                         []string
+	paidInvoices                                                        []string
 	paidStart, paidEnd                                                  int64
 	prorationStart                                                      int64
 	discountedInvoiceID                                                 string
@@ -263,6 +264,8 @@ func (f *stripeFixture) writeOpenInvoices(w http.ResponseWriter) {
 
 func (f *stripeFixture) writePaidInvoices(w http.ResponseWriter) {
 	switch {
+	case len(f.paidInvoices) > 0:
+		_, _ = fmt.Fprintf(w, `{"object":"list","data":[%s]}`, strings.Join(f.paidInvoices, ","))
 	case f.paidStart > 0:
 		f.writePaidPeriod(w)
 	case f.discountedHistory:
