@@ -49,7 +49,7 @@ func TestStripePendingDeletionConflict(t *testing.T) {
 
 	renews := time.Now().UTC().AddDate(0, 1, 0)
 	require.NoError(t, db.Model(&entities.User{}).Where("id = ?", "user").Updates(map[string]any{
-		"subscription_id": "sub_active", "subscription_name": "pro-monthly", "subscription_renews_at": renews,
+		"subscription_id": "sub_active", "subscription_name": "5k-monthly", "subscription_renews_at": renews,
 	}).Error)
 	resp, err = app.Test(httptest.NewRequest("DELETE", "/v1/users/me", nil))
 	require.NoError(t, err)
@@ -83,7 +83,7 @@ func TestStripeRoutes(t *testing.T) {
 		{"POST", "/stripe/checkout", "", false, 401},
 		{"GET", "/stripe/status", "", true, 200},
 		{"POST", "/stripe/checkout", "{", true, 400},
-		{"POST", "/stripe/checkout", `{"plan":"pro-monthly"}`, true, 403},
+		{"POST", "/stripe/checkout", `{"plan":"5k-monthly"}`, true, 403},
 		{"POST", "/stripe/portal", "", true, 403},
 		{"POST", "/stripe/event", "{}", false, 403},
 	} {

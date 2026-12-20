@@ -115,7 +115,7 @@ void test('invalid billing responses never enable legacy checkout or redirect', 
   }
   const invalid = { data: 'https://example.test/' }
   const { store } = setupStore(invalid, invalid)
-  await assert.rejects(() => store.startStripeCheckout('pro-monthly'))
+  await assert.rejects(() => store.startStripeCheckout('5k-monthly'))
   await assert.rejects(() => store.openStripePortal())
 })
 

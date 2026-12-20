@@ -2,6 +2,8 @@
 
 Use the **claimed Lemon Squeezy migration sandbox**, not live mode, a different sandbox or imported Payment Links. Start with a working local httpSMS installation, an isolated database and disposable signed-in users. Existing Lemon Squeezy subscriptions and lifetime plans stay with their current provider. This exercise does not migrate customers.
 
+New Stripe checkouts use quota names such as `5k-monthly` and `10k-yearly`. Existing Pro and Ultra subscriptions keep their original names. Use the mapped prices below, not the older $6/month or $60/year Pro prices. No duplicate products are required.
+
 ## Check the sandbox first
 
 1. In the Stripe Dashboard account picker, select the migration sandbox. Record its sandbox account ID for the CLI. Confirm [Managed Payments](https://docs.stripe.com/payments/managed-payments/set-up) is available and enabled there. Verify the business, buyer location and each copied product's actual tax code meet [eligibility requirements](https://docs.stripe.com/payments/managed-payments/eligibility). Stop if any are ineligible.
@@ -9,8 +11,8 @@ Use the **claimed Lemon Squeezy migration sandbox**, not live mode, a different 
 
    | Messages/month | Monthly plan and price | Yearly plan and price |
    | -------------: | ---------------------- | --------------------- |
-   |          5,000 | `pro-monthly` $10      | `pro-yearly` $100     |
-   |         10,000 | `ultra-monthly` $20    | `ultra-yearly` $200   |
+   |          5,000 | `5k-monthly` $10       | `5k-yearly` $100      |
+   |         10,000 | `10k-monthly` $20      | `10k-yearly` $200     |
    |         20,000 | `20k-monthly` $35      | `20k-yearly` $350     |
    |         50,000 | `50k-monthly` $89      | —                     |
    |        100,000 | `100k-monthly` $175    | —                     |
@@ -54,7 +56,7 @@ STRIPE_SANDBOX=true
 STRIPE_SECRET_KEY=sk_test_<migration-sandbox-secret>
 STRIPE_WEBHOOK_SECRET=whsec_<active-forwarder-secret>
 STRIPE_WEB_URL=http://localhost:3000
-STRIPE_PRICE_IDS='{"pro-monthly":"price_<pro-month>","pro-yearly":"price_<pro-year>","ultra-monthly":"price_<ultra-month>","ultra-yearly":"price_<ultra-year>","20k-monthly":"price_<20k-month>","20k-yearly":"price_<20k-year>","50k-monthly":"price_<50k-month>","100k-monthly":"price_<100k-month>","200k-monthly":"price_<200k-month>"}'
+STRIPE_PRICE_IDS='{"5k-monthly":"price_<5k-month>","5k-yearly":"price_<5k-year>","10k-monthly":"price_<10k-month>","10k-yearly":"price_<10k-year>","20k-monthly":"price_<20k-month>","20k-yearly":"price_<20k-year>","50k-monthly":"price_<50k-month>","100k-monthly":"price_<100k-month>","200k-monthly":"price_<200k-month>"}'
 ```
 
 Set `API_BASE_URL=http://localhost:8000` in `web\.env`. Run `go run .` from `api` and `pnpm dev` from `web` in separate terminals. Restart the API after configuration or signing-secret changes. `STRIPE_WEB_URL` is a loopback **origin**, not a path. No client-side Stripe flag is needed.

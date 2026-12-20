@@ -4425,6 +4425,10 @@ const docTemplate = `{
             "type": "string",
             "enum": [
                 "free",
+                "5k-monthly",
+                "5k-yearly",
+                "10k-monthly",
+                "10k-yearly",
                 "pro-monthly",
                 "pro-yearly",
                 "ultra-monthly",
@@ -4438,6 +4442,10 @@ const docTemplate = `{
             ],
             "x-enum-varnames": [
                 "SubscriptionNameFree",
+                "SubscriptionName5KMonthly",
+                "SubscriptionName5KYearly",
+                "SubscriptionName10KMonthly",
+                "SubscriptionName10KYearly",
                 "SubscriptionNameProMonthly",
                 "SubscriptionNameProYearly",
                 "SubscriptionNameUltraMonthly",

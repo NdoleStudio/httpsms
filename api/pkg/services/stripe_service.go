@@ -88,13 +88,19 @@ func stripeWebOrigin(origin *url.URL) bool {
 
 func stripePricesByPlan(raw string) (map[entities.SubscriptionName]string, error) {
 	plans := []entities.SubscriptionName{
-		entities.SubscriptionNameProMonthly, entities.SubscriptionNameProYearly, entities.SubscriptionNameUltraMonthly,
-		entities.SubscriptionNameUltraYearly, entities.SubscriptionName20KMonthly, entities.SubscriptionName20KYearly,
+		entities.SubscriptionName5KMonthly, entities.SubscriptionName5KYearly, entities.SubscriptionName10KMonthly,
+		entities.SubscriptionName10KYearly, entities.SubscriptionName20KMonthly, entities.SubscriptionName20KYearly,
 		entities.SubscriptionName50KMonthly, entities.SubscriptionName100KMonthly, entities.SubscriptionName200KMonthly,
 	}
 	var prices map[entities.SubscriptionName]string
 	if err := json.Unmarshal([]byte(raw), &prices); err != nil || len(prices) != len(plans) {
 		return nil, stacktrace.NewErrorf("STRIPE_PRICE_IDS must map the nine recurring plans")
+	}
+	for legacy, plan := range stripePlanAliases {
+		if price, ok := prices[legacy]; ok {
+			prices[plan] = price
+			delete(prices, legacy)
+		}
 	}
 	seen := make(map[string]bool)
 	for _, plan := range plans {
@@ -105,6 +111,22 @@ func stripePricesByPlan(raw string) (map[entities.SubscriptionName]string, error
 		seen[price] = true
 	}
 	return prices, nil
+}
+
+// Accept original price-map keys and in-flight checkouts without creating
+// duplicate catalog entries or renaming previously granted subscriptions.
+var stripePlanAliases = map[entities.SubscriptionName]entities.SubscriptionName{
+	entities.SubscriptionNameProMonthly:   entities.SubscriptionName5KMonthly,
+	entities.SubscriptionNameProYearly:    entities.SubscriptionName5KYearly,
+	entities.SubscriptionNameUltraMonthly: entities.SubscriptionName10KMonthly,
+	entities.SubscriptionNameUltraYearly:  entities.SubscriptionName10KYearly,
+}
+
+func stripePlanID(plan entities.SubscriptionName) entities.SubscriptionName {
+	if id, ok := stripePlanAliases[plan]; ok {
+		return id
+	}
+	return plan
 }
 
 var (
@@ -146,6 +168,7 @@ func (s *StripeService) Checkout(ctx context.Context, userID entities.UserID, pl
 	if s.client == nil {
 		return "", ErrStripeUnavailable
 	}
+	plan = stripePlanID(plan)
 	if s.prices[plan] == "" {
 		return "", ErrStripePlan
 	}
@@ -224,7 +247,7 @@ func (s *StripeService) resumeCheckout(ctx context.Context, b *entities.StripeBi
 		if session.URL == "" {
 			return checkoutStep{}, stacktrace.NewErrorf("Stripe returned an open checkout without a URL")
 		}
-		if b.Plan == plan {
+		if stripePlanID(b.Plan) == plan {
 			return checkoutStep{url: session.URL}, nil
 		}
 		if err := s.expire(ctx, b); err != nil {
@@ -269,7 +292,7 @@ func (s *StripeService) createCheckoutSession(ctx context.Context, user *entitie
 		SubscriptionData:    &stripe.CheckoutSessionCreateSubscriptionDataParams{Metadata: metadata},
 		ManagedPayments:     &stripe.CheckoutSessionCreateManagedPaymentsParams{Enabled: stripe.Bool(true)},
 		AllowPromotionCodes: stripe.Bool(true),
-		LineItems:           []*stripe.CheckoutSessionCreateLineItemParams{{Price: stripe.String(s.prices[b.Plan]), Quantity: stripe.Int64(1)}},
+		LineItems:           []*stripe.CheckoutSessionCreateLineItemParams{{Price: stripe.String(s.prices[stripePlanID(b.Plan)]), Quantity: stripe.Int64(1)}},
 		SuccessURL:          stripe.String(s.billingURL + "?stripe=success"),
 		CancelURL:           stripe.String(s.billingURL + "?stripe=cancel"),
 	}
@@ -579,7 +602,7 @@ func (s *StripeService) bindCheckout(ctx context.Context, user *entities.User, b
 	if target.subscriptionID != "" && session.Subscription.ID != target.subscriptionID {
 		return nil
 	}
-	if err := verifyCheckoutPrice(session.LineItems, s.prices[b.Plan]); err != nil {
+	if err := verifyCheckoutPrice(session.LineItems, s.prices[stripePlanID(b.Plan)]); err != nil {
 		return stacktrace.Propagatef(err, "cannot verify original Stripe checkout")
 	}
 	b.SubscriptionID = session.Subscription.ID
@@ -794,11 +817,24 @@ func (s *StripeService) confirmedItem(ctx context.Context, sub *stripe.Subscript
 		return paidSubscriptionItem{}, stacktrace.NewErrorf("unsupported sandbox subscription status [%s]", sub.Status)
 	}
 	// An active subscription can have an unpaid proration as its latest invoice.
-	return s.lastPaidItem(ctx, b, s.prices[current])
+	return s.lastPaidItem(ctx, b, s.prices[stripePlanID(current)])
+}
+
+func (s *StripeService) planForSubscription(price string, original entities.SubscriptionName) entities.SubscriptionName {
+	plan := s.plan(price)
+	// The checkout plan survives payment failures, unlike the user's current allowance.
+	if _, legacy := stripePlanAliases[original]; legacy {
+		for name, id := range stripePlanAliases {
+			if id == plan {
+				return name
+			}
+		}
+	}
+	return plan
 }
 
 func (s *StripeService) grantSubscription(user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription, item *stripe.SubscriptionItem, paid paidSubscriptionItem) error {
-	plan := s.plan(paid.price)
+	plan := s.planForSubscription(paid.price, b.Plan)
 	if plan == "" {
 		return stacktrace.NewErrorf("unknown last paid subscription price")
 	}

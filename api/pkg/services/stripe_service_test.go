@@ -28,7 +28,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const stripePrices = `{"pro-monthly":"price_1","pro-yearly":"price_2","ultra-monthly":"price_3","ultra-yearly":"price_4","20k-monthly":"price_5","20k-yearly":"price_6","50k-monthly":"price_7","100k-monthly":"price_8","200k-monthly":"price_9"}`
+const stripePrices = `{"5k-monthly":"price_1","5k-yearly":"price_2","10k-monthly":"price_3","10k-yearly":"price_4","20k-monthly":"price_5","20k-yearly":"price_6","50k-monthly":"price_7","100k-monthly":"price_8","200k-monthly":"price_9"}`
 
 func stripeEnv(t *testing.T) {
 	t.Setenv("ENV", "local")
@@ -47,9 +47,9 @@ func TestStripeConfiguration(t *testing.T) {
 		{"STRIPE_WEB_URL", "https://localhost.example.org"},
 		{"STRIPE_WEB_URL", "http://localhost:3000/path"},
 		{"STRIPE_PRICE_IDS", "{}"},
-		{"STRIPE_PRICE_IDS", `{"pro-monthly":"price_extra",` + stripePrices[1:]},
+		{"STRIPE_PRICE_IDS", `{"5k-monthly":"price_extra",` + stripePrices[1:]},
 		{"STRIPE_PRICE_IDS", strings.Replace(stripePrices, "price_1", "price_2", 1)},
-		{"STRIPE_PRICE_IDS", strings.Replace(stripePrices, "pro-yearly", "pro-lifetime", 1)},
+		{"STRIPE_PRICE_IDS", strings.Replace(stripePrices, "5k-yearly", "pro-lifetime", 1)},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			stripeEnv(t)
@@ -64,7 +64,7 @@ func TestStripeConfiguration(t *testing.T) {
 	status, err := s.Status(t.Context(), "owner")
 	require.NoError(t, err)
 	require.False(t, status.Enabled)
-	_, err = s.Checkout(t.Context(), "owner", "pro-monthly")
+	_, err = s.Checkout(t.Context(), "owner", "5k-monthly")
 	require.Error(t, err)
 }
 
@@ -326,9 +326,9 @@ func (f *stripeFixture) writePaidHistory(w http.ResponseWriter) {
 	_, _ = fmt.Fprint(w, `]}`)
 }
 
-func (f *stripeFixture) checkoutProMonthly(t *testing.T) {
+func (f *stripeFixture) checkout5KMonthly(t *testing.T) {
 	t.Helper()
-	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 	require.NoError(t, err)
 }
 
@@ -419,10 +419,10 @@ func TestStripeClassicProration(t *testing.T) {
 					{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_1"}}},
 					{"amount":%d,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
 				]}}}`, amount)), &sub))
-			user := entities.User{SubscriptionName: entities.SubscriptionNameProMonthly}
+			user := entities.User{SubscriptionName: entities.SubscriptionName5KMonthly}
 			billing := entities.StripeBilling{SubscriptionID: "sub_1", CustomerID: "cus_1"}
 			require.NoError(t, f.applySubscription(t.Context(), &user, &billing, &sub))
-			require.Equal(t, entities.SubscriptionNameUltraMonthly, user.SubscriptionName)
+			require.Equal(t, entities.SubscriptionName10KMonthly, user.SubscriptionName)
 		})
 	}
 }
@@ -431,13 +431,13 @@ func TestStripeInvoiceLinePagination(t *testing.T) {
 	for _, status := range []string{"active", "past_due"} {
 		t.Run(status, func(t *testing.T) {
 			f := newStripeFixture(t)
-			f.checkoutProMonthly(t)
+			f.checkout5KMonthly(t)
 			f.session, f.price, f.invoice, f.subscription, f.paginated = "complete", "price_3", "paid", status, true
 			if status == "past_due" {
 				f.invoice = "open"
 			}
 			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
-			require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+			require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 		})
 	}
 }
@@ -447,12 +447,12 @@ func TestStripeFirstDeliveryAfterDiscountAndFailedUpgrade(t *testing.T) {
 		subtotal int
 		want     entities.SubscriptionName
 	}{
-		{500, entities.SubscriptionNameUltraMonthly},
-		{0, entities.SubscriptionNameProMonthly},
+		{500, entities.SubscriptionName10KMonthly},
+		{0, entities.SubscriptionName5KMonthly},
 	} {
 		t.Run(fmt.Sprint(tc.subtotal), func(t *testing.T) {
 			f := newStripeFixture(t)
-			f.checkoutProMonthly(t)
+			f.checkout5KMonthly(t)
 			f.session, f.price, f.subscription, f.invoice = "complete", "price_5", "past_due", "open"
 			f.discountedHistory, f.discountedSubtotal = true, tc.subtotal
 			require.NoError(t, f.event(t, "evt_late", "invoice.payment_failed", "cus_1", false))
@@ -463,17 +463,17 @@ func TestStripeFirstDeliveryAfterDiscountAndFailedUpgrade(t *testing.T) {
 
 func TestStripeAmbiguousHistoricalDiscount(t *testing.T) {
 	f := newStripeFixture(t)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.price, f.invoicePrice, f.invoice = "complete", "price_3", "price_3", "paid"
 	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
 	f.price, f.subscription, f.invoice, f.discountedHistory = "price_5", "past_due", "open", true
 	require.NoError(t, f.event(t, "evt_failed", "invoice.payment_failed", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 }
 
 func TestStripeFailedIntervalChangeUsesPaidAnchorOnFirstDelivery(t *testing.T) {
 	f := newStripeFixture(t)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.paidStart = time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC).Unix()
 	f.paidEnd = time.Date(2026, time.February, 28, 0, 0, 0, 0, time.UTC).Unix()
 	f.anchor = time.Date(2026, time.February, 4, 0, 0, 0, 0, time.UTC).Unix()
@@ -500,7 +500,7 @@ func TestStripePaidProrationKeepsFullCycleAnchor(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStripeFixture(t)
-			f.checkoutProMonthly(t)
+			f.checkout5KMonthly(t)
 			f.paidStart, f.prorationStart = tc.start.Unix(), tc.change.Unix()
 			f.paidEnd = time.Date(2026, 2, 28, 0, 0, 0, 0, time.UTC).Unix()
 			f.anchor = time.Date(2026, 2, 14, 0, 0, 0, 0, time.UTC).Unix()
@@ -509,14 +509,14 @@ func TestStripePaidProrationKeepsFullCycleAnchor(t *testing.T) {
 			var state entities.StripeBilling
 			require.NoError(t, f.db.First(&state).Error)
 			require.Equal(t, tc.day, state.BillingAnchorDay)
-			require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+			require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 		})
 	}
 }
 
 func TestStripeOriginalAnchorSurvivesShortMonth(t *testing.T) {
 	f := newStripeFixture(t)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.anchor = time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC).Unix()
 	f.session, f.invoice = "complete", "paid"
 	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
@@ -534,7 +534,7 @@ func TestStripeCustomerlessReservation(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := newStripeFixture(t)
 			f.failCustomer = true
-			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 			require.Error(t, err)
 			if mode == "disabled" {
 				f.client = nil
@@ -554,7 +554,7 @@ func TestStripeCustomerlessReservation(t *testing.T) {
 func TestStripeEarlierDraftBlocksSettlement(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.invoice, f.subscription, f.earlierDraft = "complete", "paid", "canceled", true
 	require.NoError(t, f.event(t, "evt_deleted", "customer.subscription.deleted", "cus_1", false))
 	require.Error(t, f.deleteUser(ctx, "owner"))
@@ -566,10 +566,10 @@ func TestStripeUnmappedPriceCannotKeepPaidAccess(t *testing.T) {
 	for _, status := range []string{"unpaid", "canceled"} {
 		t.Run(status, func(t *testing.T) {
 			f := newStripeFixture(t)
-			f.checkoutProMonthly(t)
+			f.checkout5KMonthly(t)
 			f.session, f.invoice = "complete", "paid"
 			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
-			require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+			require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 			f.price, f.subscription, f.extraItem = "price_unknown", status, true
 			require.NoError(t, f.event(t, "evt_end", "customer.subscription.updated", "cus_1", false))
 			require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
@@ -580,7 +580,7 @@ func TestStripeUnmappedPriceCannotKeepPaidAccess(t *testing.T) {
 func TestStripeCustomerRetryStartsCheckoutWindow(t *testing.T) {
 	f := newStripeFixture(t)
 	f.failCustomer = true
-	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 	require.Error(t, err)
 	var sdkErr *stripe.Error
 	assert.ErrorAs(t, err, &sdkErr)
@@ -588,7 +588,7 @@ func TestStripeCustomerRetryStartsCheckoutWindow(t *testing.T) {
 	assert.NotContains(t, err.Error(), "private fixture data")
 	require.NoError(t, f.db.Model(&entities.StripeBilling{}).Where("user_id = ?", "owner").Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
 	f.failCustomer = false
-	url, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	url, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 	require.NoError(t, err)
 	require.NotEmpty(t, url)
 }
@@ -596,7 +596,7 @@ func TestStripeCustomerRetryStartsCheckoutWindow(t *testing.T) {
 func TestStripeAmbiguousDeletionConflict(t *testing.T) {
 	f := newStripeFixture(t)
 	f.failCheckout = true
-	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 	require.Error(t, err)
 	require.NoError(t, f.db.Model(&entities.StripeBilling{}).Where("user_id = ?", "owner").Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
 	require.Equal(t, ErrStripePending, stacktrace.RootCause(f.deleteUser(t.Context(), "owner")))
@@ -631,17 +631,17 @@ func TestStripeUnknownCustomerVsDatabaseError(t *testing.T) {
 
 func TestStripePastDueUsesLastPaidPlan(t *testing.T) {
 	f := newStripeFixture(t)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.invoice, f.payment = "complete", "paid", "paid"
 	require.NoError(t, f.event(t, "evt_first", "invoice.paid", "cus_1", false))
 	f.subscription, f.invoice, f.price, f.invoicePrice = "past_due", "open", "price_3", "price_3"
 	f.paidHistory = []string{"price_1", "price_3"}
 	require.NoError(t, f.event(t, "evt_unpaid_upgrade", "invoice.payment_failed", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 	f.paidHistory = []string{"price_3", "price_1"}
 	require.NoError(t, f.event(t, "evt_delayed_upgrade", "invoice.paid", "cus_1", false))
 	user := f.user(t)
-	require.Equal(t, entities.SubscriptionNameUltraMonthly, user.SubscriptionName)
+	require.Equal(t, entities.SubscriptionName10KMonthly, user.SubscriptionName)
 	require.Equal(t, "past_due", *user.SubscriptionStatus)
 	require.Equal(t, int64(1900000000), user.SubscriptionRenewsAt.Unix())
 }
@@ -650,12 +650,12 @@ func TestStripeActiveDelayedFirstDelivery(t *testing.T) {
 	for _, status := range []string{"open", "void"} {
 		t.Run(status, func(t *testing.T) {
 			f := newStripeFixture(t)
-			f.checkoutProMonthly(t)
+			f.checkout5KMonthly(t)
 			f.session, f.invoice, f.price, f.invoicePrice = "complete", status, "price_3", "price_3"
 			f.paidHistory = []string{"price_1"}
 			require.NoError(t, f.event(t, "evt_late", "invoice.paid", "cus_1", false))
 			user := f.user(t)
-			require.Equal(t, entities.SubscriptionNameProMonthly, user.SubscriptionName)
+			require.Equal(t, entities.SubscriptionName5KMonthly, user.SubscriptionName)
 			require.Equal(t, int64(1900000000), user.SubscriptionRenewsAt.Unix())
 		})
 	}
@@ -666,7 +666,7 @@ func TestStripeExpiredReservation(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			f := newStripeFixture(t)
 			ctx := t.Context()
-			f.checkoutProMonthly(t)
+			f.checkout5KMonthly(t)
 			f.session = "expired"
 			switch path {
 			case "status":
@@ -690,7 +690,7 @@ func TestStripeExpiredReservation(t *testing.T) {
 func TestStripeDisabledReservation(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	t.Setenv("STRIPE_SANDBOX", "")
 	disabled, err := NewStripeService(nil, f.tracer, f.repo)
 	require.NoError(t, err)
@@ -715,7 +715,7 @@ func TestStripeDisabledReservation(t *testing.T) {
 func TestStripeCanceledDraftRenewal(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.payment, f.invoice = "complete", "paid", "paid"
 	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
 	f.subscription, f.invoice, f.autoAdvance = "canceled", "draft", true
@@ -743,11 +743,11 @@ func TestStripeCanceledOpenDebt(t *testing.T) {
 		t.Run(tc.kind, func(t *testing.T) {
 			f := newStripeFixture(t)
 			ctx := t.Context()
-			f.checkoutProMonthly(t)
+			f.checkout5KMonthly(t)
 			f.session, f.subscription = "complete", "canceled"
 			require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
 			require.Error(t, f.deleteUser(ctx, "owner"))
-			_, err := f.Checkout(ctx, "owner", "pro-monthly")
+			_, err := f.Checkout(ctx, "owner", "5k-monthly")
 			require.Error(t, err)
 			f.invoice = tc.status
 			require.NoError(t, f.event(t, "evt_settlement", tc.kind, "cus_1", false))
@@ -766,7 +766,7 @@ func TestStripeCanceledOpenDebt(t *testing.T) {
 func TestStripeCanceledCollectionStopsBeforeNextWebhook(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.subscription, f.autoAdvance = "complete", "canceled", true
 	require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
 	require.Error(t, f.deleteUser(ctx, "owner"))
@@ -779,17 +779,17 @@ func TestStripeCanceledCollectionStopsBeforeNextWebhook(t *testing.T) {
 	status, err = f.Status(ctx, "owner")
 	require.NoError(t, err)
 	require.False(t, status.Pending)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	require.Equal(t, 1, f.customers)
 }
 
 func TestStripeCancellationPersistsOnLookupFailure(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.invoice, f.payment = "complete", "paid", "paid"
 	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 	f.subscription, f.failInvoiceLookup = "canceled", true
 	require.Error(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
@@ -800,19 +800,19 @@ func TestStripeCancellationPersistsOnLookupFailure(t *testing.T) {
 	require.Error(t, f.deleteUser(ctx, "owner"))
 	f.failInvoiceLookup = false
 	require.NoError(t, f.event(t, "evt_cancel", "customer.subscription.deleted", "cus_1", false))
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 }
 
 func TestStripeEarlierInvoiceBlocksReleaseAndDeletion(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.subscription, f.invoice, f.earlierOpen = "complete", "canceled", "paid", true
 	require.NoError(t, f.event(t, "evt_terminated", "customer.subscription.deleted", "cus_1", false))
 	status, err := f.Status(ctx, "owner")
 	require.NoError(t, err)
 	require.True(t, status.Pending)
-	_, err = f.Checkout(ctx, "owner", "pro-monthly")
+	_, err = f.Checkout(ctx, "owner", "5k-monthly")
 	require.Error(t, err)
 	require.Error(t, f.deleteUser(ctx, "owner"))
 	f.earlierOpen = false
@@ -824,13 +824,13 @@ func TestStripeRejectedPriceReleasesAttempt(t *testing.T) {
 		t.Run(param, func(t *testing.T) {
 			f := newStripeFixture(t)
 			f.rejectedParam = param
-			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 			require.Error(t, err)
 			if param == "managed_payments[enabled]" {
 				require.ErrorContains(t, err, "Managed Payments")
 			}
 			f.rejectedParam, f.price = "", "price_3"
-			url, err := f.Checkout(t.Context(), "owner", "ultra-monthly")
+			url, err := f.Checkout(t.Context(), "owner", "10k-monthly")
 			require.NoError(t, err)
 			require.NotEmpty(t, url)
 			require.Equal(t, 1, f.customers)
@@ -845,11 +845,11 @@ func TestStripeLostCompletedSession(t *testing.T) {
 		t.Run(fmt.Sprint("retry=", retry), func(t *testing.T) {
 			f := newStripeFixture(t)
 			f.failCheckout = true
-			_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 			require.Error(t, err)
 			f.failCheckout, f.replayComplete, f.payment, f.invoice = false, true, "paid", "paid"
 			if retry {
-				_, err = f.Checkout(t.Context(), "owner", "pro-monthly")
+				_, err = f.Checkout(t.Context(), "owner", "5k-monthly")
 				require.Error(t, err)
 				status, err := f.Status(t.Context(), "owner")
 				require.NoError(t, err)
@@ -857,11 +857,50 @@ func TestStripeLostCompletedSession(t *testing.T) {
 				require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 			}
 			require.NoError(t, f.event(t, "evt_completed", "checkout.session.completed", "cus_1", false))
-			require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+			require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 			require.Len(t, f.keys, 2)
 			require.Equal(t, f.keys[0], f.keys[1])
 		})
 	}
+}
+
+func TestStripeLegacyPlanNames(t *testing.T) {
+	f := newStripeFixture(t)
+	for _, tc := range []struct {
+		old, plan, price string
+		limit            uint
+	}{
+		{"pro-monthly", "5k-monthly", "price_1", 5000},
+		{"pro-yearly", "5k-yearly", "price_2", 5000},
+		{"ultra-monthly", "10k-monthly", "price_3", 10000},
+		{"ultra-yearly", "10k-yearly", "price_4", 10000},
+	} {
+		t.Run(tc.plan, func(t *testing.T) {
+			legacy := entities.SubscriptionName(tc.old)
+			plan := entities.SubscriptionName(tc.plan)
+			require.Equal(t, tc.limit, legacy.Limit())
+			require.Equal(t, tc.limit, plan.Limit())
+			require.Equal(t, tc.price, f.prices[plan])
+			require.Equal(t, tc.old, string(f.planForSubscription(tc.price, legacy)))
+			require.Equal(t, tc.plan, string(f.planForSubscription(tc.price, plan)))
+		})
+	}
+}
+
+func TestStripeExistingSubscriptionKeepsOriginalNamesOnRecovery(t *testing.T) {
+	f := newStripeFixture(t)
+	f.checkout5KMonthly(t)
+	// This checkout predates the quota-based names.
+	require.NoError(t, f.db.Model(&entities.StripeBilling{}).Where("user_id = ?", "owner").Update("plan", "pro-monthly").Error)
+	f.session, f.invoice = "complete", "paid"
+	require.NoError(t, f.event(t, "evt_existing", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	f.subscription, f.invoice = "unpaid", "open"
+	require.NoError(t, f.event(t, "evt_unpaid", "invoice.payment_failed", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	f.subscription, f.invoice, f.price, f.invoicePrice = "active", "paid", "price_3", "price_3"
+	require.NoError(t, f.event(t, "evt_recovery", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
 }
 
 func TestStripeCheckout(t *testing.T) {
@@ -873,7 +912,7 @@ func TestStripeCheckout(t *testing.T) {
 	}
 	_, err := f.Portal(ctx, "owner")
 	require.Error(t, err)
-	for i, plan := range []entities.SubscriptionName{"pro-monthly", "pro-yearly", "ultra-monthly", "ultra-yearly", "20k-monthly", "20k-yearly", "50k-monthly", "100k-monthly", "200k-monthly"} {
+	for i, plan := range []entities.SubscriptionName{"5k-monthly", "5k-yearly", "10k-monthly", "10k-yearly", "20k-monthly", "20k-yearly", "50k-monthly", "100k-monthly", "200k-monthly"} {
 		f.price = fmt.Sprintf("price_%d", i+1)
 		first, err := f.Checkout(ctx, "owner", plan)
 		require.NoError(t, err)
@@ -891,7 +930,7 @@ func TestStripeCheckout(t *testing.T) {
 func TestStripeCheckoutLostResponseAndConcurrentRetry(t *testing.T) {
 	f := newStripeFixture(t)
 	f.failCheckout = true
-	_, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+	_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 	require.Error(t, err)
 	f.failCheckout = false
 	checkStripeConcurrentRetry(t, f)
@@ -905,7 +944,7 @@ func checkStripeConcurrentRetry(t *testing.T, f *stripeFixture) {
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
-			url, err := f.Checkout(t.Context(), "owner", "pro-monthly")
+			url, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 			assert.NoError(t, err)
 			assert.Equal(t, "https://checkout.stripe.com/1", url)
 		})
@@ -934,13 +973,13 @@ func TestStripePostgresConcurrency(t *testing.T) {
 func TestStripePendingBeforeWebhook(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.invoice, f.payment = "complete", "paid", "paid"
 	status, err := f.Status(ctx, "owner")
 	require.NoError(t, err)
 	require.True(t, status.Pending)
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
-	_, err = f.Checkout(ctx, "owner", "pro-yearly")
+	_, err = f.Checkout(ctx, "owner", "5k-yearly")
 	require.Error(t, err)
 	require.Equal(t, 1, f.checkouts)
 }
@@ -956,7 +995,7 @@ func TestStripeWrongInitialPrice(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newStripeFixture(t)
-			f.checkoutProMonthly(t)
+			f.checkout5KMonthly(t)
 			f.session, f.invoice, f.payment, f.checkoutLines = "complete", "paid", "paid", lines
 			require.Error(t, f.event(t, "evt_mismatch", "invoice.paid", "cus_1", false))
 			require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
@@ -966,14 +1005,14 @@ func TestStripeWrongInitialPrice(t *testing.T) {
 
 func TestStripePlanChangedBeforeFirstDelivery(t *testing.T) {
 	f := newStripeFixture(t)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.invoice, f.payment = "complete", "paid", "paid"
 	f.price, f.invoicePrice = "price_unknown", "price_unknown"
 	require.Error(t, f.event(t, "evt_mismatch", "invoice.paid", "cus_1", false))
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 	f.price, f.invoicePrice = "price_3", "price_3"
 	require.NoError(t, f.event(t, "evt_changed", "invoice.paid", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 }
 
 func TestStripeEvent(t *testing.T) {
@@ -984,7 +1023,7 @@ func TestStripeEvent(t *testing.T) {
 		EndTimestamp:   time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second),
 	}
 	require.NoError(t, f.db.Create(&usage).Error)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.checkPendingCheckoutEvents(t)
 	f.checkPaymentRetry(t, usage)
 	f.checkCancellationEvents(t)
@@ -1003,7 +1042,7 @@ func (f *stripeFixture) checkPendingCheckoutEvents(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, status.Pending)
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
-	_, err = f.Checkout(ctx, "owner", "pro-monthly")
+	_, err = f.Checkout(ctx, "owner", "5k-monthly")
 	require.Error(t, err)
 }
 
@@ -1015,7 +1054,7 @@ func (f *stripeFixture) checkPaymentRetry(t *testing.T, usage entities.BillingUs
 	f.failFetch = false
 	require.NoError(t, f.event(t, "evt_paid", "checkout.session.async_payment_succeeded", "cus_1", false))
 	user := f.user(t)
-	require.Equal(t, entities.SubscriptionNameProMonthly, user.SubscriptionName)
+	require.Equal(t, entities.SubscriptionName5KMonthly, user.SubscriptionName)
 	require.Equal(t, int64(2000000000), user.SubscriptionRenewsAt.Unix())
 	var current entities.BillingUsage
 	require.NoError(t, f.db.First(&current).Error)
@@ -1034,7 +1073,7 @@ func (f *stripeFixture) checkCancellationEvents(t *testing.T) {
 	require.NotNil(t, f.user(t).SubscriptionEndsAt)
 	require.Nil(t, f.user(t).SubscriptionRenewsAt)
 	require.Equal(t, "cancelled", *f.user(t).SubscriptionStatus)
-	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 	f.cancel = false
 	require.NoError(t, f.event(t, "evt_resume", "customer.subscription.updated", "cus_1", false))
 	require.NotNil(t, f.user(t).SubscriptionRenewsAt)
@@ -1048,21 +1087,21 @@ func (f *stripeFixture) checkCancellationEvents(t *testing.T) {
 
 func TestStripeUnpaidUpgrade(t *testing.T) {
 	f := newStripeFixture(t)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.payment, f.invoice = "complete", "paid", "paid"
 	require.NoError(t, f.event(t, "evt_created", "customer.subscription.created", "cus_1", false))
 	f.price = "price_3"
 	require.NoError(t, f.event(t, "evt_previous_invoice", "customer.subscription.updated", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 	f.invoicePrice, f.subscription, f.invoice = "price_3", "past_due", "open"
 	require.NoError(t, f.event(t, "evt_failed", "invoice.payment_failed", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameProMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 	f.subscription, f.invoice = "active", "paid"
 	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 	f.price = "price_unknown"
 	require.Error(t, f.event(t, "evt_unknown", "customer.subscription.updated", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 	f.price, f.owner = "price_3", "other"
 	require.Error(t, f.event(t, "evt_mismatch", "customer.subscription.updated", "cus_1", false))
 	f.owner, f.subscription, f.invoice = "owner", "unpaid", "open"
@@ -1071,7 +1110,7 @@ func TestStripeUnpaidUpgrade(t *testing.T) {
 	f.checkUnpaidPortalAccess(t)
 	f.subscription, f.invoice = "active", "paid"
 	require.NoError(t, f.event(t, "evt_recovery", "invoice.paid", "cus_1", false))
-	require.Equal(t, entities.SubscriptionNameUltraMonthly, f.user(t).SubscriptionName)
+	require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 }
 
 func (f *stripeFixture) checkUnpaidPortalAccess(t *testing.T) {
@@ -1092,7 +1131,7 @@ func (f *stripeFixture) checkUnpaidPortalAccess(t *testing.T) {
 func TestStripeDeletion(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session = "complete"
 	logger := &testLogger{}
 	users := &UserService{stripe: f.StripeService, logger: logger, tracer: telemetry.NewOtelLogger("test", logger), repository: repositories.NewGormUserRepository(logger, telemetry.NewOtelLogger("test", logger), nil, f.db)}
@@ -1106,7 +1145,7 @@ func TestStripeDeletion(t *testing.T) {
 	require.True(t, f.db.Find(&entities.User{}).RowsAffected == 0)
 
 	open := newStripeFixture(t)
-	open.checkoutProMonthly(t)
+	open.checkout5KMonthly(t)
 	require.NoError(t, open.deleteUser(ctx, "owner"))
 	require.Equal(t, 1, open.expirations)
 }
@@ -1115,7 +1154,7 @@ func TestStripeProfileEditPreservesConcurrentPurchase(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
 	stale := f.user(t)
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session, f.invoice, f.payment = "complete", "paid", "paid"
 	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
 
@@ -1125,7 +1164,7 @@ func TestStripeProfileEditPreservesConcurrentPurchase(t *testing.T) {
 	}))
 	for _, user := range []entities.User{stale, f.user(t)} {
 		require.Equal(t, "Europe/Paris", user.Timezone)
-		require.Equal(t, entities.SubscriptionNameProMonthly, user.SubscriptionName)
+		require.Equal(t, entities.SubscriptionName5KMonthly, user.SubscriptionName)
 		require.Equal(t, "sub_1", *user.SubscriptionID)
 		require.Equal(t, int64(2000000000), user.SubscriptionRenewsAt.Unix())
 	}
@@ -1137,7 +1176,7 @@ func TestStripeProviderReservation(t *testing.T) {
 	logger := &testLogger{}
 	tracer := telemetry.NewOtelLogger("test", logger)
 	users := &UserService{stripe: f.StripeService, logger: logger, tracer: tracer, repository: repositories.NewGormUserRepository(logger, tracer, nil, f.db)}
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	require.ErrorIs(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "ultra-yearly", SubscriptionID: "123"}), ErrStripePending)
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 	f.session, f.subscription = "complete", "incomplete"
@@ -1148,7 +1187,7 @@ func TestStripeProviderReservation(t *testing.T) {
 	require.NoError(t, f.event(t, "evt_expired", "customer.subscription.updated", "cus_1", false))
 	require.NoError(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "ultra-yearly", SubscriptionID: "123"}))
 	require.Equal(t, entities.SubscriptionNameUltraYearly, f.user(t).SubscriptionName)
-	_, err := f.Checkout(ctx, "owner", "pro-monthly")
+	_, err := f.Checkout(ctx, "owner", "5k-monthly")
 	require.Error(t, err)
 	_, err = f.Portal(ctx, "owner")
 	require.Error(t, err)
@@ -1170,7 +1209,7 @@ func TestStripeLemonCreationWaitsForReservation(t *testing.T) {
 	lemon := NewLemonsqueezyService(&testLogger{}, f.tracer, nil, nil, users)
 	var request lemonsqueezy.WebhookRequestSubscription
 	require.NoError(t, json.Unmarshal([]byte(`{"meta":{"custom_data":{"user_id":"owner"}},"data":{"id":"158","attributes":{"variant_name":"Pro monthly","status":"active"}}}`), &request))
-	f.checkoutProMonthly(t)
+	f.checkout5KMonthly(t)
 	f.session = "complete"
 	require.ErrorIs(t, lemon.HandleSubscriptionCreatedEvent(ctx, "/lemonsqueezy/event", &request), ErrStripePending)
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
@@ -1195,13 +1234,13 @@ func TestStripeLemonCreationWaitsForReservation(t *testing.T) {
 func TestStripeIgnoresStaleLemonEvents(t *testing.T) {
 	id := "sub_stripe"
 	repo := &notificationUserRepository{user: entities.User{
-		ID: "owner", SubscriptionName: entities.SubscriptionNameProMonthly, SubscriptionID: &id,
+		ID: "owner", SubscriptionName: entities.SubscriptionName5KMonthly, SubscriptionID: &id,
 	}}
 	logger := &testLogger{}
 	users := &UserService{repository: repo, logger: logger, tracer: telemetry.NewOtelLogger("test", logger)}
 	ctx := t.Context()
 	require.NoError(t, users.ExpireSubscription(ctx, &events.UserSubscriptionExpiredPayload{UserID: "owner", SubscriptionID: "123"}))
-	require.Equal(t, entities.SubscriptionNameProMonthly, repo.user.SubscriptionName)
+	require.Equal(t, entities.SubscriptionName5KMonthly, repo.user.SubscriptionName)
 	require.NoError(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionID: "123"}))
 	require.NoError(t, users.CancelSubscription(ctx, &events.UserSubscriptionCancelledPayload{UserID: "owner", SubscriptionID: "123"}))
 	require.NoError(t, users.UpdateSubscription(ctx, &events.UserSubscriptionUpdatedPayload{UserID: "owner", SubscriptionID: "123", SubscriptionStatus: "active"}))

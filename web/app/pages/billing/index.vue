@@ -111,33 +111,44 @@ const errorMessages = ref(new Map<string, string>())
 type PaymentPlan = {
   name: string
   id: string
+  legacy?: { id: string; name: string }
   price: number
   messagesPerMonth: number
 }
 
+const freePlan: PaymentPlan = {
+  name: 'Free',
+  id: 'free',
+  messagesPerMonth: 200,
+  price: 0,
+}
 const plans: PaymentPlan[] = [
-  { name: 'Free', id: 'free', messagesPerMonth: 200, price: 0 },
+  freePlan,
   {
-    name: 'PRO - Monthly',
-    id: 'pro-monthly',
+    name: '5k - Monthly',
+    id: '5k-monthly',
+    legacy: { id: 'pro-monthly', name: 'PRO - Monthly' },
     messagesPerMonth: 5000,
     price: 10,
   },
   {
-    name: 'PRO - Yearly',
-    id: 'pro-yearly',
+    name: '5k - Yearly',
+    id: '5k-yearly',
+    legacy: { id: 'pro-yearly', name: 'PRO - Yearly' },
     messagesPerMonth: 5000,
     price: 100,
   },
   {
-    name: 'Ultra - Monthly',
-    id: 'ultra-monthly',
+    name: '10k - Monthly',
+    id: '10k-monthly',
+    legacy: { id: 'ultra-monthly', name: 'Ultra - Monthly' },
     messagesPerMonth: 10000,
     price: 20,
   },
   {
-    name: 'Ultra - Yearly',
-    id: 'ultra-yearly',
+    name: '10k - Yearly',
+    id: '10k-yearly',
+    legacy: { id: 'ultra-yearly', name: 'Ultra - Yearly' },
     messagesPerMonth: 10000,
     price: 200,
   },
@@ -180,9 +191,12 @@ const plans: PaymentPlan[] = [
 ]
 
 const plan = computed<PaymentPlan>(() => {
-  return (plans.find(
-    (x) => x.id === (billingAccount.value?.subscription_name || 'free'),
-  ) ?? plans[0])!
+  const id = billingAccount.value?.subscription_name || 'free'
+  const match = plans.find(
+    (entry) => entry.id === id || entry.legacy?.id === id,
+  )
+  if (!match) return freePlan
+  return match.legacy?.id === id ? { ...match, ...match.legacy } : match
 })
 
 const isOnFreePlan = computed(() => plan.value.id === 'free')

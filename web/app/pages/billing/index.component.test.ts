@@ -384,10 +384,10 @@ void test('one picker sends each recurring plan, never a stale yearly choice, an
   assert.match(text(root), /\$10\/month/)
   assert.equal(buttons(root, 'Continue to Stripe').length, 1)
   for (const [allowance, period, id, price] of [
-    [5000, 'monthly', 'pro-monthly', '$10/month'],
-    [5000, 'yearly', 'pro-yearly', '$100/year'],
-    [10000, 'monthly', 'ultra-monthly', '$20/month'],
-    [10000, 'yearly', 'ultra-yearly', '$200/year'],
+    [5000, 'monthly', '5k-monthly', '$10/month'],
+    [5000, 'yearly', '5k-yearly', '$100/year'],
+    [10000, 'monthly', '10k-monthly', '$20/month'],
+    [10000, 'yearly', '10k-yearly', '$200/year'],
     [20000, 'monthly', '20k-monthly', '$35/month'],
     [20000, 'yearly', '20k-yearly', '$350/year'],
     [50000, null, '50k-monthly', '$89/month'],
@@ -405,6 +405,7 @@ void test('one picker sends each recurring plan, never a stale yearly choice, an
       )
     }
     assert.deepEqual(text(root).match(/\$\d+\/\w+/g), [price])
+    assert.ok(text(root).includes(`${allowance / 1000}k plan`))
     assert.equal(
       buttons(root, 'Monthly')[0]?.props['aria-pressed'],
       period !== 'yearly',
@@ -444,7 +445,7 @@ void test('cancel return leaves checkout available; Upgrade and Continue share a
 void test('Stripe customers including free recovery accounts use the portal, not legacy actions or invoices', async (t) => {
   for (const user of [
     free,
-    { subscription_name: 'pro-monthly', subscription_id: 'sub_active' },
+    { subscription_name: '5k-monthly', subscription_id: 'sub_active' },
   ]) {
     const { app, root, calls, location } = mountBilling({
       user,
@@ -479,7 +480,19 @@ void test('a free account without a stored plan name can check out', async (t) =
   })
   await setImmediate()
   await click(buttons(root, 'Continue to Stripe')[0])
-  assert.deepEqual(checkoutCalls, ['pro-monthly'])
+  assert.deepEqual(checkoutCalls, ['5k-monthly'])
+})
+
+void test('existing Lemon subscriptions keep their original plan names', async (t) => {
+  const { app, root } = mountBilling({
+    user: { subscription_name: 'ultra-yearly', subscription_id: '12345' },
+  })
+  t.after(() => {
+    app.unmount()
+  })
+  await setImmediate()
+  assert.match(text(root), /Ultra - Yearly/)
+  assert.equal(buttons(root, 'Update Plan').length, 1)
 })
 
 void test('a former Stripe customer can retrieve invoices and buy again', async (t) => {
@@ -494,13 +507,13 @@ void test('a former Stripe customer can retrieve invoices and buy again', async 
   assert.equal(buttons(root, 'Manage billing').length, 1)
   assert.equal(buttons(root, 'Continue to Stripe').length, 1)
   await click(buttons(root, 'Upgrade Plan')[0])
-  assert.deepEqual(checkoutCalls, ['pro-monthly'])
+  assert.deepEqual(checkoutCalls, ['5k-monthly'])
 })
 
 void test('portal return polls paid accounts for delayed changes without claiming a payment is pending', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { app, root, calls, authStore } = mountBilling({
-    user: { subscription_name: 'pro-monthly', subscription_id: 'sub_paid' },
+    user: { subscription_name: '5k-monthly', subscription_id: 'sub_paid' },
     stripe: portal,
     query: 'portal',
   })
@@ -511,14 +524,14 @@ void test('portal return polls paid accounts for delayed changes without claimin
   assert.doesNotMatch(text(root), /pending/i)
   authStore.loadUser = () => {
     calls.loadUser++
-    authStore.user.subscription_name = 'ultra-monthly'
+    authStore.user.subscription_name = '10k-monthly'
     return Promise.resolve()
   }
   for (let i = 0; i < 10; i++) {
     t.mock.timers.tick(2000)
     await setImmediate()
   }
-  assert.match(text(root), /Ultra - Monthly.*Manage billing/)
+  assert.match(text(root), /10k - Monthly.*Manage billing/)
   assert.match(text(root), /base price.*\$20/i)
   assert.doesNotMatch(text(root), /pending|Your next bill/i)
   assert.equal(calls.loadUser, calls.status)
@@ -607,7 +620,7 @@ void test('the Black Friday banner waits for confirmed legacy checkout for the c
 
 void test('disabled Stripe subscription IDs never reach Lemon; legacy and lifetime invoices are preserved', async (t) => {
   for (const [name, id, invoices] of [
-    ['pro-monthly', 'sub_disabled', 0],
+    ['5k-monthly', 'sub_disabled', 0],
     ['pro-monthly', '12345', 1],
     ['pro-lifetime', '54321', 1],
   ] as const) {
@@ -746,7 +759,7 @@ void test('unresolved payments stay blocked after the last poll and can be check
   await setImmediate()
   assert.doesNotMatch(text(root), /pending|Enterprise Plan/i)
   await click(buttons(root, 'Continue to Stripe')[0])
-  assert.deepEqual(checkoutCalls, ['pro-monthly'])
+  assert.deepEqual(checkoutCalls, ['5k-monthly'])
 })
 
 void test('pending blocks checkout until the refreshed user and provider confirm payment', async (t) => {
@@ -764,13 +777,13 @@ void test('pending blocks checkout until the refreshed user and provider confirm
   assert.doesNotMatch(text(root), /Continue to Stripe|Upgrade Plan/)
   billingStore.getStripeBilling = () => Promise.resolve(portal)
   authStore.loadUser = () => {
-    authStore.user.subscription_name = 'ultra-yearly'
+    authStore.user.subscription_name = '10k-yearly'
     authStore.user.subscription_id = 'sub_paid'
     return Promise.resolve()
   }
   t.mock.timers.tick(2000)
   await setImmediate()
-  assert.match(text(root), /Ultra - Yearly.*Manage billing/)
+  assert.match(text(root), /10k - Yearly.*Manage billing/)
   assert.doesNotMatch(text(root), /pending/i)
   assert.equal(calls.invoices, 0)
 })
@@ -870,7 +883,7 @@ void test('a session cannot redirect after the user is cleared during reauthenti
 void test('success continues refreshing when the paid user arrives ahead of portal status', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { app, root, calls, billingStore } = mountBilling({
-    user: { subscription_name: 'pro-monthly', subscription_id: 'sub_new' },
+    user: { subscription_name: '5k-monthly', subscription_id: 'sub_new' },
     stripe: enabled,
     query: 'success',
   })
@@ -1020,10 +1033,10 @@ void test('a confirmed free cancellation clears the paid card until a replacemen
   authStore.user = {
     ...authStore.user,
     subscription_id: 'sub_new',
-    subscription_name: 'ultra-monthly',
+    subscription_name: '10k-monthly',
   }
   await vue.nextTick()
-  assert.match(text(root), /Ultra - Monthly/)
+  assert.match(text(root), /10k - Monthly/)
   assert.doesNotMatch(text(root), /Upgrade Plan|Cancel Plan|Enterprise Plan/)
 })
 

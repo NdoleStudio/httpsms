@@ -12,6 +12,10 @@
 
 export enum EntitiesSubscriptionName {
   SubscriptionNameFree = "free",
+  SubscriptionName5KMonthly = "5k-monthly",
+  SubscriptionName5KYearly = "5k-yearly",
+  SubscriptionName10KMonthly = "10k-monthly",
+  SubscriptionName10KYearly = "10k-yearly",
   SubscriptionNameProMonthly = "pro-monthly",
   SubscriptionNameProYearly = "pro-yearly",
   SubscriptionNameUltraMonthly = "ultra-monthly",
