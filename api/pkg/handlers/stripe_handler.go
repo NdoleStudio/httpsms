@@ -21,10 +21,18 @@ func NewStripeHandler(logger telemetry.Logger, tracer telemetry.Tracer, service 
 	return &StripeHandler{logger: logger.WithService("StripeHandler"), tracer: tracer, service: service}
 }
 
-func (h *StripeHandler) RegisterRoutes(router fiber.Router, middlewares ...fiber.Handler) {
-	h.register(router, fiber.MethodGet, "/v1/billing/stripe", middlewares, h.status)
-	h.register(router, fiber.MethodPost, "/v1/billing/stripe/checkout", middlewares, h.checkout)
-	h.register(router, fiber.MethodPost, "/v1/billing/stripe/portal", middlewares, h.portal)
+// RegisterEventRoute runs before request-body logging and account authentication.
+func (h *StripeHandler) RegisterEventRoute(app *fiber.App) {
+	router := app.Group("stripe")
+	h.register(router, fiber.MethodPost, "/event", nil, h.Event)
+}
+
+func (h *StripeHandler) RegisterRoutes(app *fiber.App, auth fiber.Handler) {
+	router := app.Group("stripe")
+	middlewares := []fiber.Handler{auth}
+	h.register(router, fiber.MethodGet, "/status", middlewares, h.status)
+	h.register(router, fiber.MethodPost, "/checkout", middlewares, h.checkout)
+	h.register(router, fiber.MethodPost, "/portal", middlewares, h.portal)
 }
 
 func (h *StripeHandler) status(c fiber.Ctx) error {

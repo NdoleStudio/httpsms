@@ -66,7 +66,7 @@ export const useBillingStore = defineStore('billing', () => {
     let data: StripeBilling | null | undefined
     try {
       const response = await apiFetch<{ data?: StripeBilling | null }>(
-        '/v1/billing/stripe',
+        '/stripe/status',
         { signal },
       )
       data = response.data
@@ -80,7 +80,7 @@ export const useBillingStore = defineStore('billing', () => {
         'status' in response &&
         response.status === 404 &&
         'url' in response &&
-        response.url === 'https://api.httpsms.com/v1/billing/stripe'
+        response.url === 'https://api.httpsms.com/stripe/status'
       ) {
         return {
           enabled: false,
@@ -105,18 +105,17 @@ export const useBillingStore = defineStore('billing', () => {
   }
 
   async function startStripeCheckout(plan: string): Promise<string> {
-    const { data } = await apiFetch<{ data: string }>(
-      '/v1/billing/stripe/checkout',
-      { method: 'POST', body: { plan } },
-    )
+    const { data } = await apiFetch<{ data: string }>('/stripe/checkout', {
+      method: 'POST',
+      body: { plan },
+    })
     return stripeURL(data, 'checkout')
   }
 
   async function openStripePortal(): Promise<string> {
-    const { data } = await apiFetch<{ data: string }>(
-      '/v1/billing/stripe/portal',
-      { method: 'POST' },
-    )
+    const { data } = await apiFetch<{ data: string }>('/stripe/portal', {
+      method: 'POST',
+    })
     return stripeURL(data, 'billing')
   }
 

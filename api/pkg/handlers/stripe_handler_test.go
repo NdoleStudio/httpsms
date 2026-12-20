@@ -65,7 +65,7 @@ func TestStripeRoutes(t *testing.T) {
 	require.NoError(t, err)
 	app := fiber.New()
 	h := NewStripeHandler(logger, tracer, s)
-	app.Post("/stripe/event", h.Event)
+	h.RegisterEventRoute(app)
 	app.Use(func(c fiber.Ctx) error {
 		if c.Get("X-Test-User") != "" {
 			c.Locals(middlewares.ContextKeyAuthUserID, entities.AuthContext{ID: "user", Email: "user@example.org"})
@@ -78,13 +78,13 @@ func TestStripeRoutes(t *testing.T) {
 		auth               bool
 		code               int
 	}{
-		{"GET", "/v1/billing/stripe", "", false, 401},
-		{"POST", "/v1/billing/stripe/portal", "", false, 401},
-		{"POST", "/v1/billing/stripe/checkout", "", false, 401},
-		{"GET", "/v1/billing/stripe", "", true, 200},
-		{"POST", "/v1/billing/stripe/checkout", "{", true, 400},
-		{"POST", "/v1/billing/stripe/checkout", `{"plan":"pro-monthly"}`, true, 403},
-		{"POST", "/v1/billing/stripe/portal", "", true, 403},
+		{"GET", "/stripe/status", "", false, 401},
+		{"POST", "/stripe/portal", "", false, 401},
+		{"POST", "/stripe/checkout", "", false, 401},
+		{"GET", "/stripe/status", "", true, 200},
+		{"POST", "/stripe/checkout", "{", true, 400},
+		{"POST", "/stripe/checkout", `{"plan":"pro-monthly"}`, true, 403},
+		{"POST", "/stripe/portal", "", true, 403},
 		{"POST", "/stripe/event", "{}", false, 403},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))

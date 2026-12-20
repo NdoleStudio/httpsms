@@ -172,6 +172,7 @@ func NewContainer(projectID string, version string) (container *Container) {
 	container.RegisterWebhookListeners()
 
 	container.RegisterLemonsqueezyRoutes()
+	container.RegisterStripeRoutes()
 
 	container.RegisterIntegration3CXRoutes()
 	container.RegisterIntegration3CXListeners()
@@ -233,7 +234,7 @@ func (container *Container) App() (app *fiber.App) {
 	)
 	// Signature verification needs the raw body; never log webhook bodies.
 	if isLocal() && os.Getenv("STRIPE_SANDBOX") == "true" {
-		app.Post("/stripe/event", handlers.NewStripeHandler(container.Logger(), container.Tracer(), container.StripeService()).Event)
+		container.StripeHandler().RegisterEventRoute(app)
 	}
 	app.Use(middlewares.HTTPRequestLogger(container.Tracer(), container.Logger()))
 	app.Use(middlewares.BearerAuth(container.Logger(), container.Tracer(), container.FirebaseAuthClient()))
@@ -1424,6 +1425,11 @@ func (container *Container) LemonsqueezyService() (service *services.Lemonsqueez
 	)
 }
 
+// StripeHandler creates a new instance of handlers.StripeHandler.
+func (container *Container) StripeHandler() *handlers.StripeHandler {
+	return handlers.NewStripeHandler(container.Logger(), container.Tracer(), container.StripeService())
+}
+
 // LemonsqueezyHandler creates a new instance of handlers.LemonsqueezyHandler
 func (container *Container) LemonsqueezyHandler() (handler *handlers.LemonsqueezyHandler) {
 	container.logger.Debug(fmt.Sprintf("creating %T", handler))
@@ -1545,6 +1551,12 @@ func (container *Container) PlunkClient() (client *plunk.Client) {
 func (container *Container) RegisterLemonsqueezyRoutes() {
 	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.LemonsqueezyHandler{}))
 	container.LemonsqueezyHandler().RegisterRoutes(container.App())
+}
+
+// RegisterStripeRoutes registers authenticated routes for the /stripe prefix.
+func (container *Container) RegisterStripeRoutes() {
+	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.StripeHandler{}))
+	container.StripeHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
 }
 
 // RegisterIntegration3CXRoutes registers routes for the /integration/3cx prefix
@@ -1900,7 +1912,6 @@ func (container *Container) RegisterHeartbeatRoutes() {
 func (container *Container) RegisterBillingRoutes() {
 	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.BillingHandler{}))
 	container.BillingHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
-	handlers.NewStripeHandler(container.Logger(), container.Tracer(), container.StripeService()).RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
 }
 
 // RegisterWebhookRoutes registers routes for the /webhooks prefix

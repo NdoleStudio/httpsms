@@ -39,13 +39,13 @@ void test('Stripe billing uses the authenticated API with just the selected plan
   assert.equal(await store.startStripeCheckout('50k-monthly'), checkout)
   assert.equal(await store.openStripePortal(), portal)
   assert.deepEqual(calls, [
-    { path: '/v1/billing/stripe', method: 'GET', body: undefined },
+    { path: '/stripe/status', method: 'GET', body: undefined },
     {
-      path: '/v1/billing/stripe/checkout',
+      path: '/stripe/checkout',
       method: 'POST',
       body: { plan: '50k-monthly' },
     },
-    { path: '/v1/billing/stripe/portal', method: 'POST', body: undefined },
+    { path: '/stripe/portal', method: 'POST', body: undefined },
   ])
 })
 
@@ -58,7 +58,7 @@ void test('disabled Stripe can still report a reserved account', async () => {
 void test('only a missing production Stripe endpoint falls back to Lemon checkout', async () => {
   const missing = (origin: string, status: number) =>
     Object.assign(new Error('status unavailable'), {
-      response: { status, url: `${origin}/v1/billing/stripe` },
+      response: { status, url: `${origin}/stripe/status` },
     })
   const { store } = setupStore(
     missing('https://api.httpsms.com', 404),
