@@ -83,37 +83,11 @@ func (service *LemonsqueezyService) HandleSubscriptionCreatedEvent(ctx context.C
 	// The async listener only logs conflicts. During coexistence, let Lemon
 	// retry the webhook instead of acknowledging a purchase we couldn't apply.
 	if service.users.tracksStripeBilling() {
-		current, _, err := service.users.lemonsqueezyClient.Subscriptions.Get(ctx, payload.SubscriptionID)
+		current, err := service.verifySubscription(ctx, request)
 		if err != nil {
-			return stacktrace.Propagatef(err, "cannot verify Lemon subscription [%s]", payload.SubscriptionID)
+			return err
 		}
-		attributes := current.Data.Attributes
-		if current.Data.ID != payload.SubscriptionID || attributes.CustomerID != request.Data.Attributes.CustomerID ||
-			attributes.StoreID != request.Data.Attributes.StoreID || attributes.TestMode != request.Data.Attributes.TestMode {
-			return stacktrace.NewErrorf("Lemon subscription ownership mismatch for [%s]", payload.SubscriptionID)
-		}
-		switch attributes.Status {
-		case "expired", "unpaid":
-			return nil
-		case "cancelled":
-			if attributes.EndsAt == nil || !attributes.EndsAt.After(time.Now()) {
-				return nil
-			}
-			payload.SubscriptionEndsAt = attributes.EndsAt
-		case "active", "on_trial", "past_due":
-		default:
-			return stacktrace.NewErrorf("cannot start Lemon subscription [%s] in state [%s]", payload.SubscriptionID, attributes.Status)
-		}
-		payload.SubscriptionName = service.subscriptionName(attributes.VariantName)
-		if payload.SubscriptionName == entities.SubscriptionNameFree {
-			return stacktrace.NewErrorf("cannot resolve current Lemon plan for [%s]", payload.SubscriptionID)
-		}
-		payload.SubscriptionRenewsAt = attributes.RenewsAt
-		payload.SubscriptionStatus = attributes.Status
-		if err := service.users.StartSubscription(ctx, payload); err != nil {
-			return stacktrace.Propagatef(err, "cannot start Lemon subscription for user [%s]", userID)
-		}
-		return nil
+		return service.startVerifiedSubscription(ctx, current, payload)
 	}
 
 	event, err := service.createEvent(events.UserSubscriptionCreated, source, payload)
@@ -125,6 +99,44 @@ func (service *LemonsqueezyService) HandleSubscriptionCreatedEvent(ctx context.C
 		return stacktrace.Propagatef(err, "cannot dispatch [%s] event for user [%s]", events.UserSubscriptionCreated, payload.UserID)
 	}
 	ctxLogger.Info(fmt.Sprintf("[%s] subscription [%s] created for user [%s]", payload.SubscriptionName, payload.SubscriptionID, payload.UserID))
+	return nil
+}
+
+func (service *LemonsqueezyService) verifySubscription(ctx context.Context, request *lemonsqueezy.WebhookRequestSubscription) (*lemonsqueezy.Subscription, error) {
+	current, _, err := service.users.lemonsqueezyClient.Subscriptions.Get(ctx, request.Data.ID)
+	if err != nil {
+		return nil, stacktrace.Propagatef(err, "cannot verify Lemon subscription [%s]", request.Data.ID)
+	}
+	attributes := &current.Data.Attributes
+	if current.Data.ID != request.Data.ID || attributes.CustomerID != request.Data.Attributes.CustomerID ||
+		attributes.StoreID != request.Data.Attributes.StoreID || attributes.TestMode != request.Data.Attributes.TestMode {
+		return nil, stacktrace.NewErrorf("Lemon subscription ownership mismatch for [%s]", request.Data.ID)
+	}
+	return attributes, nil
+}
+
+func (service *LemonsqueezyService) startVerifiedSubscription(ctx context.Context, current *lemonsqueezy.Subscription, payload *events.UserSubscriptionCreatedPayload) error {
+	switch current.Status {
+	case "expired", "unpaid":
+		return nil
+	case "cancelled":
+		if current.EndsAt == nil || !current.EndsAt.After(time.Now()) {
+			return nil
+		}
+		payload.SubscriptionEndsAt = current.EndsAt
+	case "active", "on_trial", "past_due":
+	default:
+		return stacktrace.NewErrorf("cannot start Lemon subscription [%s] in state [%s]", payload.SubscriptionID, current.Status)
+	}
+	payload.SubscriptionName = service.subscriptionName(current.VariantName)
+	if payload.SubscriptionName == entities.SubscriptionNameFree {
+		return stacktrace.NewErrorf("cannot resolve current Lemon plan for [%s]", payload.SubscriptionID)
+	}
+	payload.SubscriptionRenewsAt = current.RenewsAt
+	payload.SubscriptionStatus = current.Status
+	if err := service.users.StartSubscription(ctx, payload); err != nil {
+		return stacktrace.Propagatef(err, "cannot start Lemon subscription for user [%s]", payload.UserID)
+	}
 	return nil
 }
 

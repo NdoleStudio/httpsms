@@ -16,19 +16,24 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestBillingUsageConcurrentAnchorChange(t *testing.T) {
-	dsn := os.Getenv("TEST_BILLING_USAGE_SQL_DSN")
-	if dsn == "" {
-		t.Skip("set TEST_BILLING_USAGE_SQL_DSN to an isolated PostgreSQL database")
-	}
-	db, err := gorm.Open(postgres.Open(dsn))
+func newBillingUsageTestRepository(t *testing.T, dialect gorm.Dialector) (*gorm.DB, BillingUsageRepository) {
+	t.Helper()
+	db, err := gorm.Open(dialect)
 	require.NoError(t, err)
 	pool, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, pool.Close()) })
 	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.BillingUsage{}))
 	logger := &messageThreadTestLogger{}
-	repo := NewGormBillingUsageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+	return db, NewGormBillingUsageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+}
+
+func TestBillingUsageConcurrentAnchorChange(t *testing.T) {
+	dsn := os.Getenv("TEST_BILLING_USAGE_SQL_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_BILLING_USAGE_SQL_DSN to an isolated PostgreSQL database")
+	}
+	db, repo := newBillingUsageTestRepository(t, postgres.Open(dsn))
 	now := time.Now().UTC()
 	user := entities.User{
 		ID:               entities.UserID(uuid.NewString()),
@@ -83,14 +88,8 @@ func TestBillingUsageConcurrentAnchorChange(t *testing.T) {
 }
 
 func TestBillingUsageStripeAnchor(t *testing.T) {
-	db, err := gorm.Open(gormlite.Open(":memory:"))
-	require.NoError(t, err)
-	pool, err := db.DB()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, pool.Close()) })
-	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.BillingUsage{}, &entities.StripeBilling{}))
-	logger := &messageThreadTestLogger{}
-	repo := NewGormBillingUsageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+	db, repo := newBillingUsageTestRepository(t, gormlite.Open(":memory:"))
+	require.NoError(t, db.AutoMigrate(&entities.StripeBilling{}))
 	subscriptionID := "sub_current"
 	renewal := time.Date(2026, time.February, 28, 0, 0, 0, 0, time.UTC)
 	user := entities.User{
@@ -123,10 +122,12 @@ func TestBillingUsageStripeAnchor(t *testing.T) {
 	assert.Equal(t, time.Date(2026, time.May, 28, 0, 0, 0, 0, time.UTC), rows[2].StartTimestamp)
 }
 
+func billingDate(month time.Month, day int) time.Time {
+	return time.Date(2026, month, day, 0, 0, 0, 0, time.UTC)
+}
+
 func TestBillingUsageAnchorChange(t *testing.T) {
-	date := func(month time.Month, day int) time.Time {
-		return time.Date(2026, month, day, 0, 0, 0, 0, time.UTC)
-	}
+	date := billingDate
 	oldRenewal, newRenewal := date(time.December, 31), date(time.December, 15)
 	for _, tc := range []struct {
 		name       string
@@ -140,14 +141,7 @@ func TestBillingUsageAnchorChange(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			db, err := gorm.Open(gormlite.Open(":memory:"))
-			require.NoError(t, err)
-			pool, err := db.DB()
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, pool.Close()) })
-			require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.BillingUsage{}))
-			logger := &messageThreadTestLogger{}
-			repo := NewGormBillingUsageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+			db, repo := newBillingUsageTestRepository(t, gormlite.Open(":memory:"))
 			user := entities.User{
 				ID:                   "owner",
 				CreatedAt:            time.Date(2025, time.December, tc.createdDay, 0, 0, 0, 0, time.UTC),
@@ -183,27 +177,33 @@ func TestBillingUsageAnchorChange(t *testing.T) {
 				anchor = 15
 			}
 
-			var rows []entities.BillingUsage
-			require.NoError(t, db.Order("start_timestamp").Find(&rows).Error)
-			expected := []struct {
-				start, next    time.Time
-				sent, received uint
-			}{
-				{date(time.January, anchor), date(time.January, 31), 0, 1},
-				{date(time.January, 31), date(time.February, 28), 1, 1},
-				{date(time.February, 28), date(time.March, anchor), 1, 0},
-				{date(time.March, anchor), date(time.April, anchor), 1, 1},
-				{date(time.April, anchor), date(time.May, anchor), 0, 1},
-				{date(time.May, anchor), date(time.June, anchor), 1, 0},
-			}
-			require.Len(t, rows, len(expected))
-			for i, row := range rows {
-				assert.Equal(t, expected[i].start, row.StartTimestamp)
-				assert.Equal(t, expected[i].next.Add(-time.Second), row.EndTimestamp)
-				assert.Equal(t, expected[i].sent, row.SentMessages)
-				assert.Equal(t, expected[i].received, row.ReceivedMessages)
-			}
+			assertBillingWindows(t, db, anchor)
 		})
+	}
+}
+
+func assertBillingWindows(t *testing.T, db *gorm.DB, anchor int) {
+	t.Helper()
+	date := billingDate
+	var rows []entities.BillingUsage
+	require.NoError(t, db.Order("start_timestamp").Find(&rows).Error)
+	expected := []struct {
+		start, next    time.Time
+		sent, received uint
+	}{
+		{date(time.January, anchor), date(time.January, 31), 0, 1},
+		{date(time.January, 31), date(time.February, 28), 1, 1},
+		{date(time.February, 28), date(time.March, anchor), 1, 0},
+		{date(time.March, anchor), date(time.April, anchor), 1, 1},
+		{date(time.April, anchor), date(time.May, anchor), 0, 1},
+		{date(time.May, anchor), date(time.June, anchor), 1, 0},
+	}
+	require.Len(t, rows, len(expected))
+	for i, row := range rows {
+		assert.Equal(t, expected[i].start, row.StartTimestamp)
+		assert.Equal(t, expected[i].next.Add(-time.Second), row.EndTimestamp)
+		assert.Equal(t, expected[i].sent, row.SentMessages)
+		assert.Equal(t, expected[i].received, row.ReceivedMessages)
 	}
 }
 

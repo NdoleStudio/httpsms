@@ -43,34 +43,17 @@ func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *re
 	}
 	key := os.Getenv("STRIPE_SECRET_KEY")
 	s.secret = os.Getenv("STRIPE_WEBHOOK_SECRET")
-	if os.Getenv("ENV") != "local" || !strings.HasPrefix(key, "sk_test_") || len(key) <= 8 || !strings.HasPrefix(s.secret, "whsec_") || len(s.secret) <= 6 {
+	if os.Getenv("ENV") != "local" || !stripePrefixed(key, "sk_test_") || !stripePrefixed(s.secret, "whsec_") {
 		return nil, stacktrace.NewErrorf("Stripe sandbox requires local mode, a test key and a webhook signing secret")
 	}
-	origin, err := url.Parse(os.Getenv("STRIPE_WEB_URL"))
-	if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || origin.User != nil || origin.RawQuery != "" || origin.ForceQuery || origin.Fragment != "" || (origin.Path != "" && origin.Path != "/") {
-		return nil, stacktrace.NewErrorf("STRIPE_WEB_URL must be a local origin")
+	var err error
+	s.billingURL, err = stripeBillingURL(os.Getenv("STRIPE_WEB_URL"))
+	if err != nil {
+		return nil, stacktrace.Propagatef(err, "invalid Stripe return URL")
 	}
-	switch origin.Hostname() {
-	case "localhost", "127.0.0.1", "::1":
-		s.billingURL = origin.Scheme + "://" + origin.Host + "/billing"
-	default:
-		return nil, stacktrace.NewErrorf("STRIPE_WEB_URL must use a loopback host")
-	}
-	plans := []entities.SubscriptionName{
-		entities.SubscriptionNameProMonthly, entities.SubscriptionNameProYearly, entities.SubscriptionNameUltraMonthly,
-		entities.SubscriptionNameUltraYearly, entities.SubscriptionName20KMonthly, entities.SubscriptionName20KYearly,
-		entities.SubscriptionName50KMonthly, entities.SubscriptionName100KMonthly, entities.SubscriptionName200KMonthly,
-	}
-	if err := json.Unmarshal([]byte(os.Getenv("STRIPE_PRICE_IDS")), &s.prices); err != nil || len(s.prices) != len(plans) {
-		return nil, stacktrace.NewErrorf("STRIPE_PRICE_IDS must map the nine recurring plans")
-	}
-	seen := make(map[string]bool)
-	for _, plan := range plans {
-		price := s.prices[plan]
-		if !strings.HasPrefix(price, "price_") || len(price) <= 6 || seen[price] {
-			return nil, stacktrace.NewErrorf("missing or duplicate Stripe price for %s", plan)
-		}
-		seen[price] = true
+	s.prices, err = stripePricesByPlan(os.Getenv("STRIPE_PRICE_IDS"))
+	if err != nil {
+		return nil, stacktrace.Propagatef(err, "invalid Stripe price configuration")
 	}
 	s.logger = logger.WithService("StripeService")
 	s.client = stripe.NewClient(key, stripe.WithBackends(stripe.NewBackendsWithConfig(&stripe.BackendConfig{
@@ -78,6 +61,50 @@ func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *re
 		LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull},
 	})))
 	return s, nil
+}
+
+func stripePrefixed(value, prefix string) bool {
+	return strings.HasPrefix(value, prefix) && len(value) > len(prefix)
+}
+
+func stripeBillingURL(raw string) (string, error) {
+	origin, err := url.Parse(raw)
+	if err != nil || !stripeWebOrigin(origin) {
+		return "", stacktrace.NewErrorf("STRIPE_WEB_URL must be a local origin")
+	}
+	switch origin.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+		return origin.Scheme + "://" + origin.Host + "/billing", nil
+	default:
+		return "", stacktrace.NewErrorf("STRIPE_WEB_URL must use a loopback host")
+	}
+}
+
+func stripeWebOrigin(origin *url.URL) bool {
+	return (origin.Scheme == "http" || origin.Scheme == "https") &&
+		origin.User == nil && origin.RawQuery == "" && !origin.ForceQuery &&
+		origin.Fragment == "" && (origin.Path == "" || origin.Path == "/")
+}
+
+func stripePricesByPlan(raw string) (map[entities.SubscriptionName]string, error) {
+	plans := []entities.SubscriptionName{
+		entities.SubscriptionNameProMonthly, entities.SubscriptionNameProYearly, entities.SubscriptionNameUltraMonthly,
+		entities.SubscriptionNameUltraYearly, entities.SubscriptionName20KMonthly, entities.SubscriptionName20KYearly,
+		entities.SubscriptionName50KMonthly, entities.SubscriptionName100KMonthly, entities.SubscriptionName200KMonthly,
+	}
+	var prices map[entities.SubscriptionName]string
+	if err := json.Unmarshal([]byte(raw), &prices); err != nil || len(prices) != len(plans) {
+		return nil, stacktrace.NewErrorf("STRIPE_PRICE_IDS must map the nine recurring plans")
+	}
+	seen := make(map[string]bool)
+	for _, plan := range plans {
+		price := prices[plan]
+		if !stripePrefixed(price, "price_") || seen[price] {
+			return nil, stacktrace.NewErrorf("missing or duplicate Stripe price for %s", plan)
+		}
+		seen[price] = true
+	}
+	return prices, nil
 }
 
 var (
@@ -124,73 +151,93 @@ func (s *StripeService) Checkout(ctx context.Context, userID entities.UserID, pl
 	}
 	ctx, span, _ := s.tracer.StartWithLogger(ctx, s.logger)
 	defer span.End()
-	var result, reserved string
+	var reserved string
 	// Commit the attempt before contacting Stripe. After a lost response even a
 	// different selection must recover the original request before replacing it.
 	// At most: reserve, bind customer, replace old choice, obtain open session.
 	for range 4 {
-		var outcome error
-		previous := reserved
+		var result checkoutStep
 		err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
-			result, reserved, outcome = "", previous, nil
-			if !user.IsOnFreePlan() || user.SubscriptionID != nil {
-				return ErrStripeUnavailable
-			}
-			if b.SubscriptionID != "" || b.Pending || (reserved != "" && reserved != b.AttemptID) {
-				return ErrStripePending
-			}
-			if b.AttemptID != "" {
-				if b.CustomerID == "" {
-					reserved = b.AttemptID
-					return s.createCustomer(ctx, user, b)
-				}
-				session, err := s.checkoutSession(ctx, user, b)
-				if errors.Is(err, ErrStripeConfiguration) {
-					b.ReleaseAttempt()
-					outcome = ErrStripeConfiguration
-					return nil
-				}
-				if err != nil {
-					return stacktrace.Propagatef(err, "cannot check existing checkout")
-				}
-				switch session.Status {
-				case "open":
-					if session.URL == "" {
-						return stacktrace.NewErrorf("Stripe returned an open checkout without a URL")
-					}
-					if b.Plan == plan {
-						result = session.URL
-						return nil
-					}
-					if err := s.expire(ctx, b); err != nil {
-						return stacktrace.Propagatef(err, "cannot change checkout selection")
-					}
-				case "expired":
-				case "complete":
-					// A replay can discover a completed purchase before its ID
-					// was saved. Commit the association even though checkout stops.
-					b.Pending = true
-					outcome = ErrStripePending
-					return nil
-				default:
-					return ErrStripePending
-				}
-			}
-			reserved = uuid.NewString()
-			b.Plan, b.AttemptID, b.AttemptAt, b.SessionID = plan, reserved, time.Now().UTC(), ""
-			return nil
+			var err error
+			result, err = s.advanceCheckout(ctx, user, b, plan, reserved)
+			return err
 		})
 		if err != nil {
 			return "", stacktrace.Propagatef(err, "cannot start Stripe checkout")
 		}
-		if outcome != nil {
-			return "", outcome
+		if result.nextAttempt == "" {
+			return result.url, result.afterCommit
 		}
-		if result != "" {
-			return result, nil
-		}
+		reserved = result.nextAttempt
 	}
 	return "", ErrStripePending
+}
+
+// A rejected or completed session can require a committed state change even
+// though the caller must not be redirected to Checkout.
+type checkoutStep struct {
+	nextAttempt string
+	url         string
+	afterCommit error
+}
+
+func (s *StripeService) advanceCheckout(ctx context.Context, user *entities.User, b *entities.StripeBilling, plan entities.SubscriptionName, reserved string) (checkoutStep, error) {
+	if !stripeCheckoutEligible(user) {
+		return checkoutStep{}, ErrStripeUnavailable
+	}
+	if !stripeCheckoutAvailable(b) || (reserved != "" && reserved != b.AttemptID) {
+		return checkoutStep{}, ErrStripePending
+	}
+	if b.AttemptID == "" {
+		return reserveCheckout(b, plan), nil
+	}
+	if b.CustomerID == "" {
+		return checkoutStep{nextAttempt: b.AttemptID}, s.createCustomer(ctx, user, b)
+	}
+	session, err := s.checkoutSession(ctx, user, b)
+	if errors.Is(err, ErrStripeConfiguration) {
+		b.ReleaseAttempt()
+		return checkoutStep{afterCommit: ErrStripeConfiguration}, nil
+	}
+	if err != nil {
+		return checkoutStep{}, stacktrace.Propagatef(err, "cannot check existing checkout")
+	}
+	return s.resumeCheckout(ctx, b, plan, session)
+}
+
+func stripeCheckoutEligible(user *entities.User) bool {
+	return user.IsOnFreePlan() && user.SubscriptionID == nil
+}
+
+func stripeCheckoutAvailable(b *entities.StripeBilling) bool {
+	return b.SubscriptionID == "" && !b.Pending
+}
+
+func reserveCheckout(b *entities.StripeBilling, plan entities.SubscriptionName) checkoutStep {
+	b.Plan, b.AttemptID, b.AttemptAt, b.SessionID = plan, uuid.NewString(), time.Now().UTC(), ""
+	return checkoutStep{nextAttempt: b.AttemptID}
+}
+
+func (s *StripeService) resumeCheckout(ctx context.Context, b *entities.StripeBilling, plan entities.SubscriptionName, session *stripe.CheckoutSession) (checkoutStep, error) {
+	switch session.Status {
+	case "open":
+		if session.URL == "" {
+			return checkoutStep{}, stacktrace.NewErrorf("Stripe returned an open checkout without a URL")
+		}
+		if b.Plan == plan {
+			return checkoutStep{url: session.URL}, nil
+		}
+		if err := s.expire(ctx, b); err != nil {
+			return checkoutStep{}, stacktrace.Propagatef(err, "cannot change checkout selection")
+		}
+	case "expired":
+	case "complete":
+		b.Pending = true
+		return checkoutStep{afterCommit: ErrStripePending}, nil
+	default:
+		return checkoutStep{}, ErrStripePending
+	}
+	return reserveCheckout(b, plan), nil
 }
 
 func (s *StripeService) createCustomer(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
@@ -208,40 +255,51 @@ func (s *StripeService) createCustomer(ctx context.Context, user *entities.User,
 	return nil
 }
 
+func (s *StripeService) createCheckoutSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	// Stripe can prune idempotency keys after 24 hours. Never blindly
+	// recreate a session whose original outcome can no longer be replayed.
+	if time.Since(b.AttemptAt) >= 24*time.Hour {
+		return stacktrace.NewErrorf("unconfirmed checkout needs sandbox reconciliation")
+	}
+	metadata := map[string]string{"user_id": user.ID.String()}
+	params := &stripe.CheckoutSessionCreateParams{
+		Mode:                stripe.String("subscription"),
+		Customer:            stripe.String(b.CustomerID),
+		Metadata:            metadata,
+		SubscriptionData:    &stripe.CheckoutSessionCreateSubscriptionDataParams{Metadata: metadata},
+		ManagedPayments:     &stripe.CheckoutSessionCreateManagedPaymentsParams{Enabled: stripe.Bool(true)},
+		AllowPromotionCodes: stripe.Bool(true),
+		LineItems:           []*stripe.CheckoutSessionCreateLineItemParams{{Price: stripe.String(s.prices[b.Plan]), Quantity: stripe.Int64(1)}},
+		SuccessURL:          stripe.String(s.billingURL + "?stripe=success"),
+		CancelURL:           stripe.String(s.billingURL + "?stripe=cancel"),
+	}
+	params.SetIdempotencyKey("checkout:" + b.AttemptID)
+	session, err := s.client.V1CheckoutSessions.Create(ctx, params)
+	if stripeCheckoutRejected(err) {
+		s.logger.Warn(stripeFailure(err, "create sandbox checkout"))
+		return ErrStripeConfiguration
+	}
+	if err != nil {
+		return stripeFailure(err, "create sandbox checkout")
+	}
+	if session == nil || session.ID == "" || session.Livemode {
+		return stacktrace.NewErrorf("could not create sandbox checkout; check price and Managed Payments configuration")
+	}
+	b.SessionID = session.ID
+	return nil
+}
+
+func stripeCheckoutRejected(err error) bool {
+	var rejection *stripe.Error
+	return errors.As(err, &rejection) && rejection.HTTPStatusCode == http.StatusBadRequest &&
+		rejection.Type == "invalid_request_error" && rejection.Code != "idempotency_key_in_use" && rejection.Code != "lock_timeout"
+}
+
 func (s *StripeService) checkoutSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) (*stripe.CheckoutSession, error) {
 	if b.SessionID == "" {
-		// Stripe can prune idempotency keys after 24 hours. Never blindly
-		// recreate a session whose original outcome can no longer be replayed.
-		if time.Since(b.AttemptAt) >= 24*time.Hour {
-			return nil, stacktrace.NewErrorf("unconfirmed checkout needs sandbox reconciliation")
+		if err := s.createCheckoutSession(ctx, user, b); err != nil {
+			return nil, stacktrace.Propagatef(err, "cannot initialize checkout session")
 		}
-		metadata := map[string]string{"user_id": user.ID.String()}
-		params := &stripe.CheckoutSessionCreateParams{
-			Mode:                stripe.String("subscription"),
-			Customer:            stripe.String(b.CustomerID),
-			Metadata:            metadata,
-			SubscriptionData:    &stripe.CheckoutSessionCreateSubscriptionDataParams{Metadata: metadata},
-			ManagedPayments:     &stripe.CheckoutSessionCreateManagedPaymentsParams{Enabled: stripe.Bool(true)},
-			AllowPromotionCodes: stripe.Bool(true),
-			LineItems:           []*stripe.CheckoutSessionCreateLineItemParams{{Price: stripe.String(s.prices[b.Plan]), Quantity: stripe.Int64(1)}},
-			SuccessURL:          stripe.String(s.billingURL + "?stripe=success"),
-			CancelURL:           stripe.String(s.billingURL + "?stripe=cancel"),
-		}
-		params.SetIdempotencyKey("checkout:" + b.AttemptID)
-		session, err := s.client.V1CheckoutSessions.Create(ctx, params)
-		var rejection *stripe.Error
-		if errors.As(err, &rejection) && rejection.HTTPStatusCode == http.StatusBadRequest && rejection.Type == "invalid_request_error" &&
-			rejection.Code != "idempotency_key_in_use" && rejection.Code != "lock_timeout" {
-			s.logger.Warn(stripeFailure(err, "create sandbox checkout"))
-			return nil, ErrStripeConfiguration
-		}
-		if err != nil {
-			return nil, stripeFailure(err, "create sandbox checkout")
-		}
-		if session == nil || session.ID == "" || session.Livemode {
-			return nil, stacktrace.NewErrorf("could not create sandbox checkout; check price and Managed Payments configuration")
-		}
-		b.SessionID = session.ID
 	}
 	// A replayed create response may still say open after the buyer paid.
 	params := &stripe.CheckoutSessionRetrieveParams{}
@@ -250,10 +308,15 @@ func (s *StripeService) checkoutSession(ctx context.Context, user *entities.User
 	if err != nil {
 		return nil, stripeFailure(err, "retrieve sandbox checkout")
 	}
-	if session == nil || session.ID != b.SessionID || session.Livemode || session.Customer == nil || session.Customer.ID != b.CustomerID || session.Mode != "subscription" || session.Metadata["user_id"] != user.ID.String() {
+	if !stripeCheckoutOwned(session, user.ID, b) {
 		return nil, stacktrace.NewErrorf("cannot verify sandbox checkout ownership")
 	}
 	return session, nil
+}
+
+func stripeCheckoutOwned(session *stripe.CheckoutSession, id entities.UserID, b *entities.StripeBilling) bool {
+	return session != nil && session.ID == b.SessionID && !session.Livemode && session.Mode == "subscription" &&
+		session.Customer != nil && session.Customer.ID == b.CustomerID && session.Metadata["user_id"] == id.String()
 }
 
 func (s *StripeService) expire(ctx context.Context, b *entities.StripeBilling) error {
@@ -276,28 +339,33 @@ func (s *StripeService) Portal(ctx context.Context, userID entities.UserID) (str
 	var result string
 	requestID := uuid.NewString()
 	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
-		result = ""
 		if !stripeOwner(user, b) || b.CustomerID == "" {
 			return ErrStripeUnavailable
 		}
-		params := &stripe.BillingPortalSessionCreateParams{
-			Customer: stripe.String(b.CustomerID), ReturnURL: stripe.String(s.billingURL + "?stripe=portal"),
-		}
-		params.SetIdempotencyKey("portal:" + requestID)
-		session, err := s.client.V1BillingPortalSessions.Create(ctx, params)
-		if err != nil {
-			return stripeFailure(err, "create sandbox portal session")
-		}
-		if session == nil || session.Livemode || session.Customer != b.CustomerID || session.URL == "" {
-			return stacktrace.NewErrorf("cannot open sandbox portal; check portal configuration")
-		}
-		result = session.URL
-		return nil
+		var err error
+		result, err = s.createPortalSession(ctx, b.CustomerID, requestID)
+		return err
 	})
 	if err != nil {
 		return "", stacktrace.Propagatef(err, "cannot open portal")
 	}
 	return result, nil
+}
+
+func (s *StripeService) createPortalSession(ctx context.Context, customerID, requestID string) (string, error) {
+	params := &stripe.BillingPortalSessionCreateParams{
+		Customer:  stripe.String(customerID),
+		ReturnURL: stripe.String(s.billingURL + "?stripe=portal"),
+	}
+	params.SetIdempotencyKey("portal:" + requestID)
+	session, err := s.client.V1BillingPortalSessions.Create(ctx, params)
+	if err != nil {
+		return "", stripeFailure(err, "create sandbox portal session")
+	}
+	if session == nil || session.Livemode || session.Customer != customerID || session.URL == "" {
+		return "", stacktrace.NewErrorf("cannot open sandbox portal; check portal configuration")
+	}
+	return session.URL, nil
 }
 
 func (s *StripeService) Status(ctx context.Context, userID entities.UserID) (StripeStatus, error) {
@@ -307,19 +375,20 @@ func (s *StripeService) Status(ctx context.Context, userID entities.UserID) (Str
 	}
 	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
 		status = StripeStatus{}
-		if stripeOwner(user, b) {
-			if err := s.refreshReservation(ctx, user, b); err != nil {
-				return stacktrace.Propagatef(err, "cannot confirm checkout status")
-			}
-			if s.client == nil {
-				// Without Stripe we cannot confirm expiration or settlement.
-				status.Pending = user.IsOnFreePlan() && b.AttemptID != ""
-				return nil
-			}
-			status = StripeStatus{
-				Enabled: true, Portal: b.CustomerID != "", Pending: b.Pending,
-				Checkout: user.IsOnFreePlan() && user.SubscriptionID == nil && b.SubscriptionID == "" && !b.Pending,
-			}
+		if !stripeOwner(user, b) {
+			return nil
+		}
+		if err := s.refreshReservation(ctx, user, b); err != nil {
+			return stacktrace.Propagatef(err, "cannot confirm checkout status")
+		}
+		if s.client == nil {
+			// Without Stripe we cannot confirm expiration or settlement.
+			status.Pending = user.IsOnFreePlan() && b.AttemptID != ""
+			return nil
+		}
+		status = StripeStatus{
+			Enabled: true, Portal: b.CustomerID != "", Pending: b.Pending,
+			Checkout: stripeCheckoutEligible(user) && stripeCheckoutAvailable(b),
 		}
 		return nil
 	})
@@ -334,7 +403,7 @@ func (s *StripeService) Status(ctx context.Context, userID entities.UserID) (Str
 func (s *StripeService) refreshReservation(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
 	// Checkout cannot be created before the customer binding commits. An
 	// in-flight caller rechecks the user and attempt under this same lock.
-	if b.AttemptID != "" && b.CustomerID == "" && b.SessionID == "" && b.SubscriptionID == "" && !b.Pending {
+	if unboundStripeAttempt(b) {
 		b.ReleaseAttempt()
 		return nil
 	}
@@ -342,17 +411,7 @@ func (s *StripeService) refreshReservation(ctx context.Context, user *entities.U
 		return nil
 	}
 	if b.SubscriptionID != "" {
-		if !b.Pending || !user.IsOnFreePlan() {
-			return nil
-		}
-		sub, err := s.subscription(ctx, b)
-		if err != nil {
-			return stacktrace.Propagatef(err, "cannot verify pending subscription")
-		}
-		if stripeTerminated(sub) {
-			return s.releaseIfSettled(ctx, b, sub.LatestInvoice)
-		}
-		return nil
+		return s.refreshPendingSubscription(ctx, user, b)
 	}
 	if b.Pending {
 		return nil
@@ -370,6 +429,24 @@ func (s *StripeService) refreshReservation(ctx context.Context, user *entities.U
 	return nil
 }
 
+func unboundStripeAttempt(b *entities.StripeBilling) bool {
+	return b.AttemptID != "" && b.CustomerID == "" && b.SessionID == "" && b.SubscriptionID == "" && !b.Pending
+}
+
+func (s *StripeService) refreshPendingSubscription(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	if !b.Pending || !user.IsOnFreePlan() {
+		return nil
+	}
+	sub, err := s.subscription(ctx, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot verify pending subscription")
+	}
+	if stripeTerminated(sub) {
+		return s.releaseIfSettled(ctx, b, sub.LatestInvoice)
+	}
+	return nil
+}
+
 func (s *StripeService) Event(ctx context.Context, body []byte, signature string) error {
 	if s.client == nil {
 		return ErrStripeUnavailable
@@ -377,39 +454,14 @@ func (s *StripeService) Event(ctx context.Context, body []byte, signature string
 	ctx, span := s.tracer.Start(ctx)
 	defer span.End()
 	event, err := webhook.ConstructEvent(body, signature, s.secret)
-	if err != nil || event.Livemode || event.ID == "" || event.Data == nil || event.Data.Object["livemode"] == true {
+	if err != nil || !stripeSandboxEvent(event) {
 		return ErrStripeEvent
 	}
-	var sessionID, subID string
-	switch event.Type {
-	case "checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed", "checkout.session.expired":
-		sessionID = event.GetObjectValue("id")
-		subID = event.GetObjectValue("subscription")
-		if sessionID == "" {
-			return ErrStripeEvent
-		}
-	case "invoice.paid", "invoice.payment_failed", "invoice.updated", "invoice.voided", "invoice.marked_uncollectible":
-		var invoice stripe.Invoice
-		if err := json.Unmarshal(event.Data.Raw, &invoice); err != nil {
-			return ErrStripeEvent
-		}
-		subID = stripeInvoiceSubscription(&invoice)
-		if subID == "" {
-			return nil // One-off invoice.
-		}
-	case "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
-		subID = event.GetObjectValue("id")
-	default:
-		return nil
+	target, err := stripeEventTarget(event)
+	if err != nil || target == nil {
+		return err
 	}
-	customerID := event.GetObjectValue("customer")
-	if sessionID != "" && customerID == "" {
-		return nil // Guest checkout from another integration.
-	}
-	if customerID == "" || (sessionID == "" && subID == "") {
-		return ErrStripeEvent
-	}
-	userID, err := s.repo.UserID(ctx, customerID)
+	userID, err := s.repo.UserID(ctx, target.customerID)
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot resolve Stripe event owner")
 	}
@@ -417,69 +469,140 @@ func (s *StripeService) Event(ctx context.Context, body []byte, signature string
 		return nil
 	}
 	err = s.repo.Update(ctx, userID, event.ID, func(user *entities.User, b *entities.StripeBilling) error {
-		if b.CustomerID != customerID {
-			return stacktrace.NewErrorf("Stripe billing ownership mismatch")
-		}
-		// Terminated purchases no longer have an associated session. Never
-		// adopt a subscription just because its customer or metadata matches.
-		if b.AttemptID == "" || (sessionID != "" && b.SessionID != "" && sessionID != b.SessionID) || (b.SubscriptionID != "" && subID != "" && b.SubscriptionID != subID) {
-			return nil
-		}
-		if !stripeOwner(user, b) {
-			return stacktrace.NewErrorf("another provider owns this subscription")
-		}
-		if b.SubscriptionID == "" {
-			// Replay an ambiguous create with the original idempotency key.
-			// Never adopt a session ID from a webhook without checking it.
-			session, err := s.checkoutSession(ctx, user, b)
-			if err != nil {
-				return stacktrace.Propagatef(err, "cannot reconcile Stripe checkout")
-			}
-			if sessionID != "" && session.ID != sessionID {
-				return nil
-			}
-			if session.Status == "expired" {
-				b.ReleaseAttempt()
-				return nil
-			}
-			if session.Status != "complete" || session.Subscription == nil || session.Subscription.ID == "" {
-				return ErrStripePending
-			}
-			if subID != "" && session.Subscription.ID != subID {
-				return nil
-			}
-			// The subscription may have changed in the portal before first delivery.
-			lines := session.LineItems
-			if lines == nil || lines.HasMore || len(lines.Data) != 1 || lines.Data[0] == nil {
-				return stacktrace.NewErrorf("expected a single sandbox checkout line item")
-			}
-			line := lines.Data[0]
-			if line.Quantity != 1 || line.Price == nil || line.Price.Livemode || line.Price.ID == "" || line.Price.ID != s.prices[b.Plan] {
-				return stacktrace.NewErrorf("completed checkout differs from the selected sandbox plan; disable price upsells")
-			}
-			b.SubscriptionID = session.Subscription.ID
-		}
-		sub, err := s.subscription(ctx, b)
-		if err != nil {
-			return stacktrace.Propagatef(err, "cannot reconcile Stripe subscription")
-		}
-		return s.applySubscription(ctx, user, b, sub)
+		return s.reconcileEvent(ctx, user, b, target)
 	})
-	if err != nil {
-		return stacktrace.Propagatef(err, "cannot reconcile Stripe event [%s]", event.ID)
+	return stacktrace.Propagatef(err, "cannot reconcile Stripe event [%s]", event.ID)
+}
+
+func stripeSandboxEvent(event stripe.Event) bool {
+	return !event.Livemode && event.ID != "" && event.Data != nil && event.Data.Object["livemode"] != true
+}
+
+type stripeTarget struct {
+	customerID, sessionID, subscriptionID string
+}
+
+// A nil target means the signed event is unrelated to subscription billing.
+func stripeEventTarget(event stripe.Event) (*stripeTarget, error) {
+	target := &stripeTarget{}
+	switch event.Type {
+	case "checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed", "checkout.session.expired":
+		return stripeCheckoutTarget(event)
+	case "invoice.paid", "invoice.payment_failed", "invoice.updated", "invoice.voided", "invoice.marked_uncollectible":
+		var invoice stripe.Invoice
+		if err := json.Unmarshal(event.Data.Raw, &invoice); err != nil {
+			return nil, ErrStripeEvent
+		}
+		target.subscriptionID = stripeInvoiceSubscription(&invoice)
+		if target.subscriptionID == "" {
+			return nil, nil // One-off invoice.
+		}
+	case "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
+		target.subscriptionID = event.GetObjectValue("id")
+		if target.subscriptionID == "" {
+			return nil, ErrStripeEvent
+		}
+	default:
+		return nil, nil
 	}
+	target.customerID = event.GetObjectValue("customer")
+	if target.customerID == "" {
+		return nil, ErrStripeEvent
+	}
+	return target, nil
+}
+
+func stripeCheckoutTarget(event stripe.Event) (*stripeTarget, error) {
+	target := &stripeTarget{
+		sessionID:      event.GetObjectValue("id"),
+		customerID:     event.GetObjectValue("customer"),
+		subscriptionID: event.GetObjectValue("subscription"),
+	}
+	if target.sessionID == "" {
+		return nil, ErrStripeEvent
+	}
+	if target.customerID == "" {
+		return nil, nil // Guest checkout from another integration.
+	}
+	return target, nil
+}
+
+func (target *stripeTarget) matches(b *entities.StripeBilling) bool {
+	if b.AttemptID == "" {
+		return false
+	}
+	if target.sessionID != "" && b.SessionID != "" && target.sessionID != b.SessionID {
+		return false
+	}
+	return target.subscriptionID == "" || b.SubscriptionID == "" || target.subscriptionID == b.SubscriptionID
+}
+
+func (s *StripeService) reconcileEvent(ctx context.Context, user *entities.User, b *entities.StripeBilling, target *stripeTarget) error {
+	if b.CustomerID != target.customerID {
+		return stacktrace.NewErrorf("Stripe billing ownership mismatch")
+	}
+	if !target.matches(b) {
+		return nil
+	}
+	if !stripeOwner(user, b) {
+		return stacktrace.NewErrorf("another provider owns this subscription")
+	}
+	if b.SubscriptionID == "" {
+		if err := s.bindCheckout(ctx, user, b, target); err != nil || b.SubscriptionID == "" {
+			return err
+		}
+	}
+	sub, err := s.subscription(ctx, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot reconcile Stripe subscription")
+	}
+	return s.applySubscription(ctx, user, b, sub)
+}
+
+// Bind only the subscription returned by the original checkout, never an ID
+// supplied solely by a webhook. Stale or expired sessions stay unbound.
+func (s *StripeService) bindCheckout(ctx context.Context, user *entities.User, b *entities.StripeBilling, target *stripeTarget) error {
+	session, err := s.checkoutSession(ctx, user, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot reconcile Stripe checkout")
+	}
+	if target.sessionID != "" && session.ID != target.sessionID {
+		return nil
+	}
+	if session.Status == "expired" {
+		b.ReleaseAttempt()
+		return nil
+	}
+	if !completedStripeCheckout(session) {
+		return ErrStripePending
+	}
+	if target.subscriptionID != "" && session.Subscription.ID != target.subscriptionID {
+		return nil
+	}
+	if err := verifyCheckoutPrice(session.LineItems, s.prices[b.Plan]); err != nil {
+		return stacktrace.Propagatef(err, "cannot verify original Stripe checkout")
+	}
+	b.SubscriptionID = session.Subscription.ID
 	return nil
 }
 
-func stripeInvoiceSubscription(invoice *stripe.Invoice) string {
-	if invoice.Parent == nil || invoice.Parent.SubscriptionDetails == nil || invoice.Parent.SubscriptionDetails.Subscription == nil {
-		return ""
-	}
-	return invoice.Parent.SubscriptionDetails.Subscription.ID
+func completedStripeCheckout(session *stripe.CheckoutSession) bool {
+	return session.Status == "complete" && session.Subscription != nil && session.Subscription.ID != ""
 }
 
-func stripeInvoiceOwned(invoice *stripe.Invoice, b *entities.StripeBilling) bool {
-	return invoice != nil && !invoice.Livemode && invoice.Customer != nil && invoice.Customer.ID == b.CustomerID && stripeInvoiceSubscription(invoice) == b.SubscriptionID
+func stripeSandboxPrice(price *stripe.Price) bool {
+	return price != nil && !price.Livemode
+}
+
+func verifyCheckoutPrice(lines *stripe.LineItemList, price string) error {
+	if lines == nil || lines.HasMore || len(lines.Data) != 1 || lines.Data[0] == nil {
+		return stacktrace.NewErrorf("expected a single sandbox checkout line item")
+	}
+	line := lines.Data[0]
+	if line.Quantity != 1 || !stripeSandboxPrice(line.Price) || line.Price.ID == "" || line.Price.ID != price {
+		return stacktrace.NewErrorf("completed checkout differs from the selected sandbox plan; disable price upsells")
+	}
+	return nil
 }
 
 func (s *StripeService) subscription(ctx context.Context, b *entities.StripeBilling) (*stripe.Subscription, error) {
@@ -499,94 +622,36 @@ func (s *StripeService) subscription(ctx context.Context, b *entities.StripeBill
 	return sub, nil
 }
 
-type paidSubscriptionItem struct {
-	price     string
-	end       int64
-	anchorDay int
+func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, preferredPrice string) (paidSubscriptionItem, error) {
+	if invoice.Status != "paid" {
+		return paidSubscriptionItem{}, nil
+	}
+	lines, err := s.invoiceLines(ctx, invoice)
+	if err != nil {
+		return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read Stripe invoice lines")
+	}
+	return selectPaidItem(lines, stripeInvoiceSubscription(invoice), preferredPrice)
 }
 
-// A paid previous invoice is not evidence for an upgrade. Proration invoices
-// can include both a credit for the old price and a charge for the new one.
-func (s *StripeService) paidItem(ctx context.Context, invoice *stripe.Invoice, preferredPrice string) (paidSubscriptionItem, error) {
-	var paid paidSubscriptionItem
-	if invoice.Status != "paid" {
-		return paid, nil
+func (s *StripeService) invoiceLines(ctx context.Context, invoice *stripe.Invoice) ([]*stripe.InvoiceLineItem, error) {
+	if invoice.Lines != nil && !invoice.Lines.HasMore {
+		return invoice.Lines.Data, nil
+	}
+	if invoice.ID == "" {
+		return nil, stacktrace.NewErrorf("missing invoice ID for Stripe line lookup")
 	}
 	var lines []*stripe.InvoiceLineItem
-	if invoice.Lines != nil && !invoice.Lines.HasMore {
-		lines = invoice.Lines.Data
-	} else {
-		if invoice.ID == "" {
-			return paid, stacktrace.NewErrorf("missing invoice ID for Stripe line lookup")
+	params := &stripe.InvoiceListLinesParams{Invoice: stripe.String(invoice.ID)}
+	for line, err := range s.client.V1Invoices.ListLines(ctx, params).All(ctx) {
+		if err != nil {
+			return nil, stripeFailure(err, "list paid invoice lines")
 		}
-		params := &stripe.InvoiceListLinesParams{Invoice: stripe.String(invoice.ID)}
-		for line, err := range s.client.V1Invoices.ListLines(ctx, params).All(ctx) {
-			if err != nil {
-				return paid, stripeFailure(err, "list paid invoice lines")
-			}
-			if line == nil || (line.Invoice != "" && line.Invoice != invoice.ID) {
-				return paid, stacktrace.NewErrorf("cannot verify Stripe invoice line")
-			}
-			lines = append(lines, line)
+		if line == nil || (line.Invoice != "" && line.Invoice != invoice.ID) {
+			return nil, stacktrace.NewErrorf("cannot verify Stripe invoice line")
 		}
+		lines = append(lines, line)
 	}
-	var ambiguous, charged bool
-	for _, line := range lines {
-		if line == nil || line.Livemode || line.Amount < 0 || line.Subtotal < 0 || line.Quantity != 1 || line.Pricing == nil || line.Pricing.PriceDetails == nil {
-			continue
-		}
-		recurring := false
-		if parent := line.Parent; parent != nil {
-			subscription := stripeInvoiceSubscription(invoice)
-			switch {
-			case parent.SubscriptionItemDetails != nil:
-				item := parent.SubscriptionItemDetails
-				if item.Subscription != subscription || (item.ProrationDetails != nil && item.ProrationDetails.CreditedItems != nil) {
-					continue
-				}
-				recurring = !item.Proration
-			case parent.InvoiceItemDetails != nil:
-				item := parent.InvoiceItemDetails
-				if !item.Proration || item.Subscription != subscription || (item.ProrationDetails != nil && item.ProrationDetails.CreditedItems != nil) {
-					continue
-				}
-			default:
-				continue
-			}
-		}
-		p := line.Pricing.PriceDetails.Price
-		if p == nil || p.Livemode || p.ID == "" {
-			continue
-		}
-		if recurring && line.Period != nil && line.Period.Start > 0 && line.Period.End > line.Period.Start {
-			paid.anchorDay = paidAnchorDay(line.Period)
-		}
-		if charged {
-			continue
-		}
-		// Classic prorations can omit credit metadata. For historical invoices
-		// the tie-breaker is the last confirmed tier, not an unpaid upgrade.
-		charge := line.Amount > 0 || line.Subtotal > 0
-		if !charge && paid.price != "" && p.ID != paid.price {
-			ambiguous = true
-			if p.ID != preferredPrice {
-				continue
-			}
-		}
-		paid.price, paid.end, charged = p.ID, 0, charge
-		if line.Period != nil {
-			paid.end = line.Period.End
-		}
-	}
-	if !charged && ambiguous && paid.price != preferredPrice {
-		if preferredPrice == "" {
-			// On first delivery, keep looking for an earlier proven tier rather
-			// than inferring an upgrade from an indistinguishable credit.
-			return paidSubscriptionItem{}, nil
-		}
-		return paidSubscriptionItem{}, stacktrace.NewErrorf("cannot distinguish discounted Stripe subscription charges")
-	}
-	return paid, nil
+	return lines, nil
 }
 
 // The newest paid tier may be a proration. Only a full recurring line can
@@ -605,30 +670,14 @@ func (s *StripeService) lastPaidItem(ctx context.Context, b *entities.StripeBill
 		if err != nil {
 			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read paid invoice history")
 		}
-		if latest.price == "" {
-			latest = item
+		if latest.addPayment(item, b.BillingAnchorDay) {
+			break
 		}
 		if latest.price != "" {
 			knownPrice = "" // Older ambiguous tiers cannot override the newest paid one.
 		}
-		if latest.price != "" && (b.BillingAnchorDay != 0 || item.anchorDay != 0) {
-			latest.anchorDay = item.anchorDay
-			break
-		}
 	}
 	return latest, nil
-}
-
-func paidAnchorDay(period *stripe.Period) int {
-	start := time.Unix(period.Start, 0).UTC()
-	end := time.Unix(period.End, 0).UTC()
-	// A full cycle ending on a shorter month's last day can hide the
-	// original anchor. A partial proration start is not an anchor.
-	months := 12*(end.Year()-start.Year()) + int(end.Month()-start.Month())
-	if (months == 1 || months == 12) && start.Day() > end.Day() && end.AddDate(0, 0, 1).Day() == 1 {
-		return start.Day()
-	}
-	return end.Day()
 }
 
 func stripeTerminated(sub *stripe.Subscription) bool {
@@ -682,85 +731,117 @@ func (s *StripeService) releaseIfSettled(ctx context.Context, b *entities.Stripe
 
 func (s *StripeService) applySubscription(ctx context.Context, user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription) error {
 	if stripeTerminated(sub) || sub.Status == "unpaid" {
-		user.SubscriptionID, user.SubscriptionName, user.SubscriptionStatus = nil, entities.SubscriptionNameFree, nil
-		user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, nil
-		b.Pending = false
-		if stripeTerminated(sub) {
-			return s.releaseIfSettled(ctx, b, sub.LatestInvoice)
-		}
-		return nil
+		return s.revokeSubscription(ctx, user, b, sub)
 	}
-	if sub.Items == nil || sub.Items.HasMore || len(sub.Items.Data) != 1 || sub.Items.Data[0] == nil || sub.Items.Data[0].Quantity != 1 || sub.Items.Data[0].Price == nil || sub.Items.Data[0].Price.Livemode {
-		return stacktrace.NewErrorf("expected a single sandbox subscription price")
+	item, err := s.subscriptionItem(sub)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot determine Stripe subscription item")
 	}
-	item := sub.Items.Data[0]
-	plan := s.plan(item.Price.ID)
-	if plan == "" {
-		return stacktrace.NewErrorf("unknown sandbox price; check STRIPE_PRICE_IDS")
+	paid, err := s.confirmedItem(ctx, sub, item, b, user.SubscriptionName)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot determine paid Stripe plan")
 	}
-	status := string(sub.Status)
-	switch sub.Status {
-	case "active", "past_due", "incomplete":
-	default:
-		return stacktrace.NewErrorf("unsupported sandbox subscription status [%s]", status)
-	}
-	var paidPrice string
-	if sub.Status == "active" {
-		paid, err := s.paidItem(ctx, sub.LatestInvoice, item.Price.ID)
-		if err != nil {
-			return stacktrace.Propagatef(err, "cannot read latest subscription invoice")
+	if paid.price != "" {
+		if err := s.grantSubscription(user, b, sub, item, paid); err != nil {
+			return stacktrace.Propagatef(err, "cannot apply paid subscription")
 		}
-		paidPrice = paid.price
-	}
-	periodEnd := item.CurrentPeriodEnd
-	if sub.Status == "past_due" || (sub.Status == "active" && paidPrice != item.Price.ID) {
-		paid, err := s.lastPaidItem(ctx, b, s.prices[user.SubscriptionName])
-		if err != nil {
-			return stacktrace.Propagatef(err, "cannot reconcile last paid subscription price")
-		}
-		if paid.price != "" {
-			plan = s.plan(paid.price)
-			if plan == "" {
-				return stacktrace.NewErrorf("unknown last paid subscription price")
-			}
-			if paid.end > 0 {
-				periodEnd = paid.end
-			}
-			if b.BillingAnchorDay == 0 {
-				b.BillingAnchorDay = paid.anchorDay
-			}
-		}
-		paidPrice = paid.price
-	}
-	if sub.Status != "incomplete" && paidPrice != "" {
-		if periodEnd <= 0 {
-			return stacktrace.NewErrorf("missing Stripe billing period")
-		}
-		user.SubscriptionName = plan
-		user.SubscriptionID = &sub.ID
-		if paidPrice == item.Price.ID {
-			if cfg := sub.BillingCycleAnchorConfig; cfg != nil && cfg.DayOfMonth >= 1 && cfg.DayOfMonth <= 31 {
-				b.BillingAnchorDay = int(cfg.DayOfMonth)
-			} else if sub.BillingCycleAnchor > 0 {
-				b.BillingAnchorDay = time.Unix(sub.BillingCycleAnchor, 0).UTC().Day()
-			}
-		}
-		end := time.Unix(periodEnd, 0).UTC()
-		user.SubscriptionRenewsAt, user.SubscriptionEndsAt = &end, nil
 	}
 	b.Pending = user.IsOnFreePlan()
 	if !b.Pending {
-		if sub.CancelAtPeriodEnd || sub.CancelAt > 0 {
-			status = "cancelled"
-			end := time.Unix(item.CurrentPeriodEnd, 0).UTC()
-			if sub.CancelAt > 0 {
-				end = time.Unix(sub.CancelAt, 0).UTC()
-			}
-			user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, &end
-		}
-		user.SubscriptionStatus = &status
+		updateStripeStatus(user, sub, item.CurrentPeriodEnd)
 	}
 	return nil
+}
+
+func (s *StripeService) revokeSubscription(ctx context.Context, user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription) error {
+	user.SubscriptionID, user.SubscriptionName, user.SubscriptionStatus = nil, entities.SubscriptionNameFree, nil
+	user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, nil
+	b.Pending = false
+	if stripeTerminated(sub) {
+		return s.releaseIfSettled(ctx, b, sub.LatestInvoice)
+	}
+	return nil
+}
+
+func (s *StripeService) subscriptionItem(sub *stripe.Subscription) (*stripe.SubscriptionItem, error) {
+	if sub.Items == nil || sub.Items.HasMore || len(sub.Items.Data) != 1 {
+		return nil, stacktrace.NewErrorf("expected a single sandbox subscription price")
+	}
+	item := sub.Items.Data[0]
+	if item == nil || item.Quantity != 1 || !stripeSandboxPrice(item.Price) {
+		return nil, stacktrace.NewErrorf("expected a single sandbox subscription price")
+	}
+	if s.plan(item.Price.ID) == "" {
+		return nil, stacktrace.NewErrorf("unknown sandbox price; check STRIPE_PRICE_IDS")
+	}
+	return item, nil
+}
+
+func (s *StripeService) confirmedItem(ctx context.Context, sub *stripe.Subscription, item *stripe.SubscriptionItem, b *entities.StripeBilling, current entities.SubscriptionName) (paidSubscriptionItem, error) {
+	switch sub.Status {
+	case "incomplete":
+		return paidSubscriptionItem{}, nil
+	case "active":
+		paid, err := s.paidItem(ctx, sub.LatestInvoice, item.Price.ID)
+		if err != nil {
+			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read latest subscription invoice")
+		}
+		if paid.price == item.Price.ID {
+			return paidSubscriptionItem{price: paid.price, end: item.CurrentPeriodEnd}, nil
+		}
+	case "past_due":
+	default:
+		return paidSubscriptionItem{}, stacktrace.NewErrorf("unsupported sandbox subscription status [%s]", sub.Status)
+	}
+	// An active subscription can have an unpaid proration as its latest invoice.
+	return s.lastPaidItem(ctx, b, s.prices[current])
+}
+
+func (s *StripeService) grantSubscription(user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription, item *stripe.SubscriptionItem, paid paidSubscriptionItem) error {
+	plan := s.plan(paid.price)
+	if plan == "" {
+		return stacktrace.NewErrorf("unknown last paid subscription price")
+	}
+	if paid.end <= 0 {
+		paid.end = item.CurrentPeriodEnd
+	}
+	if paid.end <= 0 {
+		return stacktrace.NewErrorf("missing Stripe billing period")
+	}
+	if b.BillingAnchorDay == 0 {
+		b.BillingAnchorDay = paid.anchorDay
+	}
+	if paid.price == item.Price.ID {
+		b.BillingAnchorDay = stripeAnchorDay(sub, b.BillingAnchorDay)
+	}
+	end := time.Unix(paid.end, 0).UTC()
+	user.SubscriptionName = plan
+	user.SubscriptionID = &sub.ID
+	user.SubscriptionRenewsAt, user.SubscriptionEndsAt = &end, nil
+	return nil
+}
+
+func stripeAnchorDay(sub *stripe.Subscription, fallback int) int {
+	if cfg := sub.BillingCycleAnchorConfig; cfg != nil && cfg.DayOfMonth >= 1 && cfg.DayOfMonth <= 31 {
+		return int(cfg.DayOfMonth)
+	}
+	if sub.BillingCycleAnchor > 0 {
+		return time.Unix(sub.BillingCycleAnchor, 0).UTC().Day()
+	}
+	return fallback
+}
+
+func updateStripeStatus(user *entities.User, sub *stripe.Subscription, periodEnd int64) {
+	status := string(sub.Status)
+	if sub.CancelAtPeriodEnd || sub.CancelAt > 0 {
+		status = "cancelled"
+		if sub.CancelAt > 0 {
+			periodEnd = sub.CancelAt
+		}
+		end := time.Unix(periodEnd, 0).UTC()
+		user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, &end
+	}
+	user.SubscriptionStatus = &status
 }
 
 func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) error {
@@ -768,50 +849,62 @@ func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) 
 		if !user.IsOnFreePlan() && user.SubscriptionRenewsAt != nil && user.SubscriptionRenewsAt.After(time.Now()) {
 			return ErrStripePending
 		}
-		if b.AttemptID == "" || b.CustomerID == "" {
-			if user.SubscriptionID != nil && !hasLemonSubscription(user) {
-				return ErrStripePending
-			}
-			return nil
-		}
-		if s.client == nil {
-			return ErrStripePending
-		}
-		if b.SubscriptionID != "" {
-			sub, err := s.subscription(ctx, b)
-			if err != nil {
-				s.logger.Warn(err)
-				return ErrStripePending
-			}
-			if !stripeTerminated(sub) {
-				return ErrStripePending
-			}
-			settled, err := s.settled(ctx, b, sub.LatestInvoice)
-			if err != nil {
-				s.logger.Warn(err)
-				return ErrStripePending
-			}
-			if !settled {
-				return ErrStripePending
-			}
-			return nil
-		}
-		session, err := s.checkoutSession(ctx, user, b)
-		if err != nil {
-			s.logger.Warn(stacktrace.Propagatef(err, "cannot verify Stripe checkout before deletion"))
-			return ErrStripePending
-		}
-		switch session.Status {
-		case "expired":
-			return nil
-		case "open":
-			if err := s.expire(ctx, b); err != nil {
-				s.logger.Warn(err)
-				return ErrStripePending
-			}
-			return nil
-		default:
-			return ErrStripePending
-		}
+		return s.checkBillingDeletion(ctx, user, b)
 	})
+}
+
+func (s *StripeService) checkBillingDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	if b.AttemptID == "" || b.CustomerID == "" {
+		if user.SubscriptionID != nil && !hasLemonSubscription(user) {
+			return ErrStripePending
+		}
+		return nil
+	}
+	if s.client == nil {
+		return ErrStripePending
+	}
+	if b.SubscriptionID != "" {
+		return s.checkSubscriptionDeletion(ctx, b)
+	}
+	return s.closeCheckoutBeforeDeletion(ctx, user, b)
+}
+
+func (s *StripeService) checkSubscriptionDeletion(ctx context.Context, b *entities.StripeBilling) error {
+	sub, err := s.subscription(ctx, b)
+	if err != nil {
+		s.logger.Warn(err)
+		return ErrStripePending
+	}
+	if !stripeTerminated(sub) {
+		return ErrStripePending
+	}
+	settled, err := s.settled(ctx, b, sub.LatestInvoice)
+	if err != nil {
+		s.logger.Warn(err)
+		return ErrStripePending
+	}
+	if !settled {
+		return ErrStripePending
+	}
+	return nil
+}
+
+func (s *StripeService) closeCheckoutBeforeDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	session, err := s.checkoutSession(ctx, user, b)
+	if err != nil {
+		s.logger.Warn(stacktrace.Propagatef(err, "cannot verify Stripe checkout before deletion"))
+		return ErrStripePending
+	}
+	switch session.Status {
+	case "expired":
+		return nil
+	case "open":
+		if err := s.expire(ctx, b); err != nil {
+			s.logger.Warn(err)
+			return ErrStripePending
+		}
+		return nil
+	default:
+		return ErrStripePending
+	}
 }

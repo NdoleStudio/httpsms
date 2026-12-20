@@ -43,33 +43,18 @@ func (r *StripeBillingRepository) Delete(ctx context.Context, id entities.UserID
 	return r.withUser(ctx, id, "", true, check)
 }
 
-// Lock the existing user, not the optional billing row: first checkout, deletion
-// and provider changes must serialize even before a customer exists.
 func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.UserID, eventID string, deleting bool, update StripeUpdate) error {
 	ctx, span, _ := r.tracer.StartWithLogger(ctx, r.logger)
 	defer span.End()
 	var retryErr error
 	err := crdbgorm.ExecuteTx(ctx, r.db, nil, func(tx *gorm.DB) error {
 		retryErr = nil
-		var user entities.User
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&user).Error; err != nil {
-			return stacktrace.Propagatef(err, "cannot lock account")
+		account, err := r.lockAccountForEvent(tx, id, eventID)
+		if err != nil || account == nil {
+			return err
 		}
-		if eventID != "" {
-			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&entities.StripeEvent{ID: eventID})
-			if result.Error != nil {
-				return stacktrace.Propagatef(result.Error, "cannot record Stripe event")
-			}
-			if result.RowsAffected == 0 {
-				return nil
-			}
-		}
-		state := entities.StripeBilling{UserID: id}
-		if err := tx.Limit(1).Find(&state).Error; err != nil {
-			return stacktrace.Propagatef(err, "cannot load Stripe state")
-		}
-		before, previous := user, state
-		if err := update(&user, &state); err != nil {
+		before := *account
+		if err := update(&account.user, &account.state); err != nil {
 			if eventID == "" || stacktrace.GetCode(err) != ErrCodeStripeSettlementPending {
 				return stacktrace.Propagatef(err, "billing operation failed")
 			}
@@ -81,31 +66,67 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 			}
 		}
 		if deleting {
-			if err := tx.Delete(&state).Error; err != nil {
-				return stacktrace.Propagatef(err, "cannot delete Stripe state")
-			}
-			if err := tx.Delete(&user).Error; err != nil {
-				return stacktrace.Propagatef(err, "cannot delete account")
-			}
-			return nil
+			return account.delete(tx)
 		}
-		if state != previous {
-			if err := tx.Save(&state).Error; err != nil {
-				return stacktrace.Propagatef(err, "cannot save Stripe state")
-			}
-		}
-		if user != before {
-			if err := tx.Save(&user).Error; err != nil {
-				return stacktrace.Propagatef(err, "cannot save account")
-			}
-		}
-		return nil
+		return account.saveChanges(tx, &before)
 	})
 	if err != nil {
 		return r.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot commit billing operation for user [%s]", id))
 	}
 	if retryErr != nil {
 		return r.tracer.WrapErrorSpan(span, retryErr)
+	}
+	return nil
+}
+
+type stripeBillingAccount struct {
+	user  entities.User
+	state entities.StripeBilling
+}
+
+// Lock the existing user, not the optional billing row: first checkout, deletion
+// and provider changes must serialize even before a customer exists.
+func (r *StripeBillingRepository) lockAccountForEvent(tx *gorm.DB, id entities.UserID, eventID string) (*stripeBillingAccount, error) {
+	var account stripeBillingAccount
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&account.user).Error; err != nil {
+		return nil, stacktrace.Propagatef(err, "cannot lock account")
+	}
+	if eventID != "" {
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&entities.StripeEvent{ID: eventID})
+		if result.Error != nil {
+			return nil, stacktrace.Propagatef(result.Error, "cannot record Stripe event")
+		}
+		if result.RowsAffected == 0 {
+			return nil, nil // Already processed.
+		}
+	}
+	account.state.UserID = id
+	if err := tx.Limit(1).Find(&account.state).Error; err != nil {
+		return nil, stacktrace.Propagatef(err, "cannot load Stripe state")
+	}
+	return &account, nil
+}
+
+func (account *stripeBillingAccount) delete(tx *gorm.DB) error {
+	if err := tx.Delete(&account.state).Error; err != nil {
+		return stacktrace.Propagatef(err, "cannot delete Stripe state")
+	}
+	if err := tx.Delete(&account.user).Error; err != nil {
+		return stacktrace.Propagatef(err, "cannot delete account")
+	}
+	return nil
+}
+
+func (account *stripeBillingAccount) saveChanges(tx *gorm.DB, before *stripeBillingAccount) error {
+	if account.state != before.state {
+		if err := tx.Save(&account.state).Error; err != nil {
+			return stacktrace.Propagatef(err, "cannot save Stripe state")
+		}
+	}
+	if account.user != before.user {
+		if err := tx.Save(&account.user).Error; err != nil {
+			return stacktrace.Propagatef(err, "cannot save account")
+		}
 	}
 	return nil
 }

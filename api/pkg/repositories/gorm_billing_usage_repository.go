@@ -141,18 +141,28 @@ func (repository *gormBillingUsageRepository) withBillingUsage(
 	})
 }
 
-func (repository *gormBillingUsageRepository) createBillingUsageForUser(tx *gorm.DB, user *entities.User, timestamp time.Time, usage *entities.BillingUsage) error {
+func (repository *gormBillingUsageRepository) billingAnchorDay(tx *gorm.DB, user *entities.User) (int, error) {
 	anchor := user.GetBillingAnchorDay()
-	if !user.IsOnFreePlan() && user.SubscriptionID != nil && strings.HasPrefix(*user.SubscriptionID, "sub_") {
-		var state entities.StripeBilling
-		if err := tx.Select("billing_anchor_day").
-			Where("user_id = ? AND subscription_id = ?", user.ID, *user.SubscriptionID).
-			Find(&state).Error; err != nil {
-			return stacktrace.Propagatef(err, "cannot load Stripe billing anchor for user [%s]", user.ID)
-		}
-		if state.BillingAnchorDay >= 1 && state.BillingAnchorDay <= 31 {
-			anchor = state.BillingAnchorDay
-		}
+	if user.IsOnFreePlan() || user.SubscriptionID == nil || !strings.HasPrefix(*user.SubscriptionID, "sub_") {
+		return anchor, nil
+	}
+
+	var state entities.StripeBilling
+	if err := tx.Select("billing_anchor_day").
+		Where("user_id = ? AND subscription_id = ?", user.ID, *user.SubscriptionID).
+		Find(&state).Error; err != nil {
+		return 0, stacktrace.Propagatef(err, "cannot load Stripe billing anchor for user [%s]", user.ID)
+	}
+	if state.BillingAnchorDay >= 1 && state.BillingAnchorDay <= 31 {
+		return state.BillingAnchorDay, nil
+	}
+	return anchor, nil
+}
+
+func (repository *gormBillingUsageRepository) createBillingUsageForUser(tx *gorm.DB, user *entities.User, timestamp time.Time, usage *entities.BillingUsage) error {
+	anchor, err := repository.billingAnchorDay(tx, user)
+	if err != nil {
+		return err
 	}
 
 	// A changed renewal day can put the new monthly window across an existing

@@ -419,50 +419,66 @@ func (service *UserService) updateProfile(ctx context.Context, user *entities.Us
 	return service.repository.Update(ctx, user)
 }
 
+func (service *UserService) eligibleForLemonUpdate(user *entities.User, subscriptionID string, creating bool) bool {
+	if strings.HasPrefix(subscriptionID, "sub_") {
+		return false
+	}
+	if creating {
+		return user.SubscriptionID == nil || hasLemonSubscription(user)
+	}
+	return hasLemonSubscription(user) && *user.SubscriptionID == subscriptionID
+}
+
+func (service *UserService) checkLemonCreation(ctx context.Context, user *entities.User, b *entities.StripeBilling, subscriptionID string) error {
+	if b.AttemptID != "" {
+		if !service.eligibleForLemonUpdate(user, subscriptionID, true) {
+			return ErrStripePending
+		}
+		if err := service.stripe.refreshReservation(ctx, user, b); err != nil {
+			return stacktrace.Propagatef(err, "cannot verify checkout before starting Lemon subscription")
+		}
+		if b.AttemptID != "" {
+			return ErrStripePending
+		}
+	}
+	if hasLemonSubscription(user) && *user.SubscriptionID != subscriptionID &&
+		(user.SubscriptionStatus == nil || *user.SubscriptionStatus != "cancelled") {
+		return stacktrace.NewErrorf("another Lemon subscription is already active for user [%s]", user.ID)
+	}
+	return nil
+}
+
+func (service *UserService) updateLemonWithStripe(ctx context.Context, id entities.UserID, subscriptionID string, creating bool, update func(*entities.User)) error {
+	eventID := ""
+	if creating {
+		eventID = "lemon:created:" + subscriptionID
+	}
+	return service.stripe.repo.Update(ctx, id, eventID, func(user *entities.User, b *entities.StripeBilling) error {
+		if creating {
+			if err := service.checkLemonCreation(ctx, user, b, subscriptionID); err != nil {
+				return err
+			}
+		}
+		if b.AttemptID == "" && service.eligibleForLemonUpdate(user, subscriptionID, creating) {
+			update(user)
+		}
+		return nil
+	})
+}
+
 func (service *UserService) updateLemon(ctx context.Context, id entities.UserID, subscriptionID string, creating bool, update func(*entities.User)) error {
 	ctx, span := service.tracer.Start(ctx)
 	defer span.End()
-	eligible := func(user *entities.User) bool {
-		if strings.HasPrefix(subscriptionID, "sub_") {
-			return false
-		}
-		if creating {
-			return user.SubscriptionID == nil || hasLemonSubscription(user)
-		}
-		return hasLemonSubscription(user) && *user.SubscriptionID == subscriptionID
-	}
+
 	if service.tracksStripeBilling() {
-		eventID := ""
-		if creating {
-			eventID = "lemon:created:" + subscriptionID
-		}
-		return service.stripe.repo.Update(ctx, id, eventID, func(user *entities.User, b *entities.StripeBilling) error {
-			if creating && b.AttemptID != "" {
-				if !eligible(user) {
-					return ErrStripePending
-				}
-				if err := service.stripe.refreshReservation(ctx, user, b); err != nil {
-					return stacktrace.Propagatef(err, "cannot verify checkout before starting Lemon subscription")
-				}
-				if b.AttemptID != "" {
-					return ErrStripePending
-				}
-			}
-			if creating && hasLemonSubscription(user) && *user.SubscriptionID != subscriptionID &&
-				(user.SubscriptionStatus == nil || *user.SubscriptionStatus != "cancelled") {
-				return stacktrace.NewErrorf("another Lemon subscription is already active for user [%s]", id)
-			}
-			if b.AttemptID == "" && eligible(user) {
-				update(user)
-			}
-			return nil
-		})
+		return service.updateLemonWithStripe(ctx, id, subscriptionID, creating, update)
 	}
+
 	user, err := service.repository.Load(ctx, id)
 	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load subscription owner [%s]", id))
 	}
-	if !eligible(user) {
+	if !service.eligibleForLemonUpdate(user, subscriptionID, creating) {
 		return nil
 	}
 	update(user)
