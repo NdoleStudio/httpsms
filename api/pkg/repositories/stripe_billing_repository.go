@@ -54,16 +54,9 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 			return err
 		}
 		before := *account
-		if err := update(&account.user, &account.state); err != nil {
-			if eventID == "" || stacktrace.GetCode(err) != ErrCodeStripeSettlementPending {
-				return stacktrace.Propagatef(err, "billing operation failed")
-			}
-			// A confirmed cancellation must commit even if settlement lookup
-			// failed. Leave this delivery unacknowledged for Stripe's retry.
-			retryErr = err
-			if err := tx.Delete(&entities.StripeEvent{ID: eventID}).Error; err != nil {
-				return stacktrace.Propagatef(err, "cannot release Stripe event for retry")
-			}
+		retryErr, err = account.apply(tx, eventID, update)
+		if err != nil {
+			return err
 		}
 		if deleting {
 			return account.delete(tx)
@@ -82,6 +75,22 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 type stripeBillingAccount struct {
 	user  entities.User
 	state entities.StripeBilling
+}
+
+func (account *stripeBillingAccount) apply(tx *gorm.DB, eventID string, update StripeUpdate) (retryAfterCommit, rollback error) {
+	err := update(&account.user, &account.state)
+	if err == nil {
+		return nil, nil
+	}
+	if eventID == "" || stacktrace.GetCode(err) != ErrCodeStripeSettlementPending {
+		return nil, stacktrace.Propagatef(err, "billing operation failed")
+	}
+	// Commit the cancellation, but leave this delivery unacknowledged so
+	// Stripe can retry the failed settlement lookup.
+	if releaseErr := tx.Delete(&entities.StripeEvent{ID: eventID}).Error; releaseErr != nil {
+		return nil, stacktrace.Propagatef(releaseErr, "cannot release Stripe event for retry")
+	}
+	return err, nil
 }
 
 // Lock the existing user, not the optional billing row: first checkout, deletion

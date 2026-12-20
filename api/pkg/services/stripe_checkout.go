@@ -1,0 +1,259 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/NdoleStudio/stacktrace"
+	"github.com/google/uuid"
+	"github.com/stripe/stripe-go/v87"
+)
+
+// stripeCheckout owns the lifecycle of hosted Checkout and portal sessions.
+type stripeCheckout struct {
+	client     *stripe.Client
+	logger     telemetry.Logger
+	billingURL string
+	prices     stripeCatalog
+}
+
+// A rejected or completed session can require a committed state change even
+// though the caller must not be redirected to Checkout.
+type checkoutStep struct {
+	nextAttempt string
+	url         string
+	afterCommit error
+}
+
+func (s *stripeCheckout) advanceCheckout(ctx context.Context, user *entities.User, b *entities.StripeBilling, plan entities.SubscriptionName, reserved string) (checkoutStep, error) {
+	if !stripeCheckoutEligible(user) {
+		return checkoutStep{}, ErrStripeUnavailable
+	}
+	if !stripeCheckoutAvailable(b) || (reserved != "" && reserved != b.AttemptID) {
+		return checkoutStep{}, ErrStripePending
+	}
+	if b.AttemptID == "" {
+		return reserveCheckout(b, plan), nil
+	}
+	if b.CustomerID == "" {
+		return checkoutStep{nextAttempt: b.AttemptID}, s.createCustomer(ctx, user, b)
+	}
+	session, err := s.checkoutSession(ctx, user, b)
+	if errors.Is(err, ErrStripeConfiguration) {
+		b.ReleaseAttempt()
+		return checkoutStep{afterCommit: ErrStripeConfiguration}, nil
+	}
+	if err != nil {
+		return checkoutStep{}, stacktrace.Propagatef(err, "cannot check existing checkout")
+	}
+	return s.resumeCheckout(ctx, b, plan, session)
+}
+
+func stripeCheckoutEligible(user *entities.User) bool {
+	return user.IsOnFreePlan() && user.SubscriptionID == nil
+}
+
+func stripeCheckoutAvailable(b *entities.StripeBilling) bool {
+	return b.SubscriptionID == "" && !b.Pending
+}
+
+func reserveCheckout(b *entities.StripeBilling, plan entities.SubscriptionName) checkoutStep {
+	b.Plan, b.AttemptID, b.AttemptAt, b.SessionID = plan, uuid.NewString(), time.Now().UTC(), ""
+	return checkoutStep{nextAttempt: b.AttemptID}
+}
+
+func (s *stripeCheckout) resumeCheckout(ctx context.Context, b *entities.StripeBilling, plan entities.SubscriptionName, session *stripe.CheckoutSession) (checkoutStep, error) {
+	switch session.Status {
+	case "open":
+		if session.URL == "" {
+			return checkoutStep{}, stacktrace.NewErrorf("Stripe returned an open checkout without a URL")
+		}
+		if stripePlanID(b.Plan) == plan {
+			return checkoutStep{url: session.URL}, nil
+		}
+		if err := s.expire(ctx, b); err != nil {
+			return checkoutStep{}, stacktrace.Propagatef(err, "cannot change checkout selection")
+		}
+	case "expired":
+	case "complete":
+		b.Pending = true
+		return checkoutStep{afterCommit: ErrStripePending}, nil
+	default:
+		return checkoutStep{}, ErrStripePending
+	}
+	return reserveCheckout(b, plan), nil
+}
+
+func (s *stripeCheckout) createCustomer(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	params := &stripe.CustomerCreateParams{Email: stripe.String(user.Email), Metadata: map[string]string{"user_id": user.ID.String()}}
+	params.SetIdempotencyKey("customer:" + b.AttemptID)
+	customer, err := s.client.V1Customers.Create(ctx, params)
+	if err != nil {
+		return stripeFailure(err, "create sandbox customer")
+	}
+	if customer == nil || customer.Livemode || customer.ID == "" || customer.Metadata["user_id"] != user.ID.String() {
+		return stacktrace.NewErrorf("could not create sandbox customer")
+	}
+	b.CustomerID = customer.ID
+	b.AttemptAt = time.Now().UTC()
+	return nil
+}
+
+func (s *stripeCheckout) createCheckoutSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	// Stripe can prune idempotency keys after 24 hours. Never blindly
+	// recreate a session whose original outcome can no longer be replayed.
+	if time.Since(b.AttemptAt) >= 24*time.Hour {
+		return stacktrace.NewErrorf("unconfirmed checkout needs sandbox reconciliation")
+	}
+	metadata := map[string]string{"user_id": user.ID.String()}
+	params := &stripe.CheckoutSessionCreateParams{
+		Mode:                stripe.String("subscription"),
+		Customer:            stripe.String(b.CustomerID),
+		Metadata:            metadata,
+		SubscriptionData:    &stripe.CheckoutSessionCreateSubscriptionDataParams{Metadata: metadata},
+		ManagedPayments:     &stripe.CheckoutSessionCreateManagedPaymentsParams{Enabled: stripe.Bool(true)},
+		AllowPromotionCodes: stripe.Bool(true),
+		LineItems:           []*stripe.CheckoutSessionCreateLineItemParams{{Price: stripe.String(s.prices.price(b.Plan)), Quantity: stripe.Int64(1)}},
+		SuccessURL:          stripe.String(s.billingURL + "?stripe=success"),
+		CancelURL:           stripe.String(s.billingURL + "?stripe=cancel"),
+	}
+	params.SetIdempotencyKey("checkout:" + b.AttemptID)
+	session, err := s.client.V1CheckoutSessions.Create(ctx, params)
+	if stripeCheckoutRejected(err) {
+		s.logger.Warn(stripeFailure(err, "create sandbox checkout"))
+		return ErrStripeConfiguration
+	}
+	if err != nil {
+		return stripeFailure(err, "create sandbox checkout")
+	}
+	if session == nil || session.ID == "" || session.Livemode {
+		return stacktrace.NewErrorf("could not create sandbox checkout; check price and Managed Payments configuration")
+	}
+	b.SessionID = session.ID
+	return nil
+}
+
+func stripeCheckoutRejected(err error) bool {
+	var rejection *stripe.Error
+	return errors.As(err, &rejection) && rejection.HTTPStatusCode == http.StatusBadRequest &&
+		rejection.Type == "invalid_request_error" && rejection.Code != "idempotency_key_in_use" && rejection.Code != "lock_timeout"
+}
+
+func (s *stripeCheckout) checkoutSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) (*stripe.CheckoutSession, error) {
+	if b.SessionID == "" {
+		if err := s.createCheckoutSession(ctx, user, b); err != nil {
+			return nil, stacktrace.Propagatef(err, "cannot initialize checkout session")
+		}
+	}
+	// A replayed create response may still say open after the buyer paid.
+	params := &stripe.CheckoutSessionRetrieveParams{}
+	params.AddExpand("line_items")
+	session, err := s.client.V1CheckoutSessions.Retrieve(ctx, b.SessionID, params)
+	if err != nil {
+		return nil, stripeFailure(err, "retrieve sandbox checkout")
+	}
+	if !stripeCheckoutOwned(session, user.ID, b) {
+		return nil, stacktrace.NewErrorf("cannot verify sandbox checkout ownership")
+	}
+	return session, nil
+}
+
+func stripeCheckoutOwned(session *stripe.CheckoutSession, id entities.UserID, b *entities.StripeBilling) bool {
+	return session != nil && session.ID == b.SessionID && !session.Livemode && session.Mode == "subscription" &&
+		session.Customer != nil && session.Customer.ID == b.CustomerID && session.Metadata["user_id"] == id.String()
+}
+
+func (s *stripeCheckout) expire(ctx context.Context, b *entities.StripeBilling) error {
+	params := &stripe.CheckoutSessionExpireParams{}
+	params.SetIdempotencyKey("expire:" + b.SessionID)
+	session, err := s.client.V1CheckoutSessions.Expire(ctx, b.SessionID, params)
+	if err != nil {
+		return stripeFailure(err, "expire sandbox checkout")
+	}
+	if session == nil || session.ID != b.SessionID || session.Livemode || session.Status != "expired" {
+		return stacktrace.NewErrorf("cannot confirm sandbox checkout expiration; retry later")
+	}
+	return nil
+}
+
+func (s *stripeCheckout) createPortalSession(ctx context.Context, customerID, requestID string) (string, error) {
+	params := &stripe.BillingPortalSessionCreateParams{
+		Customer:  stripe.String(customerID),
+		ReturnURL: stripe.String(s.billingURL + "?stripe=portal"),
+	}
+	params.SetIdempotencyKey("portal:" + requestID)
+	session, err := s.client.V1BillingPortalSessions.Create(ctx, params)
+	if err != nil {
+		return "", stripeFailure(err, "create sandbox portal session")
+	}
+	if session == nil || session.Livemode || session.Customer != customerID || session.URL == "" {
+		return "", stacktrace.NewErrorf("cannot open sandbox portal; check portal configuration")
+	}
+	return session.URL, nil
+}
+
+// Bind only the subscription returned by the original checkout, never an ID
+// supplied solely by a webhook. Stale or expired sessions stay unbound.
+func (s *stripeCheckout) bindCheckout(ctx context.Context, user *entities.User, b *entities.StripeBilling, target *stripeTarget) error {
+	session, err := s.checkoutSession(ctx, user, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot reconcile Stripe checkout")
+	}
+	if target.sessionID != "" && session.ID != target.sessionID {
+		return nil
+	}
+	if session.Status == "expired" {
+		b.ReleaseAttempt()
+		return nil
+	}
+	if !completedStripeCheckout(session) {
+		return ErrStripePending
+	}
+	if target.subscriptionID != "" && session.Subscription.ID != target.subscriptionID {
+		return nil
+	}
+	if err := verifyCheckoutPrice(session.LineItems, s.prices.price(b.Plan)); err != nil {
+		return stacktrace.Propagatef(err, "cannot verify original Stripe checkout")
+	}
+	b.SubscriptionID = session.Subscription.ID
+	return nil
+}
+
+func completedStripeCheckout(session *stripe.CheckoutSession) bool {
+	return session.Status == "complete" && session.Subscription != nil && session.Subscription.ID != ""
+}
+
+func verifyCheckoutPrice(lines *stripe.LineItemList, price string) error {
+	if lines == nil || lines.HasMore || len(lines.Data) != 1 || lines.Data[0] == nil {
+		return stacktrace.NewErrorf("expected a single sandbox checkout line item")
+	}
+	line := lines.Data[0]
+	if line.Quantity != 1 || !stripeSandboxPrice(line.Price) || line.Price.ID == "" || line.Price.ID != price {
+		return stacktrace.NewErrorf("completed checkout differs from the selected sandbox plan; disable price upsells")
+	}
+	return nil
+}
+
+func (s *stripeCheckout) closeCheckoutBeforeDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	session, err := s.checkoutSession(ctx, user, b)
+	if err != nil {
+		s.logger.Warn(stacktrace.Propagatef(err, "cannot verify Stripe checkout before deletion"))
+		return ErrStripePending
+	}
+	switch session.Status {
+	case "expired":
+		return nil
+	case "open":
+		if err := s.expire(ctx, b); err != nil {
+			s.logger.Warn(err)
+			return ErrStripePending
+		}
+		return nil
+	default:
+		return ErrStripePending
+	}
+}

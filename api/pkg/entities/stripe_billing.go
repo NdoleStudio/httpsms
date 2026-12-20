@@ -11,8 +11,19 @@ type StripeBilling struct {
 	Plan             SubscriptionName
 	SessionID        string
 	SubscriptionID   string
+	PaidInvoiceID    string
+	PaidPriceID      string
 	BillingAnchorDay int
 	Pending          bool
+}
+
+// An unchanged invoice cannot establish a different tier just because the
+// subscription's requested price changed after payment.
+func (b *StripeBilling) ConfirmedPrice(invoiceID, fallback string) string {
+	if invoiceID != "" && invoiceID == b.PaidInvoiceID && b.PaidPriceID != "" {
+		return b.PaidPriceID
+	}
+	return fallback
 }
 
 func (b *StripeBilling) ReleaseAttempt() {

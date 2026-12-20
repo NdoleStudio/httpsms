@@ -117,8 +117,11 @@ func (service *LemonsqueezyService) verifySubscription(ctx context.Context, requ
 
 func (service *LemonsqueezyService) startVerifiedSubscription(ctx context.Context, current *lemonsqueezy.Subscription, payload *events.UserSubscriptionCreatedPayload) error {
 	switch current.Status {
-	case "expired", "unpaid":
+	case "expired":
 		return nil
+	case "unpaid":
+		// Later updates require the creation event to have bound the ID.
+		return stacktrace.NewErrorf("Lemon subscription [%s] is unpaid; retry after payment recovery", payload.SubscriptionID)
 	case "cancelled":
 		if current.EndsAt == nil || !current.EndsAt.After(time.Now()) {
 			return nil

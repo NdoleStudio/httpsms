@@ -9,21 +9,22 @@ import (
 )
 
 type paidSubscriptionItem struct {
+	invoiceID string
 	price     string
 	end       int64
 	anchorDay int
 }
 
 // Payments arrive newest first. Stop searching once both tier and anchor are known.
-func (latest *paidSubscriptionItem) addPayment(item paidSubscriptionItem, knownAnchor int) bool {
+func (latest *paidSubscriptionItem) addPayment(item paidSubscriptionItem) bool {
 	if item.price == "" {
 		return false
 	}
 	if latest.price == "" {
-		latest.price, latest.end = item.price, item.end
+		*latest = item
 	}
 	latest.anchorDay = item.anchorDay
-	return knownAnchor != 0 || latest.anchorDay != 0
+	return latest.anchorDay != 0
 }
 
 func stripeInvoiceSubscription(invoice *stripe.Invoice) string {
