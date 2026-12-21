@@ -17,26 +17,25 @@ import (
 )
 
 func TestStripeConfiguration(t *testing.T) {
-	for _, tc := range []struct{ key, value string }{
-		{"ENV", "production"},
-		{"STRIPE_SECRET_KEY", "sk_live_invalid"},
-		{"STRIPE_WEBHOOK_SECRET", ""},
-		{"STRIPE_WEB_URL", "https://localhost.example.org"},
-		{"STRIPE_WEB_URL", "http://localhost:3000/path"},
-		{"STRIPE_PRICE_IDS", "{}"},
-		{"STRIPE_PRICE_IDS", `{"5k-monthly":"price_extra",` + stripePrices[1:]},
-		{"STRIPE_PRICE_IDS", strings.Replace(stripePrices, "price_1", "price_2", 1)},
-		{"STRIPE_PRICE_IDS", strings.Replace(stripePrices, "5k-yearly", "pro-lifetime", 1)},
+	for name, invalidate := range map[string]func(*StripeConfig){
+		"production":        func(c *StripeConfig) { c.Local = false },
+		"live key":          func(c *StripeConfig) { c.SecretKey = "sk_live_invalid" },
+		"no webhook secret": func(c *StripeConfig) { c.WebhookSecret = "" },
+		"remote host":       func(c *StripeConfig) { c.WebURL = "https://localhost.example.org" },
+		"path in origin":    func(c *StripeConfig) { c.WebURL = "http://localhost:3000/path" },
+		"empty catalog":     func(c *StripeConfig) { c.PriceIDs = "{}" },
+		"duplicate plan":    func(c *StripeConfig) { c.PriceIDs = `{"5k-monthly":"price_extra",` + stripePrices[1:] },
+		"duplicate price":   func(c *StripeConfig) { c.PriceIDs = strings.Replace(stripePrices, "price_1", "price_2", 1) },
+		"lifetime plan":     func(c *StripeConfig) { c.PriceIDs = strings.Replace(stripePrices, "5k-yearly", "pro-lifetime", 1) },
 	} {
-		t.Run(tc.key, func(t *testing.T) {
-			stripeEnv(t)
-			t.Setenv(tc.key, tc.value)
-			_, err := NewStripeService(&testLogger{}, nil, nil)
+		t.Run(name, func(t *testing.T) {
+			config := stripeTestConfig()
+			invalidate(&config)
+			_, err := NewStripeService(&testLogger{}, nil, nil, config)
 			require.Error(t, err)
 		})
 	}
-	t.Setenv("STRIPE_SANDBOX", "")
-	s, err := NewStripeService(nil, nil, nil)
+	s, err := NewStripeService(nil, nil, nil, StripeConfig{})
 	require.NoError(t, err)
 	status, err := s.Status(t.Context(), "owner")
 	require.NoError(t, err)

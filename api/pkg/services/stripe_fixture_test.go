@@ -21,13 +21,15 @@ import (
 
 const stripePrices = `{"5k-monthly":"price_1","5k-yearly":"price_2","10k-monthly":"price_3","10k-yearly":"price_4","20k-monthly":"price_5","20k-yearly":"price_6","50k-monthly":"price_7","100k-monthly":"price_8","200k-monthly":"price_9"}`
 
-func stripeEnv(t *testing.T) {
-	t.Setenv("ENV", "local")
-	t.Setenv("STRIPE_SANDBOX", "true")
-	t.Setenv("STRIPE_SECRET_KEY", "sk_test_fixture")
-	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_fixture")
-	t.Setenv("STRIPE_WEB_URL", "http://localhost:3000")
-	t.Setenv("STRIPE_PRICE_IDS", stripePrices)
+func stripeTestConfig() StripeConfig {
+	return StripeConfig{
+		Local:         true,
+		Sandbox:       true,
+		SecretKey:     "sk_test_fixture",
+		WebhookSecret: "whsec_fixture",
+		WebURL:        "http://localhost:3000",
+		PriceIDs:      stripePrices,
+	}
 }
 
 type stripeFixture struct {
@@ -66,7 +68,6 @@ func newStripeFixture(t *testing.T) *stripeFixture {
 
 func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 	t.Helper()
-	stripeEnv(t)
 	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.StripeBilling{}, &entities.StripeEvent{}, &entities.BillingUsage{}))
 	require.NoError(t, db.Create(&entities.User{ID: "owner", SubscriptionName: "free", Email: "test@example.org", APIKey: "test"}).Error)
 	logger := &testLogger{}
@@ -79,7 +80,7 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
 	server := httptest.NewServer(f.handler(t))
 	t.Cleanup(server.Close)
 	repo := repositories.NewStripeBillingRepository(logger, tracer, db)
-	service, err := newStripeService(logger, tracer, repo, &stripe.BackendConfig{
+	service, err := newStripeService(logger, tracer, repo, stripeTestConfig(), &stripe.BackendConfig{
 		URL: stripe.String(server.URL), MaxNetworkRetries: stripe.Int64(0), LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull},
 	})
 	require.NoError(t, err)

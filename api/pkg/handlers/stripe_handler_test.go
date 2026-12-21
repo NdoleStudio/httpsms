@@ -19,7 +19,6 @@ import (
 )
 
 func TestStripePendingDeletionConflict(t *testing.T) {
-	t.Setenv("STRIPE_SANDBOX", "")
 	logger := &messageThreadHandlerNoopLogger{}
 	tracer := telemetry.NewOtelLogger("test", logger)
 	db, err := gorm.Open(gormlite.Open(":memory:"))
@@ -30,7 +29,8 @@ func TestStripePendingDeletionConflict(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.StripeBilling{}))
 	require.NoError(t, db.Create(&entities.User{ID: "user", SubscriptionName: "free"}).Error)
 	require.NoError(t, db.Create(&entities.StripeBilling{UserID: "user", CustomerID: "cus_1", AttemptID: "attempt", Pending: true}).Error)
-	stripe, err := services.NewStripeService(logger, tracer, repositories.NewStripeBillingRepository(logger, tracer, db))
+	repo := repositories.NewStripeBillingRepository(logger, tracer, db)
+	stripe, err := services.NewStripeService(logger, tracer, repo, services.StripeConfig{})
 	require.NoError(t, err)
 	users := services.NewUserService(logger, tracer, repositories.NewGormUserRepository(logger, tracer, nil, db), nil, nil, nil, nil, nil, nil, nil, stripe)
 	app := fiber.New()
@@ -58,10 +58,9 @@ func TestStripePendingDeletionConflict(t *testing.T) {
 }
 
 func TestStripeRoutes(t *testing.T) {
-	t.Setenv("STRIPE_SANDBOX", "")
 	logger := &messageThreadHandlerNoopLogger{}
 	tracer := telemetry.NewOtelLogger("test", logger)
-	s, err := services.NewStripeService(logger, tracer, nil)
+	s, err := services.NewStripeService(logger, tracer, nil, services.StripeConfig{})
 	require.NoError(t, err)
 	app := fiber.New()
 	h := NewStripeHandler(logger, tracer, s)

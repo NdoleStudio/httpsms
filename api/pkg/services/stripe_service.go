@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -35,33 +34,41 @@ type StripeStatus struct {
 	Checkout bool `json:"checkout"`
 }
 
-func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository) (*StripeService, error) {
-	return newStripeService(logger, tracer, repo, &stripe.BackendConfig{
+type StripeConfig struct {
+	Local         bool
+	Sandbox       bool
+	SecretKey     string
+	WebhookSecret string
+	WebURL        string
+	PriceIDs      string
+}
+
+func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository, config StripeConfig) (*StripeService, error) {
+	return newStripeService(logger, tracer, repo, config, &stripe.BackendConfig{
 		HTTPClient:    &http.Client{Timeout: 15 * time.Second},
 		LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull},
 	})
 }
 
-func newStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository, backend *stripe.BackendConfig) (*StripeService, error) {
+func newStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository, config StripeConfig, backend *stripe.BackendConfig) (*StripeService, error) {
 	s := &StripeService{repo: repo, tracer: tracer}
-	if os.Getenv("STRIPE_SANDBOX") != "true" {
+	if !config.Sandbox {
 		return s, nil
 	}
-	key := os.Getenv("STRIPE_SECRET_KEY")
-	s.secret = os.Getenv("STRIPE_WEBHOOK_SECRET")
-	if os.Getenv("ENV") != "local" || !stripePrefixed(key, "sk_test_") || !stripePrefixed(s.secret, "whsec_") {
+	if !config.Local || !stripePrefixed(config.SecretKey, "sk_test_") || !stripePrefixed(config.WebhookSecret, "whsec_") {
 		return nil, stacktrace.NewErrorf("Stripe sandbox requires local mode, a test key and a webhook signing secret")
 	}
-	billingURL, err := stripeBillingURL(os.Getenv("STRIPE_WEB_URL"))
+	billingURL, err := stripeBillingURL(config.WebURL)
 	if err != nil {
 		return nil, stacktrace.Propagatef(err, "invalid Stripe return URL")
 	}
-	prices, err := stripePricesByPlan(os.Getenv("STRIPE_PRICE_IDS"))
+	prices, err := stripePricesByPlan(config.PriceIDs)
 	if err != nil {
 		return nil, stacktrace.Propagatef(err, "invalid Stripe price configuration")
 	}
+	s.secret = config.WebhookSecret
 	s.logger = logger.WithService("StripeService")
-	client := stripe.NewClient(key, stripe.WithBackends(stripe.NewBackendsWithConfig(backend)))
+	client := stripe.NewClient(config.SecretKey, stripe.WithBackends(stripe.NewBackendsWithConfig(backend)))
 	s.checkout = &stripeCheckout{client: client, logger: s.logger, billingURL: billingURL, prices: prices}
 	s.subscriptions = stripeSubscriptions{ledger: stripeLedger{client: client}, prices: prices}
 	return s, nil
