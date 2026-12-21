@@ -222,7 +222,7 @@ func TestStripePostgresConcurrency(t *testing.T) {
 	pool, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, pool.Close()) })
-	f := stripeFixtureDB(t, db)
+	f := stripeFixtureDB(t, db, stripeTestConfig())
 	defer db.Where("id = ?", "owner").Delete(&entities.User{})
 	defer db.Where("user_id = ?", "owner").Delete(&entities.StripeBilling{})
 	checkStripeConcurrentRetry(t, f)

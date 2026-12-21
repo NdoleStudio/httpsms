@@ -16,6 +16,7 @@ import (
 // stripeCheckout owns the lifecycle of hosted Checkout and portal sessions.
 type stripeCheckout struct {
 	client     *stripe.Client
+	live       bool
 	logger     telemetry.Logger
 	billingURL string
 	prices     stripeCatalog
@@ -93,10 +94,10 @@ func (s *stripeCheckout) createCustomer(ctx context.Context, user *entities.User
 	params.SetIdempotencyKey("customer:" + b.AttemptID)
 	customer, err := s.client.V1Customers.Create(ctx, params)
 	if err != nil {
-		return stripeFailure(err, "create sandbox customer")
+		return stripeFailure(err, "create Stripe customer")
 	}
-	if customer == nil || customer.Livemode || customer.ID == "" || customer.Metadata["user_id"] != user.ID.String() {
-		return stacktrace.NewErrorf("could not create sandbox customer")
+	if customer == nil || customer.Livemode != s.live || customer.ID == "" || customer.Metadata["user_id"] != user.ID.String() {
+		return stacktrace.NewErrorf("could not verify Stripe customer")
 	}
 	b.CustomerID = customer.ID
 	b.AttemptAt = time.Now().UTC()
@@ -107,7 +108,7 @@ func (s *stripeCheckout) createCheckoutSession(ctx context.Context, user *entiti
 	// Stripe can prune idempotency keys after 24 hours. Never blindly
 	// recreate a session whose original outcome can no longer be replayed.
 	if time.Since(b.AttemptAt) >= 24*time.Hour {
-		return stacktrace.NewErrorf("unconfirmed checkout needs sandbox reconciliation")
+		return stacktrace.NewErrorf("unconfirmed checkout needs Stripe reconciliation")
 	}
 	metadata := map[string]string{"user_id": user.ID.String()}
 	params := &stripe.CheckoutSessionCreateParams{
@@ -124,14 +125,14 @@ func (s *stripeCheckout) createCheckoutSession(ctx context.Context, user *entiti
 	params.SetIdempotencyKey("checkout:" + b.AttemptID)
 	session, err := s.client.V1CheckoutSessions.Create(ctx, params)
 	if stripeCheckoutRejected(err) {
-		s.logger.Warn(stripeFailure(err, "create sandbox checkout"))
+		s.logger.Warn(stripeFailure(err, "create Stripe checkout"))
 		return ErrStripeConfiguration
 	}
 	if err != nil {
-		return stripeFailure(err, "create sandbox checkout")
+		return stripeFailure(err, "create Stripe checkout")
 	}
-	if session == nil || session.ID == "" || session.Livemode {
-		return stacktrace.NewErrorf("could not create sandbox checkout; check price and Managed Payments configuration")
+	if session == nil || session.ID == "" || session.Livemode != s.live {
+		return stacktrace.NewErrorf("could not create Stripe checkout; check price and Managed Payments configuration")
 	}
 	b.SessionID = session.ID
 	return nil
@@ -154,16 +155,16 @@ func (s *stripeCheckout) checkoutSession(ctx context.Context, user *entities.Use
 	params.AddExpand("line_items")
 	session, err := s.client.V1CheckoutSessions.Retrieve(ctx, b.SessionID, params)
 	if err != nil {
-		return nil, stripeFailure(err, "retrieve sandbox checkout")
+		return nil, stripeFailure(err, "retrieve Stripe checkout")
 	}
-	if !stripeCheckoutOwned(session, user.ID, b) {
-		return nil, stacktrace.NewErrorf("cannot verify sandbox checkout ownership")
+	if !s.ownsSession(session, user.ID, b) {
+		return nil, stacktrace.NewErrorf("cannot verify Stripe checkout ownership")
 	}
 	return session, nil
 }
 
-func stripeCheckoutOwned(session *stripe.CheckoutSession, id entities.UserID, b *entities.StripeBilling) bool {
-	return session != nil && session.ID == b.SessionID && !session.Livemode && session.Mode == "subscription" &&
+func (s *stripeCheckout) ownsSession(session *stripe.CheckoutSession, id entities.UserID, b *entities.StripeBilling) bool {
+	return session != nil && session.ID == b.SessionID && session.Livemode == s.live && session.Mode == "subscription" &&
 		session.Customer != nil && session.Customer.ID == b.CustomerID && session.Metadata["user_id"] == id.String()
 }
 
@@ -172,10 +173,10 @@ func (s *stripeCheckout) expire(ctx context.Context, b *entities.StripeBilling) 
 	params.SetIdempotencyKey("expire:" + b.SessionID)
 	session, err := s.client.V1CheckoutSessions.Expire(ctx, b.SessionID, params)
 	if err != nil {
-		return stripeFailure(err, "expire sandbox checkout")
+		return stripeFailure(err, "expire Stripe checkout")
 	}
-	if session == nil || session.ID != b.SessionID || session.Livemode || session.Status != "expired" {
-		return stacktrace.NewErrorf("cannot confirm sandbox checkout expiration; retry later")
+	if session == nil || session.ID != b.SessionID || session.Livemode != s.live || session.Status != "expired" {
+		return stacktrace.NewErrorf("cannot confirm Stripe checkout expiration; retry later")
 	}
 	return nil
 }
@@ -188,10 +189,10 @@ func (s *stripeCheckout) createPortalSession(ctx context.Context, customerID, re
 	params.SetIdempotencyKey("portal:" + requestID)
 	session, err := s.client.V1BillingPortalSessions.Create(ctx, params)
 	if err != nil {
-		return "", stripeFailure(err, "create sandbox portal session")
+		return "", stripeFailure(err, "create Stripe portal session")
 	}
-	if session == nil || session.Livemode || session.Customer != customerID || session.URL == "" {
-		return "", stacktrace.NewErrorf("cannot open sandbox portal; check portal configuration")
+	if session == nil || session.Livemode != s.live || session.Customer != customerID || session.URL == "" {
+		return "", stacktrace.NewErrorf("cannot open Stripe portal; check portal configuration")
 	}
 	return session.URL, nil
 }
@@ -216,7 +217,7 @@ func (s *stripeCheckout) bindCheckout(ctx context.Context, user *entities.User, 
 	if target.subscriptionID != "" && session.Subscription.ID != target.subscriptionID {
 		return nil
 	}
-	if err := verifyCheckoutPrice(session.LineItems, s.prices.price(b.Plan)); err != nil {
+	if err := s.verifyCheckoutPrice(session.LineItems, s.prices.price(b.Plan)); err != nil {
 		return stacktrace.Propagatef(err, "cannot verify original Stripe checkout")
 	}
 	b.SubscriptionID = session.Subscription.ID
@@ -227,13 +228,13 @@ func completedStripeCheckout(session *stripe.CheckoutSession) bool {
 	return session.Status == "complete" && session.Subscription != nil && session.Subscription.ID != ""
 }
 
-func verifyCheckoutPrice(lines *stripe.LineItemList, price string) error {
+func (s *stripeCheckout) verifyCheckoutPrice(lines *stripe.LineItemList, price string) error {
 	if lines == nil || lines.HasMore || len(lines.Data) != 1 || lines.Data[0] == nil {
-		return stacktrace.NewErrorf("expected a single sandbox checkout line item")
+		return stacktrace.NewErrorf("expected a single Stripe checkout line item")
 	}
 	line := lines.Data[0]
-	if line.Quantity != 1 || !stripeSandboxPrice(line.Price) || line.Price.ID == "" || line.Price.ID != price {
-		return stacktrace.NewErrorf("completed checkout differs from the selected sandbox plan; disable price upsells")
+	if line.Quantity != 1 || !stripePriceMatchesMode(line.Price, s.live) || line.Price.ID != price {
+		return stacktrace.NewErrorf("completed checkout differs from the selected Stripe plan; disable price upsells")
 	}
 	return nil
 }

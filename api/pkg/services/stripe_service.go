@@ -23,6 +23,7 @@ type StripeService struct {
 	tracer        telemetry.Tracer
 	logger        telemetry.Logger
 	secret        string
+	live          bool
 	checkout      *stripeCheckout
 	subscriptions stripeSubscriptions
 }
@@ -34,13 +35,38 @@ type StripeStatus struct {
 	Checkout bool `json:"checkout"`
 }
 
+const (
+	StripeModeDisabled = "disabled"
+	StripeModeSandbox  = "sandbox"
+	StripeModeLive     = "live"
+)
+
 type StripeConfig struct {
-	Local         bool
-	Sandbox       bool
+	Environment   string
+	Mode          string
 	SecretKey     string
 	WebhookSecret string
 	WebURL        string
 	PriceIDs      string
+}
+
+func (c StripeConfig) Enabled() bool {
+	return (c.Mode == StripeModeSandbox && c.Environment == "local") ||
+		(c.Mode == StripeModeLive && c.Environment == "production")
+}
+
+func (c StripeConfig) validate() error {
+	if !c.Enabled() {
+		return stacktrace.NewErrorf("STRIPE_MODE must be disabled, sandbox (ENV=local), or live (ENV=production)")
+	}
+	prefix := "sk_test_"
+	if c.Mode == StripeModeLive {
+		prefix = "sk_live_"
+	}
+	if !stripePrefixed(c.SecretKey, prefix) || !stripePrefixed(c.WebhookSecret, "whsec_") {
+		return stacktrace.NewErrorf("Stripe %s requires a %s key and webhook signing secret", c.Mode, prefix)
+	}
+	return nil
 }
 
 func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository, config StripeConfig) (*StripeService, error) {
@@ -52,13 +78,14 @@ func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *re
 
 func newStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository, config StripeConfig, backend *stripe.BackendConfig) (*StripeService, error) {
 	s := &StripeService{repo: repo, tracer: tracer}
-	if !config.Sandbox {
+	if config.Mode == "" || config.Mode == StripeModeDisabled {
 		return s, nil
 	}
-	if !config.Local || !stripePrefixed(config.SecretKey, "sk_test_") || !stripePrefixed(config.WebhookSecret, "whsec_") {
-		return nil, stacktrace.NewErrorf("Stripe sandbox requires local mode, a test key and a webhook signing secret")
+	if err := config.validate(); err != nil {
+		return nil, stacktrace.Propagatef(err, "invalid Stripe mode or credentials")
 	}
-	billingURL, err := stripeBillingURL(config.WebURL)
+	s.live = config.Mode == StripeModeLive
+	billingURL, err := stripeBillingURL(config.WebURL, s.live)
 	if err != nil {
 		return nil, stacktrace.Propagatef(err, "invalid Stripe return URL")
 	}
@@ -69,17 +96,17 @@ func newStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *re
 	s.secret = config.WebhookSecret
 	s.logger = logger.WithService("StripeService")
 	client := stripe.NewClient(config.SecretKey, stripe.WithBackends(stripe.NewBackendsWithConfig(backend)))
-	s.checkout = &stripeCheckout{client: client, logger: s.logger, billingURL: billingURL, prices: prices}
-	s.subscriptions = stripeSubscriptions{ledger: stripeLedger{client: client}, prices: prices}
+	s.checkout = &stripeCheckout{client: client, live: s.live, logger: s.logger, billingURL: billingURL, prices: prices}
+	s.subscriptions = stripeSubscriptions{ledger: stripeLedger{client: client, live: s.live}, prices: prices}
 	return s, nil
 }
 
 var (
-	ErrStripeUnavailable   = errors.New("the Stripe sandbox is not available for this account")
+	ErrStripeUnavailable   = errors.New("this account is not eligible for Stripe billing")
 	ErrStripePending       = errors.New("billing is in progress; check your subscription before retrying")
 	ErrStripePlan          = errors.New("select a supported recurring plan")
-	ErrStripeConfiguration = errors.New("sandbox checkout rejected; verify the configured Stripe price and Managed Payments settings")
-	ErrStripeEvent         = errors.New("invalid Stripe sandbox event or signature")
+	ErrStripeConfiguration = errors.New("checkout rejected; verify the configured Stripe price and Managed Payments settings")
+	ErrStripeEvent         = errors.New("invalid Stripe event, mode or signature")
 )
 
 // The SDK's Error() includes full payment objects. Keep the cause for errors.As
@@ -237,7 +264,7 @@ func (s *StripeService) Event(ctx context.Context, body []byte, signature string
 	}
 	ctx, span := s.tracer.Start(ctx)
 	defer span.End()
-	target, err := verifiedStripeTarget(body, signature, s.secret)
+	target, err := verifiedStripeTarget(body, signature, s.secret, s.live)
 	if err != nil || target == nil {
 		return err
 	}
@@ -274,8 +301,13 @@ func (s *StripeService) reconcileEvent(ctx context.Context, user *entities.User,
 
 func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) error {
 	return s.repo.Delete(ctx, userID, func(user *entities.User, b *entities.StripeBilling) error {
-		if !user.IsOnFreePlan() && user.SubscriptionRenewsAt != nil && user.SubscriptionRenewsAt.After(time.Now()) {
-			return ErrStripePending
+		if !stripeOwner(user, b) {
+			if user.SubscriptionID != nil && !hasLemonSubscription(user) {
+				return ErrStripePending
+			}
+			if user.SubscriptionRenewsAt != nil && user.SubscriptionRenewsAt.After(time.Now()) {
+				return ErrStripePending
+			}
 		}
 		return s.checkBillingDeletion(ctx, user, b)
 	})
@@ -283,7 +315,7 @@ func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) 
 
 func (s *StripeService) checkBillingDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
 	if b.AttemptID == "" || b.CustomerID == "" {
-		if user.SubscriptionID != nil && !hasLemonSubscription(user) {
+		if b.SubscriptionID != "" {
 			return ErrStripePending
 		}
 		return nil

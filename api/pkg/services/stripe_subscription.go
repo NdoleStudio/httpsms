@@ -26,7 +26,7 @@ func (s *stripeSubscriptions) checkDeletion(ctx context.Context, b *entities.Str
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot check subscription before deletion")
 	}
-	if !stripeTerminated(sub) {
+	if !stripeTerminated(sub) && !stripeStopsBeforeRenewal(sub) {
 		return ErrStripePending
 	}
 	settled, err := s.ledger.settled(ctx, b, sub.LatestInvoice)
@@ -37,6 +37,21 @@ func (s *stripeSubscriptions) checkDeletion(ctx context.Context, b *entities.Str
 		return ErrStripePending
 	}
 	return nil
+}
+
+// Portal cancellations keep the subscription active through its paid period.
+func stripeStopsBeforeRenewal(sub *stripe.Subscription) bool {
+	if sub.Status != stripe.SubscriptionStatusActive {
+		return false
+	}
+	if sub.CancelAt == 0 {
+		return sub.CancelAtPeriodEnd
+	}
+	if sub.Items == nil || sub.Items.HasMore || len(sub.Items.Data) != 1 {
+		return false
+	}
+	item := sub.Items.Data[0]
+	return item != nil && sub.CancelAt > 0 && sub.CancelAt <= item.CurrentPeriodEnd
 }
 
 func (s *stripeSubscriptions) releaseIfSettled(ctx context.Context, b *entities.StripeBilling, invoice *stripe.Invoice) error {
@@ -95,14 +110,14 @@ func (s *stripeSubscriptions) revokeSubscription(ctx context.Context, user *enti
 
 func (s *stripeSubscriptions) subscriptionItem(sub *stripe.Subscription) (*stripe.SubscriptionItem, error) {
 	if sub.Items == nil || sub.Items.HasMore || len(sub.Items.Data) != 1 {
-		return nil, stacktrace.NewErrorf("expected a single sandbox subscription price")
+		return nil, stacktrace.NewErrorf("expected a single Stripe subscription price")
 	}
 	item := sub.Items.Data[0]
-	if item == nil || item.Quantity != 1 || !stripeSandboxPrice(item.Price) {
-		return nil, stacktrace.NewErrorf("expected a single sandbox subscription price")
+	if item == nil || item.Quantity != 1 || !stripePriceMatchesMode(item.Price, s.ledger.live) {
+		return nil, stacktrace.NewErrorf("expected a single Stripe subscription price")
 	}
 	if s.prices.plan(item.Price.ID) == "" {
-		return nil, stacktrace.NewErrorf("unknown sandbox price; check STRIPE_PRICE_IDS")
+		return nil, stacktrace.NewErrorf("unknown Stripe price; check STRIPE_PRICE_IDS")
 	}
 	return item, nil
 }
@@ -112,7 +127,8 @@ func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Sub
 	case "incomplete":
 		return paidSubscriptionItem{}, nil
 	case "active":
-		preferred := b.ConfirmedPrice(sub.LatestInvoice.ID, item.Price.ID)
+		// An unseen zero-value proration needs paid history, not the requested price.
+		preferred := b.ConfirmedPrice(sub.LatestInvoice.ID, "")
 		paid, err := s.ledger.paidItem(ctx, sub.LatestInvoice, preferred)
 		if err != nil {
 			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read latest subscription invoice")
@@ -124,7 +140,7 @@ func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Sub
 		}
 	case "past_due":
 	default:
-		return paidSubscriptionItem{}, stacktrace.NewErrorf("unsupported sandbox subscription status [%s]", sub.Status)
+		return paidSubscriptionItem{}, stacktrace.NewErrorf("unsupported Stripe subscription status [%s]", sub.Status)
 	}
 	// An active subscription can have an unpaid proration as its latest invoice.
 	return s.ledger.lastPaidItem(ctx, b, s.prices.price(current))

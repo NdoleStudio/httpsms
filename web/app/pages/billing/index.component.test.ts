@@ -585,7 +585,8 @@ void test('disabled Stripe blocks legacy checkout only while a reservation remai
     /Upgrade Plan|Enterprise Plan|Continue to Stripe/,
   )
   assert.equal(find(root, (el) => !!el.props.href).length, 0)
-  assert.match(text(root), /Stripe sandbox/i)
+  assert.match(text(root), /unresolved Stripe reservation/i)
+  assert.doesNotMatch(text(root), /sandbox/i)
   billingStore.getStripeBilling = () => Promise.resolve(disabled)
   await click(buttons(root, 'Check status')[0])
   await setImmediate()

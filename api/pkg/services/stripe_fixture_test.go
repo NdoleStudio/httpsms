@@ -23,8 +23,8 @@ const stripePrices = `{"5k-monthly":"price_1","5k-yearly":"price_2","10k-monthly
 
 func stripeTestConfig() StripeConfig {
 	return StripeConfig{
-		Local:         true,
-		Sandbox:       true,
+		Environment:   "local",
+		Mode:          StripeModeSandbox,
 		SecretKey:     "sk_test_fixture",
 		WebhookSecret: "whsec_fixture",
 		WebURL:        "http://localhost:3000",
@@ -35,8 +35,11 @@ func stripeTestConfig() StripeConfig {
 type stripeFixture struct {
 	*StripeService
 	db                                                                  *gorm.DB
+	live                                                                bool
+	webURL                                                              string
 	session, payment, subscription, invoice, price, invoicePrice, owner string
 	cancel, failCheckout, failFetch                                     bool
+	cancelAt                                                            int64
 	replayComplete, autoAdvance, failInvoiceLookup                      bool
 	earlierDraft, failCustomer                                          bool
 	rejectedParam                                                       string
@@ -57,30 +60,35 @@ type stripeFixture struct {
 
 func newStripeFixture(t *testing.T) *stripeFixture {
 	t.Helper()
+	return newStripeFixtureWithConfig(t, stripeTestConfig())
+}
+
+func newStripeFixtureWithConfig(t *testing.T, config StripeConfig) *stripeFixture {
+	t.Helper()
 	db, err := gorm.Open(gormlite.Open(":memory:"))
 	require.NoError(t, err)
 	pool, err := db.DB()
 	require.NoError(t, err)
 	pool.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, pool.Close()) })
-	return stripeFixtureDB(t, db)
+	return stripeFixtureDB(t, db, config)
 }
 
-func stripeFixtureDB(t *testing.T, db *gorm.DB) *stripeFixture {
+func stripeFixtureDB(t *testing.T, db *gorm.DB, config StripeConfig) *stripeFixture {
 	t.Helper()
 	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.StripeBilling{}, &entities.StripeEvent{}, &entities.BillingUsage{}))
 	require.NoError(t, db.Create(&entities.User{ID: "owner", SubscriptionName: "free", Email: "test@example.org", APIKey: "test"}).Error)
 	logger := &testLogger{}
 	tracer := telemetry.NewOtelLogger("test", logger)
 	f := &stripeFixture{
-		db: db, owner: "owner",
+		db: db, owner: "owner", webURL: config.WebURL, live: config.Mode == StripeModeLive,
 		session: "open", payment: "unpaid", subscription: "active", invoice: "open",
 		price: "price_1", invoicePrice: "price_1",
 	}
 	server := httptest.NewServer(f.handler(t))
 	t.Cleanup(server.Close)
 	repo := repositories.NewStripeBillingRepository(logger, tracer, db)
-	service, err := newStripeService(logger, tracer, repo, stripeTestConfig(), &stripe.BackendConfig{
+	service, err := newStripeService(logger, tracer, repo, config, &stripe.BackendConfig{
 		URL: stripe.String(server.URL), MaxNetworkRetries: stripe.Int64(0), LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull},
 	})
 	require.NoError(t, err)
@@ -125,7 +133,7 @@ func (f *stripeFixture) createCustomer(t *testing.T, w http.ResponseWriter, r *h
 		http.Error(w, `{"error":{"type":"api_error","message":"private fixture data","code":"rate_limit"}}`, http.StatusServiceUnavailable)
 		return
 	}
-	_, _ = fmt.Fprint(w, `{"id":"cus_1","metadata":{"user_id":"owner"}}`)
+	_, _ = fmt.Fprintf(w, `{"id":"cus_1","livemode":%t,"metadata":{"user_id":"owner"}}`, f.live)
 }
 
 func (f *stripeFixture) createSession(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -140,8 +148,8 @@ func (f *stripeFixture) createSession(t *testing.T, w http.ResponseWriter, r *ht
 	assert.Equal(t, "owner", r.Form.Get("subscription_data[metadata][user_id]"))
 	assert.Equal(t, "1", r.Form.Get("line_items[0][quantity]"))
 	assert.Equal(t, f.price, r.Form.Get("line_items[0][price]"))
-	assert.Equal(t, "http://localhost:3000/billing?stripe=success", r.Form.Get("success_url"))
-	assert.Equal(t, "http://localhost:3000/billing?stripe=cancel", r.Form.Get("cancel_url"))
+	assert.Equal(t, f.webURL+"/billing?stripe=success", r.Form.Get("success_url"))
+	assert.Equal(t, f.webURL+"/billing?stripe=cancel", r.Form.Get("cancel_url"))
 
 	if f.failCheckout {
 		http.Error(w, `{"error":{"message":"lost response"}}`, http.StatusServiceUnavailable)
@@ -151,7 +159,7 @@ func (f *stripeFixture) createSession(t *testing.T, w http.ResponseWriter, r *ht
 		http.Error(w, fmt.Sprintf(`{"error":{"message":"Invalid checkout parameter","type":"invalid_request_error","param":%q}}`, f.rejectedParam), http.StatusBadRequest)
 		return
 	}
-	f.checkoutLines = fmt.Sprintf(`{"data":[{"quantity":1,"price":{"id":%q}}]}`, r.Form.Get("line_items[0][price]"))
+	f.checkoutLines = fmt.Sprintf(`{"data":[{"quantity":1,"price":{"id":%q,"livemode":%t}}]}`, r.Form.Get("line_items[0][price]"), f.live)
 	if f.replayComplete {
 		f.checkouts, f.session = 1, "complete"
 	} else {
@@ -180,14 +188,14 @@ func (f *stripeFixture) writeSession(w http.ResponseWriter) {
 	if f.session == "complete" {
 		sub = `"sub_1"`
 	}
-	_, _ = fmt.Fprintf(w, `{"id":"cs_%d","mode":"subscription","customer":"cus_1","status":%q,"payment_status":%q,"subscription":%s,"metadata":{"user_id":"owner"},"url":"https://checkout.stripe.com/%d","line_items":%s}`, f.checkouts, f.session, f.payment, sub, f.checkouts, f.checkoutLines)
+	_, _ = fmt.Fprintf(w, `{"id":"cs_%d","livemode":%t,"mode":"subscription","customer":"cus_1","status":%q,"payment_status":%q,"subscription":%s,"metadata":{"user_id":"owner"},"url":"https://checkout.stripe.com/%d","line_items":%s}`, f.checkouts, f.live, f.session, f.payment, sub, f.checkouts, f.checkoutLines)
 }
 
 func (f *stripeFixture) createPortalSession(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	assert.Equal(t, "cus_1", r.Form.Get("customer"))
-	assert.Equal(t, "http://localhost:3000/billing?stripe=portal", r.Form.Get("return_url"))
+	assert.Equal(t, f.webURL+"/billing?stripe=portal", r.Form.Get("return_url"))
 	assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
-	_, _ = fmt.Fprint(w, `{"customer":"cus_1","url":"https://billing.stripe.com/session"}`)
+	_, _ = fmt.Fprintf(w, `{"customer":"cus_1","livemode":%t,"url":"https://billing.stripe.com/session"}`, f.live)
 }
 
 func (f *stripeFixture) getSubscription(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -204,11 +212,11 @@ func (f *stripeFixture) getSubscription(t *testing.T, w http.ResponseWriter, r *
 	if f.extraItem {
 		extra = `,{"quantity":2,"price":{"id":"price_other"}}`
 	}
-	_, _ = fmt.Fprintf(w, `{"id":"sub_1","customer":"cus_1","metadata":{"user_id":%q},"status":%q,"cancel_at_period_end":%t,"billing_cycle_anchor":%d,
-			"items":{"data":[{"quantity":1,"price":{"id":%q},"current_period_end":2000000000}%s]},
-			"latest_invoice":{"id":"in_1","customer":"cus_1","status":%q,"auto_advance":%t,"parent":{"subscription_details":{"subscription":"sub_1"}},
-			"lines":{"has_more":%t,"data":[{"id":"il_first","pricing":{"price_details":{"price":%q}},"quantity":1,"amount":1000}]}}}`,
-		f.owner, f.subscription, f.cancel, f.anchor, f.price, extra, f.invoice, f.autoAdvance, f.paginated, f.invoicePrice)
+	_, _ = fmt.Fprintf(w, `{"id":"sub_1","livemode":%t,"customer":"cus_1","metadata":{"user_id":%q},"status":%q,"cancel_at_period_end":%t,"cancel_at":%d,"billing_cycle_anchor":%d,
+			"items":{"data":[{"quantity":1,"price":{"id":%q,"livemode":%t},"current_period_end":2000000000}%s]},
+			"latest_invoice":{"id":"in_1","livemode":%t,"customer":"cus_1","status":%q,"auto_advance":%t,"parent":{"subscription_details":{"subscription":"sub_1"}},
+			"lines":{"has_more":%t,"data":[{"id":"il_first","livemode":%t,"pricing":{"price_details":{"price":%q}},"quantity":1,"amount":1000}]}}}`,
+		f.live, f.owner, f.subscription, f.cancel, f.cancelAt, f.anchor, f.price, f.live, extra, f.live, f.invoice, f.autoAdvance, f.paginated, f.live, f.invoicePrice)
 }
 
 func (f *stripeFixture) writeDiscountedChange(w http.ResponseWriter) {
@@ -322,7 +330,7 @@ func (f *stripeFixture) user(t *testing.T) entities.User {
 
 func (f *stripeFixture) event(t *testing.T, id, kind, customer string, live bool) error {
 	t.Helper()
-	obj := map[string]any{"id": "sub_1", "customer": customer}
+	obj := map[string]any{"id": "sub_1", "customer": customer, "livemode": live}
 	switch {
 	case strings.HasPrefix(kind, "checkout."):
 		obj["id"], obj["subscription"] = "cs_1", "sub_1"

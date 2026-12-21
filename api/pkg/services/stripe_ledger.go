@@ -11,6 +11,7 @@ import (
 // stripeLedger reads and verifies Stripe records without changing local access.
 type stripeLedger struct {
 	client *stripe.Client
+	live   bool
 }
 
 func (s *stripeLedger) subscription(ctx context.Context, b *entities.StripeBilling) (*stripe.Subscription, error) {
@@ -18,13 +19,13 @@ func (s *stripeLedger) subscription(ctx context.Context, b *entities.StripeBilli
 	params.AddExpand("latest_invoice")
 	sub, err := s.client.V1Subscriptions.Retrieve(ctx, b.SubscriptionID, params)
 	if err != nil {
-		return nil, stripeFailure(err, "retrieve sandbox subscription")
+		return nil, stripeFailure(err, "retrieve Stripe subscription")
 	}
-	if sub == nil || sub.Livemode || sub.ID != b.SubscriptionID || sub.Customer == nil || sub.Customer.ID != b.CustomerID || sub.Metadata["user_id"] != b.UserID.String() {
+	if sub == nil || sub.Livemode != s.live || sub.ID != b.SubscriptionID || sub.Customer == nil || sub.Customer.ID != b.CustomerID || sub.Metadata["user_id"] != b.UserID.String() {
 		return nil, stacktrace.NewErrorf("cannot verify Stripe subscription ownership")
 	}
 	invoice := sub.LatestInvoice
-	if !stripeInvoiceOwned(invoice, b) {
+	if !stripeInvoiceOwned(invoice, b, s.live) {
 		return nil, stacktrace.NewErrorf("cannot verify latest Stripe subscription invoice")
 	}
 	return sub, nil
@@ -93,13 +94,14 @@ func (s *stripeLedger) lastPaidItem(ctx context.Context, b *entities.StripeBilli
 		if err != nil {
 			return paidSubscriptionItem{}, stripeFailure(err, "list paid subscription invoices")
 		}
-		if !stripeInvoiceOwned(invoice, b) {
+		if !stripeInvoiceOwned(invoice, b, s.live) {
 			return paidSubscriptionItem{}, stacktrace.NewErrorf("cannot verify paid subscription history")
 		}
 		selection, err := s.paidLines(ctx, invoice)
 		if err != nil {
 			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read paid invoice history")
 		}
+		selection.preserveAnchor(b)
 		history = append(history, selection)
 		if selection.anchorDay != 0 {
 			break
@@ -132,7 +134,7 @@ func (s *stripeLedger) hasInvoice(ctx context.Context, b *entities.StripeBilling
 		if err != nil {
 			return false, stripeFailure(err, "list outstanding subscription invoices")
 		}
-		if !stripeInvoiceOwned(invoice, b) {
+		if !stripeInvoiceOwned(invoice, b, s.live) {
 			return false, stacktrace.NewErrorf("cannot verify outstanding subscription invoices")
 		}
 		return true, nil

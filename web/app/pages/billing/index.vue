@@ -855,8 +855,8 @@ onBeforeUnmount(resetBilling)
                 Stripe confirms payment.
               </template>
               <template v-else>
-                Checkout is blocked by an unresolved Stripe reservation.
-                Re-enable the Stripe sandbox and check status again.
+                Checkout is blocked by an unresolved Stripe reservation. Check
+                again later or contact support if the issue persists.
               </template>
               <VBtn
                 v-if="stripe?.pending"

@@ -18,7 +18,8 @@ import (
 
 func TestStripeConfiguration(t *testing.T) {
 	for name, invalidate := range map[string]func(*StripeConfig){
-		"production":        func(c *StripeConfig) { c.Local = false },
+		"production":        func(c *StripeConfig) { c.Environment = "production" },
+		"unknown mode":      func(c *StripeConfig) { c.Mode = "typo" },
 		"live key":          func(c *StripeConfig) { c.SecretKey = "sk_live_invalid" },
 		"no webhook secret": func(c *StripeConfig) { c.WebhookSecret = "" },
 		"remote host":       func(c *StripeConfig) { c.WebURL = "https://localhost.example.org" },
@@ -42,6 +43,49 @@ func TestStripeConfiguration(t *testing.T) {
 	require.False(t, status.Enabled)
 	_, err = s.Checkout(t.Context(), "owner", "5k-monthly")
 	require.Error(t, err)
+}
+
+func liveStripeTestConfig() StripeConfig {
+	config := stripeTestConfig()
+	config.Environment, config.Mode = "production", StripeModeLive
+	config.SecretKey, config.WebURL = "sk_live_fixture", "https://httpsms.com"
+	return config
+}
+
+func TestStripeLiveConfiguration(t *testing.T) {
+	for name, invalidate := range map[string]func(*StripeConfig){
+		"local":       func(c *StripeConfig) { c.Environment = "local" },
+		"missing env": func(c *StripeConfig) { c.Environment = "" },
+		"test key":    func(c *StripeConfig) { c.SecretKey = "sk_test_fixture" },
+		"loopback":    func(c *StripeConfig) { c.WebURL = "http://localhost:3000" },
+		"HTTP":        func(c *StripeConfig) { c.WebURL = "http://httpsms.com" },
+		"wrong host":  func(c *StripeConfig) { c.WebURL = "https://httpsms.com.example.org" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := liveStripeTestConfig()
+			invalidate(&config)
+			_, err := NewStripeService(&testLogger{}, nil, nil, config)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestStripeLiveCheckout(t *testing.T) {
+	f := newStripeFixtureWithConfig(t, liveStripeTestConfig())
+	f.checkout5KMonthly(t)
+	f.session, f.payment, f.invoice = "complete", "paid", "paid"
+	require.ErrorIs(t, f.event(t, "evt_test", "invoice.paid", "cus_1", false), ErrStripeEvent)
+	require.ErrorIs(t, f.signedEvent(t, "evt_mixed", "customer.subscription.updated", map[string]any{
+		"id": "sub_1", "customer": "cus_1", "livemode": false,
+	}, true), ErrStripeEvent)
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	require.NoError(t, f.event(t, "evt_live", "invoice.paid", "cus_1", true))
+	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
+	url, err := f.Portal(t.Context(), "owner")
+	require.NoError(t, err)
+	require.Equal(t, "https://billing.stripe.com/session", url)
+	f.live = false
+	require.Error(t, f.event(t, "evt_wrong_account", "invoice.paid", "cus_1", true))
 }
 
 func TestStripeUnrelatedInvoices(t *testing.T) {
@@ -123,6 +167,56 @@ func TestStripeDeletion(t *testing.T) {
 	open.checkout5KMonthly(t)
 	require.NoError(t, open.deleteUser(ctx, "owner"))
 	require.Equal(t, 1, open.expirations)
+}
+
+func TestStripeDeletionAfterStoppingRenewal(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		webhook  bool
+		cancelAt int64
+	}{
+		{name: "period end", webhook: true},
+		{name: "before cancellation webhook"},
+		{name: "explicit end date", cancelAt: 2000000000, webhook: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStripeFixture(t)
+			f.checkout5KMonthly(t)
+			f.session, f.invoice, f.payment = "complete", "paid", "paid"
+			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+			f.cancel, f.cancelAt = tc.cancelAt == 0, tc.cancelAt
+			if tc.webhook {
+				require.NoError(t, f.event(t, "evt_stop", "customer.subscription.updated", "cus_1", false))
+				require.Nil(t, f.user(t).SubscriptionRenewsAt)
+			}
+			logger := &testLogger{}
+			queue := &phoneNotificationEventQueue{}
+			users := &UserService{
+				stripe: f.StripeService, logger: logger, tracer: f.tracer,
+				repository: repositories.NewGormUserRepository(logger, f.tracer, nil, f.db),
+				dispatcher: NewEventDispatcher(logger, f.tracer, nil, queue, PushQueueConfig{}),
+			}
+			require.NoError(t, users.Delete(t.Context(), "/v1/users/me", "owner"))
+			require.Len(t, queue.events, 1)
+			require.Equal(t, events.UserAccountDeleted, queue.events[0].Type())
+			require.Zero(t, f.db.Find(&entities.User{}).RowsAffected)
+			require.Zero(t, f.db.Find(&entities.StripeBilling{}).RowsAffected)
+		})
+	}
+}
+
+func TestStripeDeletionRechecksScheduledCancellation(t *testing.T) {
+	f := newStripeFixture(t)
+	f.checkout5KMonthly(t)
+	f.session, f.invoice, f.cancel = "complete", "paid", true
+	require.NoError(t, f.event(t, "evt_stop", "customer.subscription.updated", "cus_1", false))
+	f.earlierOpen = true
+	require.ErrorIs(t, f.deleteUser(t.Context(), "owner"), ErrStripePending)
+	f.earlierOpen, f.cancel = false, false
+	require.ErrorIs(t, f.deleteUser(t.Context(), "owner"), ErrStripePending)
+	f.cancelAt = 2000000001
+	require.ErrorIs(t, f.deleteUser(t.Context(), "owner"), ErrStripePending)
+	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 }
 
 func TestStripeProfileEditPreservesConcurrentPurchase(t *testing.T) {

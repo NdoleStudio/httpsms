@@ -20,10 +20,16 @@ func stripePrefixed(value, prefix string) bool {
 	return strings.HasPrefix(value, prefix) && len(value) > len(prefix)
 }
 
-func stripeBillingURL(raw string) (string, error) {
+func stripeBillingURL(raw string, live bool) (string, error) {
 	origin, err := url.Parse(raw)
 	if err != nil || !stripeWebOrigin(origin) {
-		return "", stacktrace.NewErrorf("STRIPE_WEB_URL must be a local origin")
+		return "", stacktrace.NewErrorf("STRIPE_WEB_URL must be a web origin without a path")
+	}
+	if live {
+		if origin.Scheme != "https" || origin.Host != "httpsms.com" {
+			return "", stacktrace.NewErrorf("live STRIPE_WEB_URL must be https://httpsms.com")
+		}
+		return "https://httpsms.com/billing", nil
 	}
 	switch origin.Hostname() {
 	case "localhost", "127.0.0.1", "::1":
@@ -82,8 +88,8 @@ func stripePlanID(plan entities.SubscriptionName) entities.SubscriptionName {
 	return plan
 }
 
-func stripeSandboxPrice(price *stripe.Price) bool {
-	return price != nil && !price.Livemode
+func stripePriceMatchesMode(price *stripe.Price, live bool) bool {
+	return price != nil && price.ID != "" && price.Livemode == live
 }
 
 func (catalog stripeCatalog) plan(price string) entities.SubscriptionName {

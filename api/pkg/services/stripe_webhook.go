@@ -8,16 +8,20 @@ import (
 	"github.com/stripe/stripe-go/v87/webhook"
 )
 
-func verifiedStripeTarget(body []byte, signature, secret string) (*stripeTarget, error) {
+func verifiedStripeTarget(body []byte, signature, secret string, live bool) (*stripeTarget, error) {
 	event, err := webhook.ConstructEvent(body, signature, secret)
-	if err != nil || !stripeSandboxEvent(event) {
+	if err != nil || !stripeEventMatchesMode(event, live) {
 		return nil, ErrStripeEvent
 	}
 	return stripeEventTarget(event)
 }
 
-func stripeSandboxEvent(event stripe.Event) bool {
-	return !event.Livemode && event.ID != "" && event.Data != nil && event.Data.Object["livemode"] != true
+func stripeEventMatchesMode(event stripe.Event, live bool) bool {
+	if event.Livemode != live || event.ID == "" || event.Data == nil {
+		return false
+	}
+	objectMode, present := event.Data.Object["livemode"]
+	return !present || objectMode == live
 }
 
 type stripeTarget struct {

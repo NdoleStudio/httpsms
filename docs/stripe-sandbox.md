@@ -52,7 +52,7 @@ In the existing ignored `api\.env`, replace each placeholder value with its comp
 ```dotenv
 ENV=local
 APP_PORT=8000
-STRIPE_SANDBOX=true
+STRIPE_MODE=sandbox
 STRIPE_SECRET_KEY=sk_test_<migration-sandbox-secret>
 STRIPE_WEBHOOK_SECRET=whsec_<active-forwarder-secret>
 STRIPE_WEB_URL=http://localhost:3000
@@ -72,7 +72,7 @@ Use only [Stripe test payment methods](https://docs.stripe.com/testing), a futur
 3. **Failure and delay.** Decline a first payment with `4000 0000 0000 0002`: no paid access. Retry with a success card. Separately use a supported delayed payment method's test success and failure cases where available. To isolate delayed delivery, pause CLI forwarding before completing Checkout, then resume and resend the missing events below. After bounded polling, unresolved settlement must show pending, block another checkout and prevent account deletion. Use **Check status** after delivery. A failed first payment stays free. A delayed webhook is not proof of asynchronous settlement.
 4. **Portal and changes.** **Manage billing** must open only the owner's Stripe portal via `POST /stripe/portal`. Verify invoices and payment details, not Lemon Squeezy forms. Switch up and down, including a billing interval change. Return to `/billing?stripe=portal` and verify the page refreshes while waiting for delayed webhooks. Verify immediate prorated invoices and no usage reset. Repeat an upgrade with the failing method below; the higher allowance must wait for payment. Check an unrelated user is unchanged. Confirm existing Lemon Squeezy and lifetime users do not see Stripe actions.
 5. **Renewal and recovery.** Use [Run simulation](https://docs.stripe.com/billing/testing) on the linked sandbox subscription if available; otherwise wait for the actual renewal. Verify a paid renewal advances dates once. Separately use the attachable failure test card `4000 0000 0000 0341` as the default for the next invoice. During `past_due` retries retain the last paid allowance and portal access. Correct the failing payment method and pay the invoice; verify recovery. In a separate run exhaust retries and confirm cancellation and free access. `unpaid` also means free, with recovery available while linked.
-6. **Refund, cancellation and deletion.** Refund a test charge without canceling: access stays. Schedule cancellation: retain access to period end. Undo and check the renewal date, then cancel again and verify free access at the effective end. Test deletion only with disposable accounts: billable, recoverable, processing or uncertain payments must block it, even after cancellation. An abandoned open session must expire first. Once canceled and settlement is confirmed, normal deletion rules apply.
+6. **Refund, cancellation and deletion.** Refund a test charge without canceling: access stays. Schedule cancellation: retain access to period end. Undo and check the renewal date, then cancel again and verify free access at the effective end. On a separate disposable account, stop renewal and delete the account before the paid period ends. Deletion is allowed once Stripe confirms no further renewal and payments have settled. Resumed subscriptions, open or draft invoices, processing payments and uncertain states still block deletion. An abandoned open session must expire first.
 
 ## Replay and troubleshoot
 
@@ -86,10 +86,31 @@ For the registered ngrok destination instead, use Workbench **Resend** or `strip
 
 For HTTP 400 check the signing secret, body, version and sandbox mode. For a processing failure, check price mapping, customer association and Stripe availability, fix the cause and resend. Never grant access from a redirect or edit entitlements to unblock a test. If a Checkout creation response was lost, retry the same choice; after 24 hours an unresolved attempt requires manual reconciliation against sandbox sessions and subscriptions before proceeding.
 
-Record passed, failed and unavailable cases separately. Mock tests are not proof of a real payment. Finish outstanding payments and cancellations, remove any temporary destination and tunnel, stop the listener, then unset `STRIPE_SANDBOX` and the Stripe settings and restart the API. Checkout is off by default.
+Record passed, failed and unavailable cases separately. Mock tests are not proof of a real payment. Finish outstanding payments and cancellations, remove any temporary destination and tunnel, stop the listener, then set `STRIPE_MODE=disabled` and restart the API. Stripe is off by default. For compatibility, `STRIPE_SANDBOX=true` selects sandbox only when `STRIPE_MODE` is absent.
 
 If you disable the sandbox with an outstanding Stripe reservation, that account cannot start a Lemon Squeezy checkout. Re-enable the same sandbox, reconcile any missing events and check billing status to confirm expiration or settlement. Account deletion returns HTTP 409 while billing is pending; retry after settlement and cancellation.
 
 Open and draft invoices still block deletion and another checkout after cancellation, even with automatic collection off. Resolve outstanding sandbox invoices in Stripe, then check billing status again. A paid, void or uncollectible invoice no longer blocks release.
 
 If a previously opened Lemon Squeezy checkout completes during a Stripe reservation, the local webhook returns an error for retry instead of acknowledging an unapplied purchase. Check both providers for payment before resolving the reservation. If automatic retries have ended, resend the Lemon Squeezy creation webhook after resolution.
+
+## Production: new subscriptions only
+
+Deploy the API and web app with Stripe disabled before enabling live purchases. Use separate databases for local testing and production. Do not import sandbox billing rows into production.
+
+1. Follow the [Lemon Squeezy go-live guide](https://docs.lemonsqueezy.com/migration/guide/go-live). Activate Managed Payments, copy the nine prices to live mode, verify tax codes, discounts and currencies, and configure the live portal and retries as above. Keep the customer mapping report. This integration creates Checkout Sessions, not Payment Links, and does not automatically link imported customers or migrate existing subscriptions.
+2. Register a **live** account snapshot destination at `https://api.httpsms.com/stripe/event` with the API version and 12 events listed above. Use its signing secret, not the local CLI secret.
+3. Set these **API runtime** values together on the `http-sms-api` Cloud Run service, using Secret Manager for credentials. Do not edit the web build or commit secrets. If `DATABASE_MIGRATION_SKIP` is set, provision `stripe_billings` and `stripe_events` with the API migrations before directing traffic to the live revision.
+
+   | Variable | Production value |
+   | --- | --- |
+   | `ENV` | `production` |
+   | `STRIPE_MODE` | `live` |
+   | `STRIPE_SECRET_KEY` | Live account secret key (`sk_live_...`) |
+   | `STRIPE_WEBHOOK_SECRET` | Live destination signing secret (`whsec_...`) |
+   | `STRIPE_WEB_URL` | `https://httpsms.com` |
+   | `STRIPE_PRICE_IDS` | Same one-line JSON map as above, replacing every value with a **live** price ID. In Cloud Run, omit the surrounding shell quotes. |
+
+4. Verify `/stripe/status` for an eligible free account, then monitor the first real purchase, signed webhook delivery, paid allowance and portal access. Keep existing Lemon Squeezy credentials, webhooks and subscriptions active. Retire old links for **new** purchases only. Migrate existing subscriptions separately after customer and subscription IDs are mapped.
+
+`STRIPE_MODE=disabled` also disables the Stripe webhook and portal. Do not use it as a checkout-only pause for existing Stripe customers. If rollback is necessary, reconcile in-flight purchases and replay missed events after restoring the same live configuration.

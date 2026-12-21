@@ -233,7 +233,7 @@ func (container *Container) App() (app *fiber.App) {
 		),
 	)
 	// Signature verification needs the raw body; never log webhook bodies.
-	if isLocal() && stripeSandboxRequested() {
+	if stripeConfig().Enabled() {
 		container.StripeHandler().RegisterEventRoute(app)
 	}
 	app.Use(middlewares.HTTPRequestLogger(container.Tracer(), container.Logger()))
@@ -442,9 +442,9 @@ ALTER TABLE discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.User{}))
 	}
 
-	if isLocal() && stripeSandboxRequested() {
+	if stripeConfig().Enabled() {
 		if err = db.AutoMigrate(&entities.StripeBilling{}, &entities.StripeEvent{}); err != nil {
-			container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate Stripe sandbox state"))
+			container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate Stripe billing state"))
 		}
 	}
 
@@ -1216,24 +1216,32 @@ func (container *Container) MarketingService() (service *services.MarketingServi
 	)
 }
 
+func stripeConfig() services.StripeConfig {
+	mode, configured := os.LookupEnv("STRIPE_MODE")
+	if !configured && os.Getenv("STRIPE_SANDBOX") == "true" {
+		mode = services.StripeModeSandbox
+	}
+	return services.StripeConfig{
+		Environment:   os.Getenv("ENV"),
+		Mode:          mode,
+		SecretKey:     os.Getenv("STRIPE_SECRET_KEY"),
+		WebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
+		WebURL:        os.Getenv("STRIPE_WEB_URL"),
+		PriceIDs:      os.Getenv("STRIPE_PRICE_IDS"),
+	}
+}
+
 func (container *Container) StripeService() *services.StripeService {
 	if container.stripeService == nil {
-		config := services.StripeConfig{
-			Local:         isLocal(),
-			Sandbox:       stripeSandboxRequested(),
-			SecretKey:     os.Getenv("STRIPE_SECRET_KEY"),
-			WebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
-			WebURL:        os.Getenv("STRIPE_WEB_URL"),
-			PriceIDs:      os.Getenv("STRIPE_PRICE_IDS"),
-		}
+		config := stripeConfig()
 		var repo *repositories.StripeBillingRepository
-		// Keep local deletion/provider guards after the sandbox is switched off.
-		if config.Local && (config.Sandbox || container.DB().Migrator().HasTable(&entities.StripeBilling{})) {
+		// Existing Stripe accounts still need deletion and provider guards when disabled.
+		if config.Enabled() || container.DB().Migrator().HasTable(&entities.StripeBilling{}) {
 			repo = repositories.NewStripeBillingRepository(container.Logger(), container.Tracer(), container.DB())
 		}
 		service, err := services.NewStripeService(container.Logger(), container.Tracer(), repo, config)
 		if err != nil {
-			container.logger.Fatal(stacktrace.Propagatef(err, "invalid Stripe sandbox configuration"))
+			container.logger.Fatal(stacktrace.Propagatef(err, "invalid Stripe configuration"))
 		}
 		container.stripeService = service
 	}
@@ -2241,8 +2249,4 @@ func consoleLogger(skipFrameCount int) *zerodriver.Logger {
 
 func isLocal() bool {
 	return os.Getenv("ENV") == "local"
-}
-
-func stripeSandboxRequested() bool {
-	return os.Getenv("STRIPE_SANDBOX") == "true"
 }

@@ -14,7 +14,7 @@ type InternalServerError struct {
 // Conflict describes a request blocked by the current account state.
 type Conflict struct {
 	Status  string `json:"status" example:"error"`
-	Message string `json:"message" example:"Billing is still in progress. Check Usage & Billing and retry deletion after your subscription ends and payments have settled."`
+	Message string `json:"message" example:"Check Usage & Billing. Cancel renewal and wait for pending payments to settle before retrying account deletion."`
 }
 
 // NotFound is the response with status code is 404

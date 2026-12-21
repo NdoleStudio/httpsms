@@ -306,10 +306,13 @@ func (service *UserService) Delete(ctx context.Context, source string, userID en
 	}
 
 	if !user.IsOnFreePlan() && user.SubscriptionRenewsAt != nil && user.SubscriptionRenewsAt.After(time.Now()) {
-		if user.SubscriptionID != nil && !hasLemonSubscription(user) {
+		if user.SubscriptionID == nil || hasLemonSubscription(user) {
+			return service.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("cannot delete user with ID [%s] because they have an active [%s] subscription which renews at [%s]", userID, user.SubscriptionName, user.SubscriptionRenewsAt))
+		}
+		// A cancellation can reach Stripe before its webhook updates the local renewal date.
+		if !service.tracksStripeBilling() {
 			return service.tracer.WrapErrorSpan(span, ErrStripePending)
 		}
-		return service.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("cannot delete user with ID [%s] because they are have an active [%s] subscription which renews at [%s]", userID, user.SubscriptionName, user.SubscriptionRenewsAt))
 	}
 
 	if service.tracksStripeBilling() {

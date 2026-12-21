@@ -19,9 +19,11 @@ export const useAuthStore = defineStore('auth', () => {
   let lastLoaded = 0
   let profileVersion = 0
   let keyVersion = 0
+  let rotation: { userId: string; pending: Promise<EntitiesUser> } | undefined
 
   function clearCredentials() {
     sessionVersion++
+    rotation = undefined
     user.value = null
     setAuthHeader(null)
     setApiKey(null)
@@ -117,6 +119,17 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function rotateApiKey(userId: string): Promise<EntitiesUser> {
+    if (rotation?.userId === userId) return rotation.pending
+    const pending = requestKeyRotation(userId)
+    rotation = { userId, pending }
+    try {
+      return await pending
+    } finally {
+      if (rotation?.pending === pending) rotation = undefined
+    }
+  }
+
+  async function requestKeyRotation(userId: string): Promise<EntitiesUser> {
     const session = sessionVersion
     const request = ++userRequest
     const loaded = lastLoaded

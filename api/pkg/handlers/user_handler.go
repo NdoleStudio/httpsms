@@ -138,7 +138,7 @@ func (h *UserHandler) Delete(c fiber.Ctx) error {
 		if stacktrace.RootCause(err) == services.ErrStripePending {
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 				"status":  "error",
-				"message": "Billing is still in progress. Check Usage & Billing and retry deletion after your subscription ends and payments have settled.",
+				"message": "Check Usage & Billing. Cancel renewal and wait for pending payments to settle before retrying account deletion.",
 			})
 		}
 		ctxLogger.Error(stacktrace.Propagatef(err, "cannot delete user user with ID [%s]", h.userIDFomContext(c)))

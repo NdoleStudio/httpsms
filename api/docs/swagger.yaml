@@ -1234,8 +1234,8 @@ definitions:
   responses.Conflict:
     properties:
       message:
-        example: Billing is still in progress. Check Usage & Billing and retry deletion
-          after your subscription ends and payments have settled.
+        example: Check Usage & Billing. Cancel renewal and wait for pending payments
+          to settle before retrying account deletion.
         type: string
       status:
         example: error

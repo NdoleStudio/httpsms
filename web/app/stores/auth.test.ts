@@ -77,6 +77,20 @@ function setupStore() {
   }
 }
 
+test('concurrent key rotations share one request until it finishes', async () => {
+  const { store, respondWith, calls } = setupStore()
+  const pending = deferred<UserResponse>()
+  respondWith(pending.promise)
+  const first = store.rotateApiKey('account-a')
+  const second = store.rotateApiKey('account-a')
+  pending.resolve({ data: { id: 'account-a', api_key: 'rotated' } })
+  await Promise.all([first, second])
+  assert.equal(calls.length, 1)
+  await store.rotateApiKey('account-a')
+  assert.equal(calls.length, 2)
+  assert.equal(calls.at(-1)?.get('x-api-key'), 'rotated')
+})
+
 for (const outcome of ['aborted', 'failed']) {
   void test(`a newer ${outcome} load does not invalidate a successful initial account load`, async () => {
     const { store, respondWith, calls } = setupStore()

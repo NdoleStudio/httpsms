@@ -21,23 +21,33 @@ func stripeInvoiceSubscription(invoice *stripe.Invoice) string {
 	return invoice.Parent.SubscriptionDetails.Subscription.ID
 }
 
-func stripeInvoiceOwned(invoice *stripe.Invoice, b *entities.StripeBilling) bool {
-	return invoice != nil && !invoice.Livemode && invoice.Customer != nil &&
+func stripeInvoiceOwned(invoice *stripe.Invoice, b *entities.StripeBilling, live bool) bool {
+	return invoice != nil && invoice.Livemode == live && invoice.Customer != nil &&
 		invoice.Customer.ID == b.CustomerID && stripeInvoiceSubscription(invoice) == b.SubscriptionID
 }
 
-func stripeLinePrice(line *stripe.InvoiceLineItem) string {
-	if line == nil || line.Livemode || line.Amount < 0 || line.Subtotal < 0 || line.Quantity != 1 {
+func stripeLinePrice(line *stripe.InvoiceLineItem, live bool) string {
+	if line == nil || line.Livemode != live || line.Amount < 0 || line.Subtotal < 0 || line.Quantity != 1 {
 		return ""
 	}
 	if line.Pricing == nil || line.Pricing.PriceDetails == nil {
 		return ""
 	}
-	price := line.Pricing.PriceDetails.Price
-	if !stripeSandboxPrice(price) {
+	return stripeInvoicePriceID(line.Pricing.PriceDetails.Price, live)
+}
+
+func stripeInvoicePriceID(price *stripe.Price, live bool) string {
+	if price == nil {
 		return ""
 	}
-	return price.ID
+	// Stripe normally sends an unexpanded price ID, which has no livemode flag.
+	if price.Object == "" && !price.Livemode {
+		return price.ID
+	}
+	if stripePriceMatchesMode(price, live) {
+		return price.ID
+	}
+	return ""
 }
 
 // Stripe can represent subscription prorations using either parent type.
@@ -79,11 +89,18 @@ type invoiceSelection struct {
 	prorations int
 }
 
+func (selection *invoiceSelection) preserveAnchor(b *entities.StripeBilling) {
+	// The dates of a confirmed annual cycle can both be clamped to February 28.
+	if selection.anchorDay != 0 && selection.invoiceID != "" && selection.invoiceID == b.PaidInvoiceID && b.BillingAnchorDay != 0 {
+		selection.anchorDay = b.BillingAnchorDay
+	}
+}
+
 func selectInvoiceLines(invoice *stripe.Invoice, lines []*stripe.InvoiceLineItem) invoiceSelection {
 	selection := invoiceSelection{invoiceID: invoice.ID}
 	subscription := stripeInvoiceSubscription(invoice)
 	for _, line := range lines {
-		price := stripeLinePrice(line)
+		price := stripeLinePrice(line, invoice.Livemode)
 		if price == "" || !stripeSubscriptionCharge(line.Parent, subscription) {
 			continue
 		}

@@ -5358,7 +5358,7 @@ const docTemplate = `{
             "properties": {
                 "message": {
                     "type": "string",
-                    "example": "Billing is still in progress. Check Usage \u0026 Billing and retry deletion after your subscription ends and payments have settled."
+                    "example": "Check Usage \u0026 Billing. Cancel renewal and wait for pending payments to settle before retrying account deletion."
                 },
                 "status": {
                     "type": "string",

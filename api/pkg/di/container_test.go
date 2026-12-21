@@ -17,6 +17,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStripeMode(t *testing.T) {
+	t.Setenv("STRIPE_SANDBOX", "true")
+	t.Setenv("ENV", "local")
+	t.Setenv("STRIPE_MODE", "disabled")
+	require.False(t, stripeConfig().Enabled())
+	t.Setenv("STRIPE_MODE", "sandbox")
+	require.True(t, stripeConfig().Enabled())
+	t.Setenv("ENV", "production")
+	require.False(t, stripeConfig().Enabled())
+	t.Setenv("STRIPE_MODE", "live")
+	require.True(t, stripeConfig().Enabled())
+	t.Setenv("ENV", "local")
+	require.False(t, stripeConfig().Enabled())
+}
+
 func TestRateLimitDisabledDoesNotInitializeResources(t *testing.T) {
 	t.Setenv("ENV", "local")
 	t.Setenv("RATE_LIMIT_ENABLED", "false")
