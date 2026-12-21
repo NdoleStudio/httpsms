@@ -9,6 +9,7 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/stacktrace"
+	"github.com/cockroachdb/cockroach-go/v2/crdb"
 	"github.com/cockroachdb/cockroach-go/v2/crdb/crdbgorm"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -48,23 +49,35 @@ func (repository *gormBillingUsageRepository) DeleteAllForUser(ctx context.Conte
 }
 
 // RegisterSentMessage registers a message as sent
-func (repository *gormBillingUsageRepository) RegisterSentMessage(ctx context.Context, timestamp time.Time, userID entities.UserID) error {
+func (repository *gormBillingUsageRepository) RegisterSentMessage(ctx context.Context, timestamp time.Time, userID entities.UserID) (*entities.BillingUsage, error) {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	return repository.withBillingUsage(ctx, timestamp, userID, &entities.BillingUsage{SentMessages: 1}, func(query *gorm.DB) *gorm.DB {
-		return query.UpdateColumn("sent_messages", gorm.Expr("sent_messages + ?", 1))
-	})
+	return repository.increment(ctx, timestamp, userID, "sent_messages", &entities.BillingUsage{SentMessages: 1})
 }
 
 // RegisterReceivedMessage registers a message as received
-func (repository *gormBillingUsageRepository) RegisterReceivedMessage(ctx context.Context, timestamp time.Time, userID entities.UserID) error {
+func (repository *gormBillingUsageRepository) RegisterReceivedMessage(ctx context.Context, timestamp time.Time, userID entities.UserID) (*entities.BillingUsage, error) {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	return repository.withBillingUsage(ctx, timestamp, userID, &entities.BillingUsage{ReceivedMessages: 1}, func(query *gorm.DB) *gorm.DB {
-		return query.UpdateColumn("received_messages", gorm.Expr("received_messages + ?", 1))
+	return repository.increment(ctx, timestamp, userID, "received_messages", &entities.BillingUsage{ReceivedMessages: 1})
+}
+
+func (repository *gormBillingUsageRepository) increment(ctx context.Context, timestamp time.Time, userID entities.UserID, column string, usage *entities.BillingUsage) (*entities.BillingUsage, error) {
+	usage.UserID = userID
+	err := repository.withBillingUsage(ctx, timestamp, userID, usage, func(query *gorm.DB) *gorm.DB {
+		return query.Clauses(clause.Returning{Columns: []clause.Column{
+			{Name: "sent_messages"},
+			{Name: "received_messages"},
+			{Name: "start_timestamp"},
+			{Name: "end_timestamp"},
+		}}).UpdateColumn(column, gorm.Expr("? + ?", clause.Column{Name: column}, 1))
 	})
+	if err != nil {
+		return nil, stacktrace.Propagatef(err, "cannot increment billing usage for user [%s]", userID)
+	}
+	return usage, nil
 }
 
 // GetCurrent returns the current billing usage by entities.UserID
@@ -116,25 +129,34 @@ func (repository *gormBillingUsageRepository) withBillingUsage(
 ) error {
 	timestamp = timestamp.UTC().Truncate(time.Second)
 	initial := *usage
-	return crdbgorm.ExecuteTx(ctx, repository.db, nil, func(tx *gorm.DB) error {
+	apply := func(db *gorm.DB) *gorm.DB {
 		*usage = initial // Discard IDs and counters from any prior transaction attempt.
-		tx = tx.WithContext(ctx)
-		window := tx.Model(&entities.BillingUsage{}).
+		return existing(db.Model(usage).
 			Where("user_id = ?", userID).
 			Where("start_timestamp <= ?", timestamp).
-			Where("end_timestamp >= ?", timestamp).
-			Session(&gorm.Session{})
-		if result := existing(window); result.Error != nil || result.RowsAffected > 0 {
-			return result.Error
-		}
+			Where("end_timestamp >= ?", timestamp))
+	}
 
+	// The matching window is read or incremented atomically in one statement.
+	var matched bool
+	err := crdb.ExecuteCtx(ctx, func(ctx context.Context, _ ...any) error {
+		result := apply(repository.db.Session(&gorm.Session{Context: ctx, SkipDefaultTransaction: true}))
+		matched = result.RowsAffected > 0
+		return result.Error
+	})
+	if err != nil || matched {
+		return err
+	}
+
+	return crdbgorm.ExecuteTx(ctx, repository.db, nil, func(tx *gorm.DB) error {
+		tx = tx.WithContext(ctx)
 		// Only creators need to serialize with anchor changes. Another creator
 		// may have filled the gap while we waited for the same user lock.
 		var user entities.User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", userID).First(&user).Error; err != nil {
 			return stacktrace.Propagatef(err, "cannot lock user [%s] to compute billing cycle", userID)
 		}
-		if result := existing(window); result.Error != nil || result.RowsAffected > 0 {
+		if result := apply(tx); result.Error != nil || result.RowsAffected > 0 {
 			return result.Error
 		}
 		return repository.createBillingUsageForUser(tx, &user, timestamp, usage)

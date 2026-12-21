@@ -9,6 +9,7 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,27 @@ func newBillingUsageTestRepository(t *testing.T, dialect gorm.Dialector) (*gorm.
 	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.BillingUsage{}))
 	logger := &messageThreadTestLogger{}
 	return db, NewGormBillingUsageRepository(logger, telemetry.NewOtelLogger("test", logger), db)
+}
+
+func TestBillingUsageIncrementRetriesSerializationFailure(t *testing.T) {
+	db, repo := newBillingUsageTestRepository(t, gormlite.Open(":memory:"))
+	now := time.Now().UTC().Truncate(time.Second)
+	require.NoError(t, db.Create(&entities.BillingUsage{
+		ID: uuid.New(), UserID: "owner", SentMessages: 20, ReceivedMessages: 10,
+		StartTimestamp: now.Add(-time.Hour), EndTimestamp: now.Add(time.Hour),
+	}).Error)
+	attempts := 0
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("abort_first_update", func(tx *gorm.DB) {
+		attempts++
+		if attempts == 1 {
+			tx.Error = &pq.Error{Code: "40001"}
+		}
+	}))
+	usage, err := repo.RegisterSentMessage(t.Context(), now, "owner")
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+	require.Equal(t, uint(21), usage.SentMessages)
+	require.Equal(t, uint(10), usage.ReceivedMessages)
 }
 
 func TestBillingUsageConcurrentAnchorChange(t *testing.T) {
@@ -55,9 +77,17 @@ func TestBillingUsageConcurrentAnchorChange(t *testing.T) {
 	require.NoError(t, tx.Model(&user).Update("subscription_renews_at", renewal).Error)
 
 	results := make(chan error, 3)
-	go func() { results <- repo.RegisterSentMessage(ctx, now, user.ID) }()
-	go func() { results <- repo.RegisterReceivedMessage(ctx, now, user.ID) }()
-	var current *entities.BillingUsage
+	var sent, received, current *entities.BillingUsage
+	go func() {
+		var err error
+		sent, err = repo.RegisterSentMessage(ctx, now, user.ID)
+		results <- err
+	}()
+	go func() {
+		var err error
+		received, err = repo.RegisterReceivedMessage(ctx, now, user.ID)
+		results <- err
+	}()
 	go func() {
 		var err error
 		current, err = repo.GetCurrent(ctx, user.ID)
@@ -85,6 +115,7 @@ func TestBillingUsageConcurrentAnchorChange(t *testing.T) {
 	assert.Equal(t, renewal, rows[0].StartTimestamp.UTC())
 	assert.Equal(t, uint(1), rows[0].SentMessages)
 	assert.Equal(t, uint(1), rows[0].ReceivedMessages)
+	assert.ElementsMatch(t, []uint{1, 2}, []uint{sent.TotalMessages(), received.TotalMessages()})
 }
 
 func TestBillingUsageStripeAnchor(t *testing.T) {
@@ -101,9 +132,18 @@ func TestBillingUsageStripeAnchor(t *testing.T) {
 		UserID: user.ID, SubscriptionID: subscriptionID, BillingAnchorDay: 31,
 	}).Error)
 	purchase := time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, repo.RegisterSentMessage(t.Context(), purchase, user.ID))
-	require.NoError(t, repo.RegisterSentMessage(t.Context(), renewal, user.ID))
-	require.NoError(t, repo.RegisterReceivedMessage(t.Context(), time.Date(2026, time.March, 30, 0, 0, 0, 0, time.UTC), user.ID))
+	first, err := repo.RegisterSentMessage(t.Context(), purchase, user.ID)
+	require.NoError(t, err)
+	require.Equal(t, user.ID, first.UserID)
+	require.Equal(t, uint(1), first.SentMessages)
+	require.Equal(t, purchase, first.StartTimestamp)
+	_, err = repo.RegisterSentMessage(t.Context(), renewal, user.ID)
+	require.NoError(t, err)
+	updated, err := repo.RegisterReceivedMessage(t.Context(), time.Date(2026, time.March, 30, 0, 0, 0, 0, time.UTC), user.ID)
+	require.NoError(t, err)
+	require.Equal(t, renewal, updated.StartTimestamp)
+	require.Equal(t, uint(1), updated.SentMessages)
+	require.Equal(t, uint(1), updated.ReceivedMessages)
 
 	// After switching subscriptions, neither the old anchor nor another
 	// account's state should override the user's renewal day.
@@ -111,7 +151,8 @@ func TestBillingUsageStripeAnchor(t *testing.T) {
 	require.NoError(t, db.Create(&entities.StripeBilling{
 		UserID: "other", SubscriptionID: "sub_new", BillingAnchorDay: 16,
 	}).Error)
-	require.NoError(t, repo.RegisterSentMessage(t.Context(), time.Date(2026, time.May, 30, 0, 0, 0, 0, time.UTC), user.ID))
+	_, err = repo.RegisterSentMessage(t.Context(), time.Date(2026, time.May, 30, 0, 0, 0, 0, time.UTC), user.ID)
+	require.NoError(t, err)
 
 	var rows []entities.BillingUsage
 	require.NoError(t, db.Order("start_timestamp").Find(&rows).Error)
@@ -154,24 +195,34 @@ func TestBillingUsageAnchorChange(t *testing.T) {
 				user.SubscriptionName = entities.SubscriptionNameProYearly
 			}
 			require.NoError(t, db.Create(&user).Error)
-			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.January, 31), user.ID))
+			sent := func(timestamp time.Time) {
+				t.Helper()
+				_, err := repo.RegisterSentMessage(ctx, timestamp, user.ID)
+				require.NoError(t, err)
+			}
+			received := func(timestamp time.Time) {
+				t.Helper()
+				_, err := repo.RegisterReceivedMessage(ctx, timestamp, user.ID)
+				require.NoError(t, err)
+			}
+			sent(date(time.January, 31))
 
 			user.SubscriptionName, user.SubscriptionRenewsAt = entities.SubscriptionNameProYearly, tc.after
 			if tc.after == nil {
 				user.SubscriptionEndsAt = &oldRenewal
 			}
 			require.NoError(t, db.Save(&user).Error)
-			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.February, 28), user.ID))
-			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.February, 24), user.ID))
-			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.March, 31).Add(-time.Millisecond), user.ID))
-			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.March, 31), user.ID))
+			sent(date(time.February, 28))
+			received(date(time.February, 24))
+			received(date(time.March, 31).Add(-time.Millisecond))
+			sent(date(time.March, 31))
 			// An out-of-order event can also create the window before the first stored one.
-			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.January, 20), user.ID))
+			received(date(time.January, 20))
 
 			// The first gap after the old window ends is a partial cycle. All
 			// subsequent usage must follow the new anchor, even without a break.
-			require.NoError(t, repo.RegisterSentMessage(ctx, date(time.May, 20), user.ID))
-			require.NoError(t, repo.RegisterReceivedMessage(ctx, date(time.May, 2), user.ID))
+			sent(date(time.May, 20))
+			received(date(time.May, 2))
 			anchor := tc.createdDay
 			if tc.after != nil {
 				anchor = 15
