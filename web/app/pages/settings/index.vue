@@ -1359,9 +1359,10 @@ onMounted(async () => {
                   >Delete your httpSMS account</VCardTitle
                 >
                 <VCardText class="mt-2 text-center text-medium-emphasis">
-                  Are you sure you want to delete your account? This action is
-                  <b>irreversible</b> and all your data will be permanently
-                  deleted from the httpSMS database instantly.
+                  This permanently deletes your httpSMS account, its data and
+                  any linked Stripe customer record. Any remaining paid access
+                  ends immediately.
+                  <b>This cannot be undone.</b>
                 </VCardText>
                 <VCardActions>
                   <VBtn

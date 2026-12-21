@@ -42,6 +42,7 @@ type stripeFixture struct {
 	cancelAt                                                            int64
 	replayComplete, autoAdvance, failInvoiceLookup                      bool
 	earlierDraft, failCustomer                                          bool
+	customerDeleted, failCustomerDelete                                 bool
 	rejectedParam                                                       string
 	earlierOpen                                                         bool
 	finalizingDraft                                                     bool
@@ -103,6 +104,8 @@ func (f *stripeFixture) handler(t *testing.T) http.HandlerFunc {
 		switch r.Method + " " + r.URL.Path {
 		case "POST /v1/customers":
 			f.createCustomer(t, w, r)
+		case "GET /v1/customers/cus_1", "DELETE /v1/customers/cus_1":
+			f.handleCustomerDeletion(t, w, r)
 		case "POST /v1/checkout/sessions":
 			f.createSession(t, w, r)
 		case fmt.Sprintf("GET /v1/checkout/sessions/cs_%d", f.checkouts):
@@ -134,6 +137,22 @@ func (f *stripeFixture) createCustomer(t *testing.T, w http.ResponseWriter, r *h
 		return
 	}
 	_, _ = fmt.Fprintf(w, `{"id":"cus_1","livemode":%t,"metadata":{"user_id":"owner"}}`, f.live)
+}
+
+func (f *stripeFixture) handleCustomerDeletion(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		assert.False(t, f.customerDeleted, "do not repeat a confirmed Stripe deletion")
+		if f.failCustomerDelete {
+			http.Error(w, `{"error":{"type":"api_error","message":"delete failed"}}`, http.StatusServiceUnavailable)
+			return
+		}
+		f.customerDeleted = true
+	}
+	if f.customerDeleted {
+		_, _ = fmt.Fprint(w, `{"object":"customer","id":"cus_1","deleted":true}`)
+		return
+	}
+	_, _ = fmt.Fprintf(w, `{"object":"customer","id":"cus_1","livemode":%t,"metadata":{"user_id":%q}}`, f.live, f.owner)
 }
 
 func (f *stripeFixture) createSession(t *testing.T, w http.ResponseWriter, r *http.Request) {

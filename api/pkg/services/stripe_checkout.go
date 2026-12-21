@@ -96,11 +96,42 @@ func (s *stripeCheckout) createCustomer(ctx context.Context, user *entities.User
 	if err != nil {
 		return stripeFailure(err, "create Stripe customer")
 	}
-	if customer == nil || customer.Livemode != s.live || customer.ID == "" || customer.Metadata["user_id"] != user.ID.String() {
+	if !s.ownsCustomer(customer, user.ID) {
 		return stacktrace.NewErrorf("could not verify Stripe customer")
 	}
 	b.CustomerID = customer.ID
 	b.AttemptAt = time.Now().UTC()
+	return nil
+}
+
+func (s *stripeCheckout) ownsCustomer(customer *stripe.Customer, userID entities.UserID) bool {
+	return customer != nil && !customer.Deleted && customer.ID != "" &&
+		customer.Livemode == s.live && customer.Metadata["user_id"] == userID.String()
+}
+
+func (s *stripeCheckout) customerForDeletion(ctx context.Context, b *entities.StripeBilling) (*stripe.Customer, error) {
+	customer, err := s.client.V1Customers.Retrieve(ctx, b.CustomerID, nil)
+	if err != nil {
+		return nil, stripeFailure(err, "retrieve Stripe customer before deletion")
+	}
+	if customer == nil || customer.ID != b.CustomerID {
+		return nil, stacktrace.NewErrorf("unexpected Stripe customer before deletion")
+	}
+	// Stripe returns only the ID and deleted flag if a previous attempt succeeded.
+	if !customer.Deleted && !s.ownsCustomer(customer, b.UserID) {
+		return nil, stacktrace.NewErrorf("cannot verify Stripe customer ownership before deletion")
+	}
+	return customer, nil
+}
+
+func (s *stripeCheckout) deleteCustomer(ctx context.Context, customerID string) error {
+	customer, err := s.client.V1Customers.Delete(ctx, customerID, nil)
+	if err != nil {
+		return stripeFailure(err, "delete Stripe customer")
+	}
+	if customer == nil || customer.ID != customerID || !customer.Deleted {
+		return stacktrace.NewErrorf("Stripe did not confirm customer deletion")
+	}
 	return nil
 }
 

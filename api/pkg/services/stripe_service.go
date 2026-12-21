@@ -301,27 +301,49 @@ func (s *StripeService) reconcileEvent(ctx context.Context, user *entities.User,
 
 func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) error {
 	return s.repo.Delete(ctx, userID, func(user *entities.User, b *entities.StripeBilling) error {
-		if !stripeOwner(user, b) {
-			if user.SubscriptionID != nil && !hasLemonSubscription(user) {
-				return ErrStripePending
-			}
-			if user.SubscriptionRenewsAt != nil && user.SubscriptionRenewsAt.After(time.Now()) {
-				return ErrStripePending
-			}
+		if !stripeOwner(user, b) && hasDeletionConflict(user) {
+			return ErrStripePending
 		}
-		return s.checkBillingDeletion(ctx, user, b)
+		missingBinding := b.CustomerID == "" || b.AttemptID == ""
+		if missingBinding && (b.SubscriptionID != "" || b.SessionID != "" || b.Pending) {
+			return ErrStripePending
+		}
+		return s.deleteStripeCustomer(ctx, user, b)
 	})
 }
 
-func (s *StripeService) checkBillingDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
-	if b.AttemptID == "" || b.CustomerID == "" {
-		if b.SubscriptionID != "" {
-			return ErrStripePending
-		}
+func hasDeletionConflict(user *entities.User) bool {
+	if user.SubscriptionID != nil && !hasLemonSubscription(user) {
+		return true
+	}
+	return user.SubscriptionRenewsAt != nil && user.SubscriptionRenewsAt.After(time.Now())
+}
+
+func (s *StripeService) deleteStripeCustomer(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	if b.CustomerID == "" {
 		return nil
 	}
 	if s.checkout == nil {
 		return ErrStripePending
+	}
+	customer, err := s.checkout.customerForDeletion(ctx, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot verify Stripe customer for account deletion")
+	}
+	if customer.Deleted {
+		return nil
+	}
+	if err := s.checkBillingDeletion(ctx, user, b); err != nil {
+		return err
+	}
+	// Deleting the customer ends any remaining paid period permanently, even
+	// if a portal session is still open. Keep the mapping until Stripe confirms.
+	return s.checkout.deleteCustomer(ctx, customer.ID)
+}
+
+func (s *StripeService) checkBillingDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	if b.AttemptID == "" {
+		return nil
 	}
 	if b.SubscriptionID != "" {
 		if err := s.subscriptions.checkDeletion(ctx, b); err != nil {

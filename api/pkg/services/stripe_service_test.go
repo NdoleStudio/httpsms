@@ -14,6 +14,7 @@ import (
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestStripeConfiguration(t *testing.T) {
@@ -158,15 +159,18 @@ func TestStripeDeletion(t *testing.T) {
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 	require.NoError(t, f.event(t, "evt_pending", "checkout.session.completed", "cus_1", false))
 	require.Error(t, users.Delete(ctx, "test", "owner"))
+	require.False(t, f.customerDeleted)
 	f.subscription, f.invoice = "canceled", "void"
 	require.NoError(t, f.event(t, "evt_failed", "checkout.session.async_payment_failed", "cus_1", false))
 	require.NoError(t, f.deleteUser(ctx, "owner"))
+	require.True(t, f.customerDeleted, "released attempts still have a Stripe customer")
 	require.True(t, f.db.Find(&entities.User{}).RowsAffected == 0)
 
 	open := newStripeFixture(t)
 	open.checkout5KMonthly(t)
 	require.NoError(t, open.deleteUser(ctx, "owner"))
 	require.Equal(t, 1, open.expirations)
+	require.True(t, open.customerDeleted)
 }
 
 func TestStripeDeletionAfterStoppingRenewal(t *testing.T) {
@@ -197,6 +201,7 @@ func TestStripeDeletionAfterStoppingRenewal(t *testing.T) {
 				dispatcher: NewEventDispatcher(logger, f.tracer, nil, queue, PushQueueConfig{}),
 			}
 			require.NoError(t, users.Delete(t.Context(), "/v1/users/me", "owner"))
+			require.True(t, f.customerDeleted)
 			require.Len(t, queue.events, 1)
 			require.Equal(t, events.UserAccountDeleted, queue.events[0].Type())
 			require.Zero(t, f.db.Find(&entities.User{}).RowsAffected)
@@ -216,7 +221,55 @@ func TestStripeDeletionRechecksScheduledCancellation(t *testing.T) {
 	require.ErrorIs(t, f.deleteUser(t.Context(), "owner"), ErrStripePending)
 	f.cancelAt = 2000000001
 	require.ErrorIs(t, f.deleteUser(t.Context(), "owner"), ErrStripePending)
+	require.False(t, f.customerDeleted)
 	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
+}
+
+func TestStripeCustomerDeletionFailurePreservesAccount(t *testing.T) {
+	f := newStripeFixture(t)
+	f.checkout5KMonthly(t)
+	f.session = "expired"
+	_, err := f.Status(t.Context(), "owner")
+	require.NoError(t, err)
+
+	disabled, err := NewStripeService(nil, f.tracer, f.repo, StripeConfig{})
+	require.NoError(t, err)
+	require.ErrorIs(t, disabled.deleteUser(t.Context(), "owner"), ErrStripePending)
+	f.owner = "other"
+	require.Error(t, f.deleteUser(t.Context(), "owner"))
+	f.owner, f.live = "owner", true
+	require.Error(t, f.deleteUser(t.Context(), "owner"))
+	f.live, f.failCustomerDelete = false, true
+	require.Error(t, f.deleteUser(t.Context(), "owner"))
+	require.False(t, f.customerDeleted)
+	require.Equal(t, entities.UserID("owner"), f.user(t).ID)
+	owner, err := f.repo.UserID(t.Context(), "cus_1")
+	require.NoError(t, err)
+	require.Equal(t, entities.UserID("owner"), owner)
+
+	f.failCustomerDelete = false
+	require.NoError(t, f.deleteUser(t.Context(), "owner"))
+	require.True(t, f.customerDeleted)
+}
+
+func TestStripeCustomerDeletionSurvivesTransactionRetry(t *testing.T) {
+	f := newStripeFixtureWithConfig(t, liveStripeTestConfig())
+	f.checkout5KMonthly(t)
+	f.session, f.invoice, f.cancel = "complete", "paid", true
+	require.NoError(t, f.event(t, "evt_stopped", "customer.subscription.updated", "cus_1", true))
+	retried := false
+	require.NoError(t, f.db.Callback().Delete().Before("gorm:delete").Register("retry_after_stripe_delete", func(tx *gorm.DB) {
+		if !retried {
+			require.True(t, f.customerDeleted)
+			retried = true
+			f.failFetch = true // Stripe no longer has an active subscription to retrieve.
+			tx.Error = &pq.Error{Code: "40001"}
+		}
+	}))
+	require.NoError(t, f.deleteUser(t.Context(), "owner"))
+	require.True(t, retried)
+	require.Zero(t, f.db.Find(&entities.User{}).RowsAffected)
+	require.Zero(t, f.db.Find(&entities.StripeBilling{}).RowsAffected)
 }
 
 func TestStripeProfileEditPreservesConcurrentPurchase(t *testing.T) {
