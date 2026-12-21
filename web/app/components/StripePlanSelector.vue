@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { mdiGift } from '@mdi/js'
 import { computed, ref } from 'vue'
 
 const props = defineProps<{
@@ -8,7 +9,7 @@ const props = defineProps<{
 const emit = defineEmits<{ checkout: [plan: string] }>()
 
 const allowance = ref(5000)
-const period = ref<'monthly' | 'yearly'>('monthly')
+const yearlyPricing = ref(false)
 const allowances = computed(() =>
   props.plans
     .filter((plan) => plan.id.endsWith('-monthly'))
@@ -24,7 +25,7 @@ const yearly = computed(() =>
   ),
 )
 const selected = computed(() =>
-  period.value === 'yearly' && yearly.value
+  yearlyPricing.value && yearly.value
     ? yearly.value
     : props.plans.find(
         (plan) =>
@@ -35,7 +36,7 @@ const selected = computed(() =>
 
 function selectAllowance(value: number) {
   allowance.value = value
-  if (!yearly.value) period.value = 'monthly'
+  if (!yearly.value) yearlyPricing.value = false
 }
 
 function checkout() {
@@ -57,38 +58,31 @@ defineExpose({ checkout })
         :disabled="busy"
         @update:model-value="selectAllowance"
       />
-      <div>
-        <div class="d-flex justify-space-between text-medium-emphasis mb-2">
-          Billing period
-          <span aria-live="polite">{{ yearly ? '' : 'Monthly only' }}</span>
-        </div>
-        <VBtnToggle
-          v-model="period"
-          role="group"
-          aria-label="Billing period"
-          class="w-100"
-          mandatory
-          border
-          variant="text"
-          color="blue-lighten-2"
-          :disabled="busy"
+      <div class="d-flex flex-wrap align-center justify-center ga-2">
+        <div
+          class="d-flex align-center ga-3 text-title-medium text-sm-headline-small"
         >
-          <VBtn
-            value="monthly"
-            class="w-50"
-            :aria-pressed="period === 'monthly'"
-          >
+          <span :class="{ 'text-medium-emphasis': yearlyPricing }">
             Monthly
-          </VBtn>
-          <VBtn
-            value="yearly"
-            class="w-50"
-            :aria-pressed="period === 'yearly'"
-            :disabled="!yearly"
-          >
+          </span>
+          <VSwitch
+            v-model="yearlyPricing"
+            aria-label="Yearly billing"
+            color="primary"
+            hide-details
+            :disabled="busy || !yearly"
+          />
+          <span :class="{ 'text-medium-emphasis': !yearlyPricing }">
             Yearly
-          </VBtn>
-        </VBtnToggle>
+          </span>
+        </div>
+        <span aria-live="polite">
+          <VChip v-if="yearly" color="primary" size="small">
+            <VIcon start :icon="mdiGift" size="small" />
+            2 months free
+          </VChip>
+          <span v-else class="text-medium-emphasis">Monthly only</span>
+        </span>
       </div>
       <p
         v-if="selected"
@@ -102,7 +96,7 @@ defineExpose({ checkout })
         <span class="text-title-large">
           ${{ selected.price
           }}<span class="text-body-medium text-medium-emphasis"
-            >/{{ period === 'yearly' ? 'year' : 'month' }}</span
+            >/{{ yearlyPricing ? 'year' : 'month' }}</span
           >
         </span>
       </p>

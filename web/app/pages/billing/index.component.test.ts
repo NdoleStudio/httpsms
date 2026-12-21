@@ -353,7 +353,7 @@ function click(button: RenderNode | undefined) {
 async function choose(
   root: RenderNode,
   control: string,
-  value: number | string,
+  value: number | boolean,
 ) {
   const inputs = find(root, (el) => el.type === control)
   assert.equal(inputs.length, 1)
@@ -395,25 +395,18 @@ void test('one picker sends each recurring plan, never a stale yearly choice, an
     [200000, null, '200k-monthly', '$350/month'],
   ] as const) {
     await choose(root, 'VSelect', allowance)
-    if (period) await choose(root, 'VBtnToggle', period)
-    else {
+    if (period) await choose(root, 'VSwitch', period === 'yearly')
+    const toggle = find(root, (el) => el.type === 'VSwitch')[0]
+    assert.equal(toggle?.props.modelValue, period === 'yearly')
+    assert.equal(toggle?.props.disabled, period === null)
+    if (period) {
+      assert.match(text(root), /2 months free/)
+    } else {
       assert.match(text(root), /Monthly only/)
-      assert.equal(buttons(root, 'Yearly')[0]?.props.disabled, true)
-      assert.equal(
-        find(root, (el) => el.type === 'VBtnToggle')[0]?.props.modelValue,
-        'monthly',
-      )
+      assert.doesNotMatch(text(root), /2 months free/)
     }
     assert.deepEqual(text(root).match(/\$\d+\/\w+/g), [price])
     assert.ok(text(root).includes(`${allowance / 1000}k plan`))
-    assert.equal(
-      buttons(root, 'Monthly')[0]?.props['aria-pressed'],
-      period !== 'yearly',
-    )
-    assert.equal(
-      buttons(root, 'Yearly')[0]?.props['aria-pressed'],
-      period === 'yearly',
-    )
     await click(buttons(root, 'Continue to Stripe')[0])
     await setImmediate()
     assert.equal(checkoutCalls.at(-1), id)
@@ -432,7 +425,7 @@ void test('cancel return leaves checkout available; Upgrade and Continue share a
   })
   await setImmediate()
   assert.equal(buttons(root, 'Continue to Stripe').length, 1)
-  await choose(root, 'VBtnToggle', 'yearly')
+  await choose(root, 'VSwitch', true)
   await choose(root, 'VSelect', 50000)
   void click(buttons(root, 'Upgrade Plan')[0])
   void click(buttons(root, 'Continue to Stripe')[0])
