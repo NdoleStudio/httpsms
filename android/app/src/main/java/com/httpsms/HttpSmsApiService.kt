@@ -19,6 +19,12 @@ import java.util.logging.Level
 import java.util.logging.Logger.getLogger
 
 
+enum class ReceiveResult {
+    SUCCESS,
+    CLIENT_ERROR,
+    RETRYABLE_ERROR
+}
+
 class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
     private val apiKeyHeader = "x-api-key"
     private val clientVersionHeader = "X-Client-Version"
@@ -35,6 +41,14 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
                 Settings.getApiKeyOrDefault(context),
                 Settings.getServerUrlOrDefault(context)
             )
+        }
+
+        fun classifyReceiveStatusCode(statusCode: Int): ReceiveResult {
+            return when (statusCode) {
+                in 200..299 -> ReceiveResult.SUCCESS
+                in 400..499 -> ReceiveResult.CLIENT_ERROR
+                else -> ReceiveResult.RETRYABLE_ERROR
+            }
         }
     }
 
@@ -75,6 +89,10 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
     }
 
     fun receive(requestPayload: ReceivedMessageRequest): Boolean {
+        return receiveWithResult(requestPayload) != ReceiveResult.RETRYABLE_ERROR
+    }
+
+    fun receiveWithResult(requestPayload: ReceivedMessageRequest): ReceiveResult {
         val body = com.beust.klaxon.Klaxon().toJsonString(requestPayload)
 
         val request: Request = Request.Builder()
@@ -88,18 +106,19 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
             client.newCall(request).execute()
         } catch (e: Exception) {
             Timber.e(e, "Exception while sending received message request")
-            return false
+            return ReceiveResult.RETRYABLE_ERROR
         }
 
-        if (!response.isSuccessful) {
-            Timber.e("error response [${response.body?.string()}] with code [${response.code}] while receiving message")
+        val result = classifyReceiveStatusCode(response.code)
+        if (result != ReceiveResult.SUCCESS) {
+            Timber.e("error response [${response.body.string()}] with code [${response.code}] while receiving message")
             response.close()
-            return response.code in 400..499
+            return result
         }
 
         response.close()
         Timber.i("received message stored successfully")
-        return true
+        return ReceiveResult.SUCCESS
     }
 
     fun sendMissedCallEvent(sim: String, from: String, to: String, timestamp: String): Boolean {

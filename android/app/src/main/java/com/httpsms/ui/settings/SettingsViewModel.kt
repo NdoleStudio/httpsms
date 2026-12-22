@@ -3,6 +3,7 @@ package com.httpsms.ui.settings
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import com.httpsms.Constants
+import com.httpsms.ReceivedReceiver
 import com.httpsms.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -109,6 +110,8 @@ class SettingsViewModel : ViewModel() {
         Settings.setFcmTokenLastUpdateTimestampAsync(context, 0)
         Settings.setIncomingCallEventsEnabled(context, Constants.SIM1, false)
         Settings.setIncomingCallEventsEnabled(context, Constants.SIM2, false)
+        Settings.clearPendingMmsRecords(context)
+        ReceivedReceiver.cancelPendingMmsWork(context)
         onLogoutComplete()
     }
 }

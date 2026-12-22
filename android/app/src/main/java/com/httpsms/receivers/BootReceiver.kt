@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.httpsms.Constants
+import com.httpsms.ReceivedReceiver
 import com.httpsms.Settings
 import com.httpsms.services.StickyNotificationService
 import timber.log.Timber
@@ -13,6 +14,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
            startStickyNotification(context)
+           ReceivedReceiver.schedulePendingMmsSyncIfNeeded(context, checkImmediately = true)
         } else {
             Timber.e("invalid intent [${intent.action}]")
         }
