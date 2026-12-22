@@ -138,7 +138,7 @@ func (s *stripeSubscriptions) applySubscription(ctx context.Context, user *entit
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot determine Stripe subscription item")
 	}
-	paid, err := s.confirmedItem(ctx, sub, item, b, user.SubscriptionName)
+	paid, err := s.confirmedItem(ctx, sub, item, b)
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot determine paid Stripe plan")
 	}
@@ -201,7 +201,7 @@ func (s *stripeSubscriptions) planFor(price string, b *entities.StripeBilling) e
 	return ""
 }
 
-func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Subscription, item *stripe.SubscriptionItem, b *entities.StripeBilling, current entities.SubscriptionName) (paidSubscriptionItem, error) {
+func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Subscription, item *stripe.SubscriptionItem, b *entities.StripeBilling) (paidSubscriptionItem, error) {
 	migrated := paidSubscriptionItem{price: b.MigratedPriceID, end: b.MigratedPeriodEnd}
 	switch sub.Status {
 	case "incomplete":
@@ -217,9 +217,7 @@ func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Sub
 		if sub.LatestInvoice == nil {
 			return migrated, nil
 		}
-		// An unseen zero-value proration needs paid history, not the requested price.
-		preferred := b.ConfirmedPrice(sub.LatestInvoice.ID, "")
-		paid, err := s.ledger.paidItem(ctx, sub.LatestInvoice, preferred)
+		paid, err := s.ledger.paidItem(ctx, sub.LatestInvoice)
 		if err != nil {
 			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read latest subscription invoice")
 		}
@@ -233,11 +231,7 @@ func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Sub
 		return paidSubscriptionItem{}, stacktrace.NewErrorf("unsupported Stripe subscription status [%s]", sub.Status)
 	}
 	// An active subscription can have an unpaid proration as its latest invoice.
-	knownPrice := s.prices.price(current)
-	if b.Migrated() && b.PaidPriceID != "" {
-		knownPrice = b.PaidPriceID
-	}
-	paid, err := s.ledger.lastPaidItem(ctx, b, knownPrice)
+	paid, err := s.ledger.lastPaidItem(ctx, b)
 	if err == nil && paid.price == "" {
 		// The last payment was made through Lemon Squeezy.
 		return migrated, nil
@@ -264,7 +258,7 @@ func (s *stripeSubscriptions) grantSubscription(user *entities.User, b *entities
 	} else if b.BillingAnchorDay == 0 && paid.price == item.Price.ID {
 		b.BillingAnchorDay = stripeAnchorDay(sub, b.BillingAnchorDay)
 	}
-	b.PaidInvoiceID, b.PaidPriceID = paid.invoiceID, paid.price
+	b.PaidInvoiceID = paid.invoiceID
 	end := time.Unix(paid.end, 0).UTC()
 	user.SubscriptionName = plan
 	user.SubscriptionID = &sub.ID

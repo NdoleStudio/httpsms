@@ -3,6 +3,7 @@ package services
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +73,7 @@ func TestStripeMigrationKeepsAccess(t *testing.T) {
 		{"trial until the next renewal", "trialing", "null", 2000000000},
 		{"renewal invoice waiting for payment", "active", migratedInvoice("in_1", "open", "price_migrated"), 1990000000},
 		{"renewal payment failed", "past_due", migratedInvoice("in_1", "open", "price_migrated"), 1990000000},
+		{"opening invoice with nothing to pay", "active", strings.Replace(migratedInvoice("in_1", "paid", "price_migrated"), "1000", "0", 1), 2000000000},
 		{"first renewal already paid", "active", migratedInvoice("in_1", "paid", "price_migrated"), 2000000000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -231,15 +233,6 @@ func TestStripeMigrationUnrelatedSubscription(t *testing.T) {
 	require.NoError(t, f.migrate(t, "158"))
 	require.Error(t, f.migrate(t, "999"), "a linked customer does not prove this subscription was handled")
 	f.requirePaid(t, entities.SubscriptionNameProMonthly, 2000000000)
-}
-
-func TestStripeMigrationDiscountedFirstChange(t *testing.T) {
-	f := newStripeMigrationFixture(t)
-	require.NoError(t, f.migrate(t, "158"))
-	f.price, f.latestInvoice = "price_3", discountedChange("in_1", "price_migrated", "price_3")
-	f.paidInvoices = []string{f.latestInvoice}
-	require.NoError(t, f.event(t, "evt_change", "customer.subscription.updated", "cus_1", false))
-	f.requirePaid(t, entities.SubscriptionNameUltraMonthly, 2000000000)
 }
 
 func TestStripeMigrationReplacesFormerCustomer(t *testing.T) {

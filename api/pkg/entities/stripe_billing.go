@@ -12,7 +12,6 @@ type StripeBilling struct {
 	SessionID              string
 	SubscriptionID         string
 	PaidInvoiceID          string
-	PaidPriceID            string
 	BillingAnchorDay       int
 	BillingAnchorInvoiceID string
 	Pending                bool
@@ -26,15 +25,6 @@ type StripeBilling struct {
 
 func (b *StripeBilling) Migrated() bool {
 	return b.LemonSubscriptionID != ""
-}
-
-// An unchanged invoice cannot establish a different tier just because the
-// subscription's requested price changed after payment.
-func (b *StripeBilling) ConfirmedPrice(invoiceID, fallback string) string {
-	if invoiceID != "" && invoiceID == b.PaidInvoiceID && b.PaidPriceID != "" {
-		return b.PaidPriceID
-	}
-	return fallback
 }
 
 func (b *StripeBilling) ReleaseAttempt() {

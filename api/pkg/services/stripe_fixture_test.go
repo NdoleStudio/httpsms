@@ -51,8 +51,7 @@ type stripeFixture struct {
 	rejectedParam                                                       string
 	earlierOpen                                                         bool
 	finalizingDraft                                                     bool
-	paginated, discountedHistory, extraItem                             bool
-	discountedSubtotal                                                  int
+	paginated, extraItem                                                bool
 	anchor                                                              int64
 	checkoutLines                                                       string
 	checkoutReference                                                   string
@@ -62,7 +61,6 @@ type stripeFixture struct {
 	paidInvoices                                                        []string
 	paidStart, paidEnd                                                  int64
 	prorationStart                                                      int64
-	discountedInvoiceID                                                 string
 	latestInvoice                                                       string
 	checkouts, expirations, customers                                   int
 	keys                                                                []string
@@ -302,10 +300,6 @@ func (f *stripeFixture) getSubscription(t *testing.T, w http.ResponseWriter, r *
 			"latest_invoice":%s}`, f.subscription, f.anchor, f.price, f.latestInvoice)
 		return
 	}
-	if f.discountedInvoiceID != "" {
-		f.writeDiscountedChange(w)
-		return
-	}
 	extra := ""
 	if f.extraItem {
 		extra = `,{"quantity":2,"price":{"id":"price_other"}}`
@@ -315,16 +309,6 @@ func (f *stripeFixture) getSubscription(t *testing.T, w http.ResponseWriter, r *
 			"latest_invoice":{"id":"in_1","livemode":%t,"customer":"cus_1","status":%q,"auto_advance":%t,"parent":{"subscription_details":{"subscription":"sub_1"}},
 			"lines":{"has_more":%t,"data":[{"id":"il_first","livemode":%t,"pricing":{"price_details":{"price":%q}},"quantity":1,"amount":1000}]}}}`,
 		f.live, f.owner, f.subscription, f.cancel, f.cancelAt, f.anchor, f.price, f.live, extra, f.live, f.invoice, f.autoAdvance, f.paginated, f.live, f.invoicePrice)
-}
-
-func (f *stripeFixture) writeDiscountedChange(w http.ResponseWriter) {
-	_, _ = fmt.Fprintf(w, `{"id":"sub_1","customer":"cus_1","metadata":{"user_id":"owner"},"status":"active",
-		"items":{"data":[{"quantity":1,"price":{"id":%q},"current_period_end":2000000000}]},
-		"latest_invoice":{"id":%q,"customer":"cus_1","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},
-		"lines":{"data":[
-			{"amount":0,"subtotal":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}},
-			{"amount":0,"subtotal":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_1"}}}
-		]}}}`, f.price, f.discountedInvoiceID)
 }
 
 func (f *stripeFixture) listInvoiceLines(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -380,12 +364,6 @@ func (f *stripeFixture) writePaidInvoices(w http.ResponseWriter) {
 		_, _ = fmt.Fprintf(w, `{"object":"list","data":[%s]}`, strings.Join(f.paidInvoices, ","))
 	case f.paidStart > 0:
 		f.writePaidPeriod(w)
-	case f.discountedHistory:
-		_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"id":"in_past0","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
-				{"amount":0,"quantity":1,"pricing":{"price_details":{"price":"price_1"}}},
-				{"amount":0,"subtotal":%d,"quantity":1,"pricing":{"price_details":{"price":"price_3"}}}
-			]}},{"id":"in_original","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},
-			"lines":{"data":[{"amount":1000,"quantity":1,"pricing":{"price_details":{"price":"price_1"}}}]}}]}`, f.discountedSubtotal)
 	case f.paginated && f.subscription == "past_due":
 		_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"in_past0","status":"paid","customer":"cus_1","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"has_more":true,"data":[{"id":"il_first","quantity":1,"amount":-100}]}}]}`)
 	default:
