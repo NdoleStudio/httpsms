@@ -238,6 +238,11 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client, err := s.resolver.Resolve(r.Context(), clientID)
+	if errors.Is(err, errMetadataFetchLimited) {
+		w.Header().Set("Retry-After", "1")
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "client metadata fetch capacity reached")
+		return
+	}
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "client_id could not be resolved")
 		return

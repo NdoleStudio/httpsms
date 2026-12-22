@@ -313,6 +313,14 @@ func TestAuthorizationBudgetIsSharedAndRequestsAreSizeBounded(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, throttled.Code)
 	require.NotEmpty(t, throttled.Header().Get("Retry-After"))
 	require.NotContains(t, throttled.Body.String(), "transaction_id")
+	// Multiple clients at capacity must not consume an unrelated client's quota.
+	for _, id := range []string{"client-b", "client-c", "client-d", "client-e"} {
+		for range 120 {
+			wait, err := store.AdmitAuthorization(t.Context(), id)
+			require.NoError(t, err)
+			require.Zero(t, wait)
+		}
+	}
 	registerTestClient(t, store, "another-client", []string{testRedirect})
 	other := httptest.NewRecorder()
 	two.HandleAuthorize(other, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(url.Values{"client_id": {"another-client"}}), nil))

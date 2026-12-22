@@ -15,12 +15,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // Sentinel errors returned by ClientResolver.Resolve and the DCR
 // registration handler. Callers should use errors.Is against these rather
 // than matching error strings.
 var (
+	errMetadataFetchLimited = errors.New("oauth: client metadata fetch budget exhausted")
+
 	// ErrUnsafeClientMetadataURL is returned when a client_id's scheme,
 	// host, or resolved address is not a safe target for a server-side
 	// fetch (non-HTTPS, or a private/loopback/link-local/otherwise
@@ -98,8 +102,9 @@ var supportedGrantTypes = map[string]bool{
 // clientID is an HTTPS URL, or by looking up a Dynamic Client Registration
 // (DCR) record in store otherwise.
 type ClientResolver struct {
-	httpClient *http.Client
-	store      Store
+	httpClient  *http.Client
+	store       Store
+	fetchBudget *rate.Limiter
 
 	// lookupIP resolves host to its IP addresses for the SSRF safety
 	// check. It defaults to a wrapper around net.DefaultResolver and is
@@ -149,6 +154,7 @@ func NewClientResolver(httpClient *http.Client, store Store) *ClientResolver {
 	return &ClientResolver{
 		httpClient:      &safeClient,
 		store:           store,
+		fetchBudget:     rate.NewLimiter(2, 10),
 		lookupIP:        defaultLookupIP,
 		canPinTransport: canPin,
 		cache:           make(map[string]cachedClient),
@@ -250,6 +256,11 @@ func (r *ClientResolver) resolveCIMD(ctx context.Context, clientID string, parse
 
 	if client, ok := r.cached(clientID); ok {
 		return client, nil
+	}
+	// Limit outbound work before DNS. Cached clients and Redis registrations
+	// never compete for this instance's network budget.
+	if !r.fetchBudget.Allow() {
+		return Client{}, errMetadataFetchLimited
 	}
 	timeout := cimdFetchTimeout
 	if r.httpClient.Timeout > 0 && r.httpClient.Timeout < timeout {

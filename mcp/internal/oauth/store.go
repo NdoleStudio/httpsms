@@ -205,13 +205,7 @@ return 0
 `)
 
 func (s *RedisStore) AdmitAuthorization(ctx context.Context, clientID string) (time.Duration, error) {
-	const prefix = "httpsms:mcp:oauth:authorize:ratelimit"
-	retryAfter, err := s.admit(ctx, hashedKey(prefix+":", clientID), time.Minute, 120)
-	if err != nil || retryAfter > 0 {
-		return retryAfter, err
-	}
-	// Bound total transaction storage even when many clients register.
-	return s.admit(ctx, prefix, time.Minute, 600)
+	return s.admit(ctx, hashedKey("httpsms:mcp:oauth:authorize:ratelimit:", clientID), time.Minute, 120)
 }
 
 func (s *RedisStore) AdmitRefresh(ctx context.Context, userID string) (time.Duration, error) {

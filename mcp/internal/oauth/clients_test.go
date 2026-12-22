@@ -114,6 +114,25 @@ func TestClientResolverRejectsPrivateDNSResult(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnsafeClientMetadataURL)
 }
 
+func TestMetadataBudgetAppliesBeforeDNSButNotToKnownClients(t *testing.T) {
+	store := newClientsTestStore(t)
+	registerTestClient(t, store, testClientID, []string{testRedirect})
+	resolver := NewClientResolver(http.DefaultClient, store)
+	resolver.cacheClient(testMetadataClientID, cacheTestClient(testMetadataClientID))
+	resolver.fetchBudget.SetBurst(0)
+	resolver.lookupIP = func(context.Context, string) ([]net.IP, error) {
+		t.Fatal("throttled request reached DNS")
+		return nil, nil
+	}
+	_, err := resolver.Resolve(t.Context(), "https://other.example/metadata")
+	require.ErrorIs(t, err, errMetadataFetchLimited)
+	for _, id := range []string{testClientID, testMetadataClientID} {
+		client, err := resolver.Resolve(t.Context(), id)
+		require.NoError(t, err)
+		require.Equal(t, id, client.ID)
+	}
+}
+
 func TestClientResolverDeadlineIncludesDNS(t *testing.T) {
 	resolver := NewClientResolver(&http.Client{Timeout: time.Second}, nil)
 	resolver.lookupIP = func(ctx context.Context, _ string) ([]net.IP, error) {
