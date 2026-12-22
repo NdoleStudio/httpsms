@@ -1234,6 +1234,8 @@ func (container *Container) StripeService() *services.StripeService {
 		}
 		service, err := services.NewStripeService(container.Logger(), container.Tracer(), repo, config)
 		if err != nil {
+			// Keep the configuration error visible in Cloud Run even if Axiom is unreachable.
+			log.Printf("invalid Stripe configuration: %v", stacktrace.RootCause(err))
 			container.logger.Fatal(stacktrace.Propagatef(err, "invalid Stripe configuration"))
 		}
 		container.stripeService = service
@@ -2197,6 +2199,16 @@ func logDriver(skipFrameCount int) *zerodriver.Logger {
 	return axiomLogger(skipFrameCount)
 }
 
+// zerolog calls io.Closer before fatal exit. Axiom's Close has no return value.
+type axiomLogWriter struct {
+	*axiomzerolog.Writer
+}
+
+func (w axiomLogWriter) Close() error {
+	w.Writer.Close()
+	return nil
+}
+
 func axiomLogger(skipFrameCount int) *zerodriver.Logger {
 	axiomWriter, err := axiomzerolog.New(
 		axiomzerolog.SetLevels([]zerolog.Level{zerolog.TraceLevel, zerolog.DebugLevel, zerolog.InfoLevel, zerolog.WarnLevel, zerolog.ErrorLevel, zerolog.PanicLevel, zerolog.FatalLevel, zerolog.NoLevel}),
@@ -2206,7 +2218,9 @@ func axiomLogger(skipFrameCount int) *zerodriver.Logger {
 		log.Fatal(stacktrace.Propagatef(err, "cannot create axiom zerolog writer"))
 	}
 
-	zl := zerolog.New(axiomWriter).With().Timestamp().CallerWithSkipFrameCount(skipFrameCount).Logger()
+	// Serialize shutdown with writes so no goroutine sends to a closing batch.
+	writer := zerolog.SyncWriter(axiomLogWriter{axiomWriter})
+	zl := zerolog.New(writer).With().Timestamp().CallerWithSkipFrameCount(skipFrameCount).Logger()
 	return &zerodriver.Logger{Logger: &zl}
 }
 

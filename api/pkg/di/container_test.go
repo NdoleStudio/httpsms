@@ -2,6 +2,7 @@ package di
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,9 +14,51 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/middlewares"
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/gofiber/fiber/v3"
+	"github.com/klauspost/compress/zstd"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAxiomFatalFlushesBeforeExit(t *testing.T) {
+	type record struct {
+		Level   string `json:"level"`
+		Message string `json:"message"`
+	}
+	delivered := make(chan record, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reader, err := zstd.NewReader(r.Body)
+		if !assert.NoError(t, err) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer reader.Close()
+		var event record
+		if assert.NoError(t, json.NewDecoder(reader).Decode(&event)) {
+			delivered <- event
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("AXIOM_URL", server.URL)
+	t.Setenv("AXIOM_TOKEN", "xaat-test")
+	t.Setenv("AXIOM_DATASET_EVENTS", "test")
+	originalExit := zerolog.FatalExitFunc
+	t.Cleanup(func() { zerolog.FatalExitFunc = originalExit })
+	exited := false
+	zerolog.FatalExitFunc = func() {
+		exited = true
+		select {
+		case event := <-delivered:
+			assert.Equal(t, record{Level: "fatal", Message: "startup failed"}, event)
+		default:
+			t.Error("process exited before Axiom received the fatal event")
+		}
+	}
+	axiomLogger(0).Fatal().Msg("startup failed")
+	require.True(t, exited)
+}
 
 func TestStripeMode(t *testing.T) {
 	t.Setenv("STRIPE_SANDBOX", "true")

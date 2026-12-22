@@ -19,16 +19,18 @@ import (
 
 func TestStripeConfiguration(t *testing.T) {
 	for name, invalidate := range map[string]func(*StripeConfig){
-		"production":        func(c *StripeConfig) { c.Environment = "production" },
-		"unknown mode":      func(c *StripeConfig) { c.Mode = "typo" },
-		"live key":          func(c *StripeConfig) { c.SecretKey = "sk_live_invalid" },
-		"no webhook secret": func(c *StripeConfig) { c.WebhookSecret = "" },
-		"remote host":       func(c *StripeConfig) { c.WebURL = "https://localhost.example.org" },
-		"path in origin":    func(c *StripeConfig) { c.WebURL = "http://localhost:3000/path" },
-		"empty catalog":     func(c *StripeConfig) { c.PriceIDs = "{}" },
-		"duplicate plan":    func(c *StripeConfig) { c.PriceIDs = `{"5k-monthly":"price_extra",` + stripePrices[1:] },
-		"duplicate price":   func(c *StripeConfig) { c.PriceIDs = strings.Replace(stripePrices, "price_1", "price_2", 1) },
-		"lifetime plan":     func(c *StripeConfig) { c.PriceIDs = strings.Replace(stripePrices, "5k-yearly", "pro-lifetime", 1) },
+		"production":          func(c *StripeConfig) { c.Environment = "production" },
+		"unknown mode":        func(c *StripeConfig) { c.Mode = "typo" },
+		"live key":            func(c *StripeConfig) { c.SecretKey = "sk_live_invalid" },
+		"restricted live key": func(c *StripeConfig) { c.SecretKey = "rk_live_fixture" },
+		"publishable key":     func(c *StripeConfig) { c.SecretKey = "pk_test_fixture" },
+		"no webhook secret":   func(c *StripeConfig) { c.WebhookSecret = "" },
+		"remote host":         func(c *StripeConfig) { c.WebURL = "https://localhost.example.org" },
+		"path in origin":      func(c *StripeConfig) { c.WebURL = "http://localhost:3000/path" },
+		"empty catalog":       func(c *StripeConfig) { c.PriceIDs = "{}" },
+		"duplicate plan":      func(c *StripeConfig) { c.PriceIDs = `{"5k-monthly":"price_extra",` + stripePrices[1:] },
+		"duplicate price":     func(c *StripeConfig) { c.PriceIDs = strings.Replace(stripePrices, "price_1", "price_2", 1) },
+		"lifetime plan":       func(c *StripeConfig) { c.PriceIDs = strings.Replace(stripePrices, "5k-yearly", "pro-lifetime", 1) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := stripeTestConfig()
@@ -53,14 +55,44 @@ func liveStripeTestConfig() StripeConfig {
 	return config
 }
 
+func TestStripeRestrictedKeys(t *testing.T) {
+	for _, tc := range []struct {
+		config StripeConfig
+		key    string
+	}{
+		{stripeTestConfig(), "rk_test_fixture"},
+		{liveStripeTestConfig(), "rk_live_fixture"},
+	} {
+		t.Run(tc.config.Mode, func(t *testing.T) {
+			config := tc.config
+			config.SecretKey = tc.key
+			f := newStripeFixtureWithConfig(t, config)
+			f.checkout5KMonthly(t)
+		})
+	}
+}
+
+func TestStripeLiveStartupDiagnostics(t *testing.T) {
+	config := liveStripeTestConfig()
+	config.SecretKey = "rk_live_fixture"
+	config.WebURL = "http://httpsms.com"
+	_, err := NewStripeService(&testLogger{}, nil, nil, config)
+	require.ErrorContains(t, err, "STRIPE_WEB_URL")
+	require.NotContains(t, err.Error(), config.SecretKey)
+	require.NotContains(t, err.Error(), config.WebhookSecret)
+}
+
 func TestStripeLiveConfiguration(t *testing.T) {
 	for name, invalidate := range map[string]func(*StripeConfig){
-		"local":       func(c *StripeConfig) { c.Environment = "local" },
-		"missing env": func(c *StripeConfig) { c.Environment = "" },
-		"test key":    func(c *StripeConfig) { c.SecretKey = "sk_test_fixture" },
-		"loopback":    func(c *StripeConfig) { c.WebURL = "http://localhost:3000" },
-		"HTTP":        func(c *StripeConfig) { c.WebURL = "http://httpsms.com" },
-		"wrong host":  func(c *StripeConfig) { c.WebURL = "https://httpsms.com.example.org" },
+		"local":                func(c *StripeConfig) { c.Environment = "local" },
+		"missing env":          func(c *StripeConfig) { c.Environment = "" },
+		"test key":             func(c *StripeConfig) { c.SecretKey = "sk_test_fixture" },
+		"restricted test key":  func(c *StripeConfig) { c.SecretKey = "rk_test_fixture" },
+		"publishable key":      func(c *StripeConfig) { c.SecretKey = "pk_live_fixture" },
+		"empty restricted key": func(c *StripeConfig) { c.SecretKey = "rk_live_" },
+		"loopback":             func(c *StripeConfig) { c.WebURL = "http://localhost:3000" },
+		"HTTP":                 func(c *StripeConfig) { c.WebURL = "http://httpsms.com" },
+		"wrong host":           func(c *StripeConfig) { c.WebURL = "https://httpsms.com.example.org" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := liveStripeTestConfig()

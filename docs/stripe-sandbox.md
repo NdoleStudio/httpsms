@@ -53,13 +53,13 @@ In the existing ignored `api\.env`, replace each placeholder value with its comp
 ENV=local
 APP_PORT=8000
 STRIPE_MODE=sandbox
-STRIPE_SECRET_KEY=sk_test_<migration-sandbox-secret>
+STRIPE_SECRET_KEY=rk_test_<migration-sandbox-secret>
 STRIPE_WEBHOOK_SECRET=whsec_<active-forwarder-secret>
 STRIPE_WEB_URL=http://localhost:3000
 STRIPE_PRICE_IDS='{"5k-monthly":"price_<5k-month>","5k-yearly":"price_<5k-year>","10k-monthly":"price_<10k-month>","10k-yearly":"price_<10k-year>","20k-monthly":"price_<20k-month>","20k-yearly":"price_<20k-year>","50k-monthly":"price_<50k-month>","100k-monthly":"price_<100k-month>","200k-monthly":"price_<200k-month>"}'
 ```
 
-Set `API_BASE_URL=http://localhost:8000` in `web\.env`. Run `go run .` from `api` and `pnpm dev` from `web` in separate terminals. Restart the API after configuration or signing-secret changes. `STRIPE_WEB_URL` is a loopback **origin**, not a path. No client-side Stripe flag is needed.
+Use a sandbox restricted (`rk_test_...`) or standard secret (`sk_test_...`) key. Set `API_BASE_URL=http://localhost:8000` in `web\.env`. Run `go run .` from `api` and `pnpm dev` from `web` in separate terminals. Restart the API after configuration or signing-secret changes. `STRIPE_WEB_URL` is a loopback **origin**, not a path. No client-side Stripe flag is needed.
 
 Open `http://localhost:3000/billing` as a fresh free user. The authenticated `GET /stripe/status` should return `data` with `enabled: true`, `checkout: true`, `portal: false`, `pending: false`. Portal and checkout eligibility are independent: a former subscriber can download invoices and buy another plan after settlement, while an unpaid subscriber can access the portal but cannot start a second subscription. If the picker is absent, check the sandbox, server configuration and account eligibility before proceeding. Do not follow a legacy checkout link.
 
@@ -110,11 +110,11 @@ Deploy the API and web app with Stripe disabled before enabling live purchases. 
    | --- | --- |
    | `ENV` | `production` |
    | `STRIPE_MODE` | `live` |
-   | `STRIPE_SECRET_KEY` | Live account secret key (`sk_live_...`) |
+   | `STRIPE_SECRET_KEY` | Live restricted (`rk_live_...`) or standard secret (`sk_live_...`) key |
    | `STRIPE_WEBHOOK_SECRET` | Live destination signing secret (`whsec_...`) |
    | `STRIPE_WEB_URL` | `https://httpsms.com` |
    | `STRIPE_PRICE_IDS` | Same one-line JSON map as above, replacing every value with a **live** price ID. In Cloud Run, omit the surrounding shell quotes. |
 
-4. Verify `/stripe/status` for an eligible free account, then monitor the first real purchase, signed webhook delivery, paid allowance and portal access. Keep existing Lemon Squeezy credentials, webhooks and subscriptions active. Retire old links for **new** purchases only. Migrate existing subscriptions separately after customer and subscription IDs are mapped.
+4. For a [restricted key](https://docs.stripe.com/keys), grant customer, Checkout Session and billing portal session writes, and subscription and invoice reads (including invoice lines). Startup checks key type and mode, not Stripe permissions. Verify `/stripe/status` for an eligible free account, then monitor the first real purchase, signed webhook delivery, paid allowance and portal access. Keep existing Lemon Squeezy credentials, webhooks and subscriptions active. Retire old links for **new** purchases only. Migrate existing subscriptions separately after customer and subscription IDs are mapped.
 
 `STRIPE_MODE=disabled` also disables the Stripe webhook and portal. Do not use it as a checkout-only pause for existing Stripe customers. If rollback is necessary, reconcile in-flight purchases and replay missed events after restoring the same live configuration.
