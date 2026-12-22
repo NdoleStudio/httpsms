@@ -35,7 +35,7 @@ swag init --requiredByDefault --parseDependency --parseInternal
 
 `.github/workflows/ci.yaml` builds the API once, runs the integration tests against that image, and deploys the same image to Cloud Run on pushes to `main`. It compiles the binary on the runner with a Go build cache, then passes it to `api/Dockerfile` in place of the `builder` stage. So:
 
-- Keep `api/Dockerfile` working as a complete build for self-hosters. When its `builder` stage or build flags change, update the `Build API` step to match.
+- Keep `api/Dockerfile` working as a complete build for self-hosters. When its `builder` stage or build flags change, update the `Build API` step to match. `.github/workflows/self-hosted-image.yaml` checks that build on pull requests that change its inputs.
 - Only `main` may save the Go cache or deploy. Keep actions pinned to full commit SHAs, because anything that runs in this workflow on `main` can influence the deployed binary.
 
 ### Web (Nuxt/Vue)

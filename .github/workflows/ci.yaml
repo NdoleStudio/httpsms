@@ -191,18 +191,6 @@ jobs:
         run: |
           docker compose logs --tail 200
 
-  # Self-hosters build api/Dockerfile on its own, so check that it still works without our prebuilt binary.
-  build-self-hosted-image:
-    name: Build Self-Hosted Image
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-26.04
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build API Image
-        run: docker build ./api
-
   deploy-api:
     name: Deploy API
     runs-on: ubuntu-26.04
