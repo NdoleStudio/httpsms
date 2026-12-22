@@ -420,6 +420,44 @@ func TestFirebaseVerifierRateLimitsUnknownKidRefreshes(t *testing.T) {
 	assert.Equal(t, int64(1), requestCount.Load())
 }
 
+func TestFirebaseRefreshSurvivesInitiatorCancellation(t *testing.T) {
+	key := testRSAKeyPair(t)
+	handler := firebaseCertsHandler(map[string]string{"key": selfSignedCertificatePEM(t, key)})
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		handler(w, r)
+	}))
+	defer server.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	verifier := newTestVerifier(t, server.URL, server.Client())
+	raw := signFirebaseToken(t, key, "key", validFirebaseClaims())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := verifier.Verify(ctx, raw)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("certificate fetch did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("cancelled caller kept waiting for the shared fetch")
+	}
+	unblock()
+	_, err := verifier.Verify(t.Context(), raw)
+	require.NoError(t, err)
+}
+
 // TestFirebaseVerifierCollapsesConcurrentRefreshes asserts that a burst of
 // concurrent verifications arriving against a cold cache shares a single
 // outbound fetch instead of issuing one per goroutine.

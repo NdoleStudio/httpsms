@@ -144,35 +144,32 @@ func (cache *mcpJWKSCache) ensureKey(ctx context.Context, kid string) error {
 		cache.mu.Unlock()
 		return nil
 	}
-	if inflight := cache.inflight; inflight != nil {
-		cache.mu.Unlock()
-		select {
-		case <-inflight.done:
-			return inflight.err
-		case <-ctx.Done():
-			return ctx.Err()
+	inflight := cache.inflight
+	if inflight == nil {
+		if !cache.lastAttemptAt.IsZero() && time.Since(cache.lastAttemptAt) < cache.minRefreshInterval {
+			cache.mu.Unlock()
+			return errMCPJWKSRefreshThrottled
 		}
+		inflight = &mcpJWKSRefresh{done: make(chan struct{})}
+		cache.inflight = inflight
+		cache.lastAttemptAt = time.Now()
+		// The HTTP client bounds this shared fetch, not the first caller's lifetime.
+		go func() {
+			inflight.err = cache.refresh(context.WithoutCancel(ctx))
+			cache.mu.Lock()
+			cache.inflight = nil
+			close(inflight.done)
+			cache.mu.Unlock()
+		}()
 	}
-
-	if !cache.lastAttemptAt.IsZero() && time.Since(cache.lastAttemptAt) < cache.minRefreshInterval {
-		cache.mu.Unlock()
-		return errMCPJWKSRefreshThrottled
-	}
-
-	inflight := &mcpJWKSRefresh{done: make(chan struct{})}
-	cache.inflight = inflight
-	cache.lastAttemptAt = time.Now()
 	cache.mu.Unlock()
 
-	err := cache.refresh(ctx)
-	inflight.err = err
-
-	cache.mu.Lock()
-	cache.inflight = nil
-	cache.mu.Unlock()
-	close(inflight.done)
-
-	return err
+	select {
+	case <-inflight.done:
+		return inflight.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // refresh fetches and replaces the cached JWKS key set.

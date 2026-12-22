@@ -115,6 +115,44 @@ func TestMCPTokenVerifierVerifyRequest_BoundsRefreshesAcrossManyUnknownKids(t *t
 	assert.Equal(t, int64(1), requestCount.Load(), "unknown kids must cause at most one JWKS fetch per refresh interval")
 }
 
+func TestMCPJWKSRefreshSurvivesInitiatorCancellation(t *testing.T) {
+	_, publicKey := testRSAKey(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	handler := testJWKSHandler(t, "key", publicKey)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		handler(w, r)
+	}))
+	defer server.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	cache := newMCPJWKSCache(server.URL, server.Client(), time.Hour, time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := cache.key(ctx, "key")
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("JWKS fetch did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("cancelled caller kept waiting for the shared fetch")
+	}
+	unblock()
+	got, err := cache.key(t.Context(), "key")
+	require.NoError(t, err)
+	require.True(t, publicKey.Equal(got))
+}
+
 // TestMCPJWKSCacheCollapsesConcurrentRefreshes proves that callers arriving while a refresh is
 // already in flight share it instead of each starting their own fetch. Throttling is disabled
 // here so the single fetch is attributable to collapsing alone.
