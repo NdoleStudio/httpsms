@@ -68,9 +68,7 @@ func (s stripeCustomers) owns(customer *stripe.Customer, userID entities.UserID)
 		customer.Livemode == s.live && customer.Metadata["user_id"] == userID.String()
 }
 
-// claim records the owner of a migrated customer in Stripe, so the account can
-// still be verified and deleted after its subscription ends.
-func (s stripeCustomers) claim(ctx context.Context, b *entities.StripeBilling) error {
+func (s stripeCustomers) verifyMigrated(ctx context.Context, b *entities.StripeBilling) error {
 	customer, err := s.client.V1Customers.Retrieve(ctx, b.CustomerID, nil)
 	if err != nil {
 		return stripeFailure(err, "retrieve migrated Stripe customer")
@@ -81,12 +79,18 @@ func (s stripeCustomers) claim(ctx context.Context, b *entities.StripeBilling) e
 	if owner := customer.Metadata["user_id"]; owner != "" && owner != b.UserID.String() {
 		return stacktrace.NewErrorf("migrated Stripe customer [%s] already belongs to user [%s]", b.CustomerID, owner)
 	}
-	attemptID := b.AttemptID
-	if attemptID == "" {
-		attemptID = "migrated:" + b.CustomerID
+	return nil
+}
+
+// claim records the owner of a migrated customer in Stripe, so the account can
+// still be verified and deleted after its subscription ends. Save the link
+// first: only the database stops two accounts claiming the same customer.
+func (s stripeCustomers) claim(ctx context.Context, b *entities.StripeBilling) error {
+	if err := s.verifyMigrated(ctx, b); err != nil {
+		return err
 	}
-	customer, err = s.client.V1Customers.Update(ctx, b.CustomerID, &stripe.CustomerUpdateParams{
-		Metadata: map[string]string{"user_id": b.UserID.String(), "attempt_id": attemptID},
+	customer, err := s.client.V1Customers.Update(ctx, b.CustomerID, &stripe.CustomerUpdateParams{
+		Metadata: map[string]string{"user_id": b.UserID.String(), "attempt_id": "migrated:" + b.CustomerID},
 	})
 	if err != nil {
 		return stripeFailure(err, "claim migrated Stripe customer")
@@ -173,6 +177,21 @@ func (s stripeCustomers) forDeletion(ctx context.Context, b *entities.StripeBill
 		return nil, stacktrace.NewErrorf("cannot verify Stripe customer ownership before deletion")
 	}
 	return customer, nil
+}
+
+// Lemon customers can pay for several httpSMS accounts, and deleting a Stripe
+// customer cancels all of its subscriptions.
+func (s stripeCustomers) checkOtherSubscriptions(ctx context.Context, b *entities.StripeBilling) error {
+	params := &stripe.SubscriptionListParams{Customer: stripe.String(b.CustomerID)}
+	for sub, err := range s.client.V1Subscriptions.List(ctx, params).All(ctx) {
+		if err != nil {
+			return stripeFailure(err, "list Stripe customer subscriptions")
+		}
+		if sub.ID != b.SubscriptionID && !stripeTerminated(sub) {
+			return stacktrace.NewErrorf("Stripe customer [%s] of user [%s] has another subscription [%s]", b.CustomerID, b.UserID, sub.ID)
+		}
+	}
+	return nil
 }
 
 func (s stripeCustomers) delete(ctx context.Context, customerID string) error {

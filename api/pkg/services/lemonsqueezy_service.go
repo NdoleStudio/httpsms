@@ -289,8 +289,7 @@ func (service *LemonsqueezyService) HandleSubscriptionMigratedEvent(ctx context.
 			return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(lookupErr, "cannot look up Stripe customer [%s]", customerID))
 		}
 		if linked != "" {
-			ctxLogger.Warn(stacktrace.NewErrorf("skipping migrated Lemon subscription [%s]; Stripe customer [%s] is already linked to user [%s]", request.Data.ID, customerID, linked))
-			return nil
+			user, err = &entities.User{ID: linked}, nil
 		}
 	}
 	if err != nil {

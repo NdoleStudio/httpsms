@@ -75,22 +75,27 @@ func (s *stripeSubscriptions) reconcile(ctx context.Context, user *entities.User
 }
 
 // adoptMigrated records what the Lemon customer already paid for, then applies
-// the current Stripe state in case it changed before the webhook arrived.
+// the current Stripe state. The caller must reconcile again once this is saved.
 func (s *stripeSubscriptions) adoptMigrated(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
 	sub, err := s.ledger.subscription(ctx, b)
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot verify migrated subscription")
 	}
-	if !stripeTerminated(sub) {
-		item, err := s.singleItem(sub)
-		if err != nil {
-			return stacktrace.Propagatef(err, "cannot identify migrated price")
-		}
-		b.MigratedPriceID, b.MigratedPeriodEnd = item.Price.ID, item.CurrentPeriodEnd
-		if sub.LatestInvoice != nil && sub.LatestInvoice.Status != stripe.InvoiceStatusPaid {
-			// The renewal is unpaid, so Lemon was only paid up to its start.
-			b.MigratedPeriodEnd = item.CurrentPeriodStart
-		}
+	if stripeTerminated(sub) {
+		user.SubscriptionID = &sub.ID // Reconciling ends access after the customer is claimed.
+		return nil
+	}
+	item, err := s.singleItem(sub)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot identify migrated price")
+	}
+	b.MigratedPriceID, b.MigratedPeriodEnd = item.Price.ID, item.CurrentPeriodEnd
+	if plan := s.prices.planForSubscription(item.Price.ID, b.Plan); plan != "" && plan != b.Plan {
+		// The price already changed in Stripe. Only a paid invoice can grant its plan.
+		b.MigratedPriceID = "lemon:" + b.LemonSubscriptionID
+	}
+	if sub.LatestInvoice != nil && sub.LatestInvoice.Status != stripe.InvoiceStatusPaid {
+		b.MigratedPeriodEnd = lemonPaidThrough(user, item.CurrentPeriodStart)
 	}
 	if err := s.applySubscription(ctx, user, b, sub); err != nil {
 		return err
@@ -99,6 +104,16 @@ func (s *stripeSubscriptions) adoptMigrated(ctx context.Context, user *entities.
 		return stacktrace.NewErrorf("migrated Stripe subscription [%s] is not ready in state [%s]", sub.ID, sub.Status)
 	}
 	return nil
+}
+
+func lemonPaidThrough(user *entities.User, fallback int64) int64 {
+	switch {
+	case user.SubscriptionRenewsAt != nil:
+		return user.SubscriptionRenewsAt.Unix()
+	case user.SubscriptionEndsAt != nil:
+		return user.SubscriptionEndsAt.Unix()
+	}
+	return fallback
 }
 
 func (s *stripeSubscriptions) applySubscription(ctx context.Context, user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription) error {

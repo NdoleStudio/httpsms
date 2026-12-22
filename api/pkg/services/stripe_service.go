@@ -328,7 +328,9 @@ func (s *StripeService) linkMigratedSubscription(ctx context.Context, userID ent
 		UserID: userID, CustomerID: customerID, SubscriptionID: subscriptionID, LemonSubscriptionID: lemonID,
 		AttemptID: uuid.NewString(), AttemptAt: time.Now().UTC(),
 	}
-	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+	// The receipt proves this exact pair was linked, even after it ends.
+	receipt := fmt.Sprintf("lemon_migrated:%s:%s", lemonID, subscriptionID)
+	err := s.repo.Update(ctx, userID, receipt, func(user *entities.User, b *entities.StripeBilling) error {
 		if user.SubscriptionID == nil || *user.SubscriptionID != lemonID || user.IsOnFreePlan() {
 			return stacktrace.NewErrorf("Lemon subscription [%s] no longer pays for user [%s]", lemonID, userID)
 		}
@@ -340,12 +342,33 @@ func (s *StripeService) linkMigratedSubscription(ctx context.Context, userID ent
 		}
 		*b = linked // The transaction can be retried.
 		b.Plan = user.SubscriptionName
-		if err := s.subscriptions.adoptMigrated(ctx, user, b); err != nil {
+		if err := s.checkout.customers.verifyMigrated(ctx, b); err != nil {
 			return err
 		}
-		return s.checkout.customers.claim(ctx, b)
+		return s.subscriptions.adoptMigrated(ctx, user, b)
 	})
-	return stacktrace.Propagatef(err, "cannot link migrated Stripe subscription")
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot link migrated Stripe subscription")
+	}
+	return s.finishMigration(ctx, userID, lemonID, customerID)
+}
+
+// finishMigration claims the customer and applies changes made while the link
+// was being saved. Their Stripe events had no owner yet and are not resent.
+func (s *StripeService) finishMigration(ctx context.Context, userID entities.UserID, lemonID, customerID string) error {
+	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+		if b.CustomerID != customerID {
+			return nil
+		}
+		if err := s.checkout.customers.claim(ctx, b); err != nil {
+			return err
+		}
+		if b.LemonSubscriptionID != lemonID || !stripeOwner(user, b) {
+			return nil // It already ended.
+		}
+		return s.subscriptions.reconcile(ctx, user, b)
+	})
+	return stacktrace.Propagatef(err, "cannot finish Stripe subscription migration")
 }
 
 func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) error {
@@ -384,6 +407,10 @@ func (s *StripeService) deleteStripeCustomer(ctx context.Context, user *entities
 	}
 	if err := s.checkBillingDeletion(ctx, user, b); err != nil {
 		return err
+	}
+	if err := s.checkout.customers.checkOtherSubscriptions(ctx, b); err != nil {
+		s.logger.Warn(err)
+		return ErrStripePending
 	}
 	// Deleting the customer ends any remaining paid period permanently, even
 	// if a portal session is still open. Keep the mapping until Stripe confirms.

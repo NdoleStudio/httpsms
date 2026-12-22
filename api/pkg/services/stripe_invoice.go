@@ -180,14 +180,16 @@ func (selection invoiceSelection) resolve(preferred string) paidSubscriptionItem
 // recurring charge so each credit can be matched against its preceding tier.
 func resolvePaidHistory(history []invoiceSelection, b *entities.StripeBilling, knownPrice string) paidSubscriptionItem {
 	var paid paidSubscriptionItem
+	previous := b.MigratedPriceID // Paid through Lemon Squeezy before any Stripe invoice.
 	for i := len(history) - 1; i >= 0; i-- {
 		invoice := history[i]
 		preferred := b.ConfirmedPrice(invoice.invoiceID, "")
 		if preferred == "" {
-			preferred = invoice.changedPrice(paid.price, knownPrice)
+			preferred = invoice.changedPrice(previous, knownPrice)
 		}
 		if item := invoice.resolve(preferred); item.price != "" {
 			paid.invoiceID, paid.price, paid.end = item.invoiceID, item.price, item.end
+			previous = item.price
 		}
 		if invoice.anchorDay != 0 {
 			paid.anchorDay, paid.anchorInvoiceID = invoice.anchorDay, invoice.invoiceID

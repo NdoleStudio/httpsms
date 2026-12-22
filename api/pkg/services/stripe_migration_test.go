@@ -77,6 +77,7 @@ func TestStripeMigrationKeepsAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStripeMigrationFixture(t)
 			f.subscription, f.latestInvoice = tc.status, tc.invoice
+			require.NoError(t, f.db.Model(&entities.User{}).Where("id = ?", "owner").Update("subscription_renews_at", time.Unix(tc.renews, 0).UTC()).Error)
 			require.NoError(t, f.migrate(t, "158"))
 			f.requirePaid(t, entities.SubscriptionNameProMonthly, tc.renews)
 			require.Equal(t, tc.status, *f.user(t).SubscriptionStatus)
@@ -135,6 +136,52 @@ func TestStripeMigrationAlreadyCanceled(t *testing.T) {
 	require.Equal(t, entities.StripeBilling{UserID: "owner", CustomerID: "cus_1"}, f.billing(t))
 }
 
+func TestStripeMigrationUnpaidUpgradeBeforeLink(t *testing.T) {
+	for _, status := range []string{"active", "past_due"} {
+		t.Run(status, func(t *testing.T) {
+			f := newStripeMigrationFixture(t)
+			f.subscription, f.price, f.latestInvoice = status, "price_3", migratedInvoice("in_1", "open", "price_3")
+			require.NoError(t, f.migrate(t, "158"))
+			f.requirePaid(t, entities.SubscriptionNameProMonthly, 2000000000)
+			require.NotEqual(t, "price_3", f.billing(t).PaidPriceID)
+
+			f.subscription, f.latestInvoice = "active", migratedInvoice("in_1", "paid", "price_3")
+			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+			f.requirePaid(t, entities.SubscriptionNameUltraMonthly, 2000000000)
+		})
+	}
+}
+
+// Stripe events sent before the link commits have no owner and are not resent.
+func TestStripeMigrationCanceledWhileLinking(t *testing.T) {
+	for _, failRefresh := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refresh fails %t", failRefresh), func(t *testing.T) {
+			f := newStripeMigrationFixture(t)
+			f.onClaim = func() { f.subscription, f.failFetch = "canceled", failRefresh }
+			err := f.migrate(t, "158")
+			if failRefresh {
+				require.Error(t, err, "Lemon Squeezy must send the event again")
+				f.failFetch, f.onClaim = false, nil
+				err = f.migrate(t, "158")
+			}
+			require.NoError(t, err)
+			require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+			require.Equal(t, entities.StripeBilling{UserID: "owner", CustomerID: "cus_1"}, f.billing(t))
+		})
+	}
+}
+
+func TestStripeMigrationClaimsCustomerAfterEnding(t *testing.T) {
+	f := newStripeMigrationFixture(t)
+	require.NoError(t, f.migrate(t, "158"))
+	f.subscription = "canceled"
+	require.NoError(t, f.event(t, "evt_deleted", "customer.subscription.deleted", "cus_1", false))
+	f.owner = "" // The subscription ended before the customer was claimed.
+	require.NoError(t, f.migrate(t, "158"))
+	require.Equal(t, "owner", f.owner)
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+}
+
 func TestStripeMigrationDeletion(t *testing.T) {
 	for _, status := range []string{"active", "trialing"} {
 		t.Run(status, func(t *testing.T) {
@@ -147,6 +194,46 @@ func TestStripeMigrationDeletion(t *testing.T) {
 			require.True(t, f.customerDeleted)
 		})
 	}
+}
+
+// Deleting a Stripe customer cancels every subscription it has.
+func TestStripeMigrationDeletionKeepsOtherSubscriptions(t *testing.T) {
+	f := newStripeMigrationFixture(t)
+	require.NoError(t, f.migrate(t, "158"))
+	f.subscription = "canceled"
+	require.NoError(t, f.event(t, "evt_deleted", "customer.subscription.deleted", "cus_1", false))
+	f.otherSubscription = `,{"id":"sub_2","status":"active"}`
+	require.ErrorIs(t, f.deleteUser(t.Context(), "owner"), ErrStripePending)
+	require.False(t, f.customerDeleted)
+	f.otherSubscription = `,{"id":"sub_2","status":"canceled"}`
+	require.NoError(t, f.deleteUser(t.Context(), "owner"))
+	require.True(t, f.customerDeleted)
+}
+
+func TestStripeMigrationSharedCustomer(t *testing.T) {
+	f := newStripeMigrationFixture(t)
+	require.NoError(t, f.db.Create(&entities.StripeBilling{UserID: "other", CustomerID: "cus_1"}).Error)
+	require.Error(t, f.migrate(t, "158"))
+	require.Empty(t, f.owner, "a rejected link must not claim the other account's customer")
+	require.Equal(t, "158", *f.user(t).SubscriptionID)
+}
+
+func TestStripeMigrationUnrelatedSubscription(t *testing.T) {
+	f := newStripeMigrationFixture(t)
+	require.NoError(t, f.migrate(t, "158"))
+	require.Error(t, f.migrate(t, "999"), "a linked customer does not prove this subscription was handled")
+	f.requirePaid(t, entities.SubscriptionNameProMonthly, 2000000000)
+}
+
+func TestStripeMigrationDiscountedFirstChange(t *testing.T) {
+	f := newStripeMigrationFixture(t)
+	require.NoError(t, f.migrate(t, "158"))
+	line := `{"amount":0,"subtotal":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":%q}}}`
+	f.price = "price_3"
+	f.latestInvoice = fmt.Sprintf(`{"id":"in_1","customer":"cus_1","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[`+line+`,`+line+`]}}`, "price_migrated", "price_3")
+	f.paidInvoices = []string{f.latestInvoice}
+	require.NoError(t, f.event(t, "evt_change", "customer.subscription.updated", "cus_1", false))
+	f.requirePaid(t, entities.SubscriptionNameUltraMonthly, 2000000000)
 }
 
 func TestStripeMigrationReplacesFormerCustomer(t *testing.T) {

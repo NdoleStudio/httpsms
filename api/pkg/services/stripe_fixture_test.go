@@ -67,6 +67,8 @@ type stripeFixture struct {
 	checkouts, expirations, customers                                   int
 	keys                                                                []string
 	migrated                                                            bool
+	onClaim                                                             func()
+	otherSubscription                                                   string
 }
 
 func newStripeFixture(t *testing.T) *stripeFixture {
@@ -121,6 +123,9 @@ func (f *stripeFixture) handler(t *testing.T) http.HandlerFunc {
 		case "POST /v1/customers/cus_1":
 			assert.NotEmpty(t, r.Form.Get("metadata[attempt_id]"))
 			f.owner = r.Form.Get("metadata[user_id]")
+			if f.onClaim != nil {
+				f.onClaim()
+			}
 			_, _ = fmt.Fprintf(w, `{"id":"cus_1","livemode":%t,"metadata":{"user_id":%q}}`, f.live, f.owner)
 		case "POST /v1/checkout/sessions":
 			f.createSession(t, w, r)
@@ -130,6 +135,13 @@ func (f *stripeFixture) handler(t *testing.T) http.HandlerFunc {
 			f.getSession(t, w, r)
 		case fmt.Sprintf("POST /v1/checkout/sessions/cs_%d/expire", f.checkouts):
 			f.expireSession(t, w)
+		case "GET /v1/subscriptions":
+			assert.Equal(t, "cus_1", r.Form.Get("customer"))
+			if f.migrated {
+				_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"id":"sub_1","status":%q}%s]}`, f.subscription, f.otherSubscription)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
 		case "GET /v1/subscriptions/sub_1":
 			f.getSubscription(t, w, r)
 		case "GET /v1/invoices/in_1/lines", "GET /v1/invoices/in_past0/lines":
