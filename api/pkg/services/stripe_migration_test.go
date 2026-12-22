@@ -271,12 +271,30 @@ func TestStripeMigrationUnrelatedSubscription(t *testing.T) {
 func TestStripeMigrationDiscountedFirstChange(t *testing.T) {
 	f := newStripeMigrationFixture(t)
 	require.NoError(t, f.migrate(t, "158"))
-	line := `{"amount":0,"subtotal":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":%q}}}`
-	f.price = "price_3"
-	f.latestInvoice = fmt.Sprintf(`{"id":"in_1","customer":"cus_1","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[`+line+`,`+line+`]}}`, "price_migrated", "price_3")
+	f.price, f.latestInvoice = "price_3", discountedChange("in_1", "price_migrated", "price_3")
 	f.paidInvoices = []string{f.latestInvoice}
 	require.NoError(t, f.event(t, "evt_change", "customer.subscription.updated", "cus_1", false))
 	f.requirePaid(t, entities.SubscriptionNameUltraMonthly, 2000000000)
+}
+
+func TestStripeMigrationDiscountedChangeBeforeLink(t *testing.T) {
+	upgrade := discountedChange("in_1", "price_migrated", "price_3")
+	for _, tc := range []struct {
+		name, price, latest string
+		paid                []string
+		plan                entities.SubscriptionName
+	}{
+		{"upgrade", "price_3", upgrade, []string{upgrade}, entities.SubscriptionNameUltraMonthly},
+		{"upgrade then downgrade", "price_1", discountedChange("in_2", "price_3", "price_1"), []string{discountedChange("in_2", "price_3", "price_1"), upgrade}, entities.SubscriptionNameProMonthly},
+		{"upgrade then unpaid downgrade", "price_1", migratedInvoice("in_2", "open", "price_1"), []string{upgrade}, entities.SubscriptionNameUltraMonthly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStripeMigrationFixture(t)
+			f.price, f.latestInvoice, f.paidInvoices = tc.price, tc.latest, tc.paid
+			require.NoError(t, f.migrate(t, "158"))
+			f.requirePaid(t, tc.plan, 2000000000)
+		})
+	}
 }
 
 func TestStripeMigrationReplacesFormerCustomer(t *testing.T) {

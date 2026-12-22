@@ -93,13 +93,12 @@ func (s *stripeSubscriptions) adoptMigrated(ctx context.Context, user *entities.
 	if s.prices.planForSubscription(item.Price.ID, b.Plan) != "" {
 		// The price already changed in Stripe. Only a paid invoice can grant its plan.
 		b.MigratedPriceID = "lemon:" + b.LemonSubscriptionID
-		// A renewal paid before the change still uses the original price.
-		paid, err := s.ledger.lastPaidItem(ctx, b, "")
+		history, err := s.ledger.paidHistory(ctx, b)
 		if err != nil {
 			return stacktrace.Propagatef(err, "cannot find the original migrated price")
 		}
-		if paid.price != "" && s.planFor(paid.price, b) == "" {
-			b.MigratedPriceID = paid.price
+		if original := s.originalPrice(history, b); original != "" {
+			b.MigratedPriceID = original
 		}
 	}
 	if sub.LatestInvoice != nil && sub.LatestInvoice.Status != stripe.InvoiceStatusPaid {
@@ -112,6 +111,19 @@ func (s *stripeSubscriptions) adoptMigrated(ctx context.Context, user *entities.
 		return stacktrace.NewErrorf("migrated Stripe subscription [%s] is not ready in state [%s]", sub.ID, sub.Status)
 	}
 	return nil
+}
+
+// originalPrice finds the price Lemon Squeezy created. It is the only one that
+// is not in the catalog, and can appear in a paid renewal or a discounted change.
+func (s *stripeSubscriptions) originalPrice(history []invoiceSelection, b *entities.StripeBilling) string {
+	for _, invoice := range history {
+		for _, item := range append([]paidSubscriptionItem{invoice.charge}, invoice.discounts...) {
+			if item.price != "" && s.planFor(item.price, b) == "" {
+				return item.price
+			}
+		}
+	}
+	return ""
 }
 
 // endMigrated ends access for a subscription whose customer cannot be linked.
