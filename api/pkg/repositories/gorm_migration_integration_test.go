@@ -3,9 +3,11 @@
 package repositories
 
 import (
+	"context"
 	"os"
 	"testing"
 
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -54,10 +56,20 @@ func TestNewGormMigrationDB(t *testing.T) {
 	t.Run("existing constraints are still dropped", func(t *testing.T) {
 		migrationDB := setup(t)
 		const constraint = "uni_migration_test_models_api_key"
-		require.NoError(t, db.Exec("ALTER TABLE migration_test_models ADD CONSTRAINT "+constraint+" CHECK (api_key IS NOT NULL)").Error)
+		require.NoError(t, db.Exec("ALTER TABLE migration_test_models ADD CONSTRAINT uni_migration_test_models_api_key CHECK (api_key IS NOT NULL)").Error)
 
 		require.NoError(t, migrationDB.Migrator().DropConstraint(&migrationTestModel{}, constraint))
 
 		require.False(t, db.Migrator().HasConstraint(&migrationTestModel{}, constraint))
+	})
+
+	t.Run("database errors are returned", func(t *testing.T) {
+		migrationDB := setup(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := migrationDB.WithContext(ctx).Migrator().DropConstraint(&migrationTestModel{}, "uni_migration_test_models_api_key")
+
+		require.ErrorIs(t, stacktrace.RootCause(err), context.Canceled)
 	})
 }

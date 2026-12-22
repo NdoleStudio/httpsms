@@ -4,6 +4,7 @@ import (
 	"github.com/NdoleStudio/stacktrace"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // NewGormMigrationDB returns a session of db which can run AutoMigrate repeatedly on CockroachDB.
@@ -27,7 +28,7 @@ type migrationDialector struct {
 	*postgres.Dialector
 }
 
-// Migrator returns a gorm.Migrator which only drops constraints that exist.
+// Migrator returns a gorm.Migrator which ignores missing constraints when dropping them.
 func (dialector *migrationDialector) Migrator(db *gorm.DB) gorm.Migrator {
 	migrator := dialector.Dialector.Migrator(db)
 	if postgresMigrator, ok := migrator.(postgres.Migrator); ok {
@@ -40,12 +41,16 @@ type gormMigrator struct {
 	postgres.Migrator
 }
 
-// DropConstraint drops the constraint if it exists.
+// DropConstraint is the GORM implementation with an additional IF EXISTS.
 func (migrator *gormMigrator) DropConstraint(value any, name string) error {
-	if !migrator.HasConstraint(value, name) {
-		return nil
-	}
-	if err := migrator.Migrator.DropConstraint(value, name); err != nil {
+	err := migrator.RunWithValue(value, func(stmt *gorm.Statement) error {
+		constraint, table := migrator.GuessConstraintInterfaceAndTable(stmt, name)
+		if constraint != nil {
+			name = constraint.GetName()
+		}
+		return migrator.DB.Exec("ALTER TABLE ? DROP CONSTRAINT IF EXISTS ?", clause.Table{Name: table}, clause.Column{Name: name}).Error
+	})
+	if err != nil {
 		return stacktrace.Propagatef(err, "cannot drop constraint [%s] on [%T]", name, value)
 	}
 	return nil
