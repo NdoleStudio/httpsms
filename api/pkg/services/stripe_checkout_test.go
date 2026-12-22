@@ -30,11 +30,11 @@ func TestStripeGuestCheckout(t *testing.T) {
 	}, false))
 }
 
-func TestStripeCustomerlessReservation(t *testing.T) {
+func TestStripeRejectedCustomerReleasesReservation(t *testing.T) {
 	for _, mode := range []string{"enabled", "disabled", "lemon"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newStripeFixture(t)
-			f.failCustomer = true
+			f.rejectCustomer = true
 			_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 			require.Error(t, err)
 			if mode == "disabled" {
@@ -52,6 +52,110 @@ func TestStripeCustomerlessReservation(t *testing.T) {
 	}
 }
 
+func lostStripeCustomer(t *testing.T) (*stripeFixture, string) {
+	t.Helper()
+	f := newStripeFixture(t)
+	f.failCustomer = true
+	_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
+	require.Error(t, err)
+	var state entities.StripeBilling
+	require.NoError(t, f.db.First(&state).Error)
+	require.NotEmpty(t, state.AttemptID)
+	require.Empty(t, state.CustomerID)
+	return f, state.AttemptID
+}
+
+func TestStripeCustomerRetrySurvivesStatusRefresh(t *testing.T) {
+	f, attempt := lostStripeCustomer(t)
+	status, err := f.Status(t.Context(), "owner")
+	require.NoError(t, err)
+	require.True(t, status.Checkout)
+	f.failCustomer = false
+	f.checkout5KMonthly(t)
+	require.Equal(t, []string{"customer:" + attempt, "customer:" + attempt}, f.customerKeys)
+	require.Equal(t, attempt, f.customerAttempt)
+}
+
+const listedCustomer = `{"id":"cus_1","metadata":{"user_id":"owner","attempt_id":%q}}`
+
+func TestStripeRecoverCustomerOnCachedCreateError(t *testing.T) {
+	f, attempt := lostStripeCustomer(t)
+	f.customerPages = []string{fmt.Sprintf(listedCustomer, attempt)}
+	f.checkout5KMonthly(t)
+	require.Equal(t, []string{"customer:" + attempt, "customer:" + attempt}, f.customerKeys)
+	require.Equal(t, 1, f.checkouts)
+}
+
+func TestStripeRecoverCustomerAfterReplayWindow(t *testing.T) {
+	f, attempt := lostStripeCustomer(t)
+	require.NoError(t, f.db.Model(&entities.StripeBilling{}).Where("user_id = ?", "owner").Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
+	f.customerPages = []string{
+		`{"id":"cus_other","email":"test@example.org","metadata":{"user_id":"other"}}`,
+		fmt.Sprintf(listedCustomer, attempt),
+	}
+	f.checkout5KMonthly(t)
+	require.Len(t, f.customerKeys, 1, "do not replay a potentially pruned key")
+	owner, err := f.repo.UserID(t.Context(), "cus_1")
+	require.NoError(t, err)
+	require.Equal(t, entities.UserID("owner"), owner)
+	require.Equal(t, 1, f.checkouts)
+}
+
+func TestStripeAmbiguousCustomerKeepsReservation(t *testing.T) {
+	f, attempt := lostStripeCustomer(t)
+	require.NoError(t, f.db.Model(&entities.StripeBilling{}).Where("user_id = ?", "owner").Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
+	match := fmt.Sprintf(listedCustomer, attempt)
+	for _, pages := range [][]string{
+		{`{"id":"cus_other","metadata":{"user_id":"other"}}`, "error"},
+		{`{"id":"cus_legacy","metadata":{"user_id":"owner"}}`},
+		{strings.Replace(match, "owner", "other", 1)},
+		{strings.Replace(match, `"id":`, `"livemode":true,"id":`, 1)},
+		{match + "," + strings.Replace(match, "cus_1", "cus_2", 1)},
+	} {
+		f.customerPages = pages
+		_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
+		require.Error(t, err)
+		require.Error(t, f.deleteUser(t.Context(), "owner"))
+		var state entities.StripeBilling
+		require.NoError(t, f.db.First(&state).Error)
+		require.Equal(t, attempt, state.AttemptID)
+		require.Empty(t, state.CustomerID)
+		require.Len(t, f.customerKeys, 1)
+		require.False(t, f.customerDeleted)
+	}
+}
+
+func TestStripeStatusPreservesInFlightCustomerReservation(t *testing.T) {
+	f := newStripeFixture(t)
+	ctx := t.Context()
+	var reserved string
+	require.NoError(t, f.repo.Update(ctx, "owner", "", func(_ *entities.User, b *entities.StripeBilling) error {
+		reserved = reserveCheckout(b, entities.SubscriptionName5KMonthly).nextAttempt
+		return nil
+	}))
+	_, err := f.Status(ctx, "owner")
+	require.NoError(t, err)
+	require.Zero(t, f.customerLookups)
+	require.NoError(t, f.repo.Update(ctx, "owner", "", func(user *entities.User, b *entities.StripeBilling) error {
+		_, err := f.checkout.advanceCheckout(ctx, user, b, entities.SubscriptionName5KMonthly, reserved)
+		return err
+	}))
+	require.Equal(t, reserved, f.customerAttempt)
+}
+
+func TestStripeRecoverCustomerBeforeDeletion(t *testing.T) {
+	f, attempt := lostStripeCustomer(t)
+	disabled, err := NewStripeService(nil, f.tracer, f.repo, StripeConfig{})
+	require.NoError(t, err)
+	require.ErrorIs(t, disabled.deleteUser(t.Context(), "owner"), ErrStripePending)
+	require.ErrorIs(t, f.deleteUser(t.Context(), "owner"), ErrStripePending)
+	f.customerPages = []string{fmt.Sprintf(listedCustomer, attempt)}
+	require.NoError(t, f.deleteUser(t.Context(), "owner"))
+	require.True(t, f.customerDeleted)
+	require.Len(t, f.customerKeys, 1)
+	require.Zero(t, f.checkouts)
+}
+
 func TestStripeCustomerRetryStartsCheckoutWindow(t *testing.T) {
 	f := newStripeFixture(t)
 	f.failCustomer = true
@@ -66,6 +170,9 @@ func TestStripeCustomerRetryStartsCheckoutWindow(t *testing.T) {
 	url, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 	require.NoError(t, err)
 	require.NotEmpty(t, url)
+	require.Len(t, f.customerKeys, 2)
+	require.NotEqual(t, f.customerKeys[0], f.customerKeys[1])
+	require.Positive(t, f.customerLookups)
 }
 
 func TestStripeExpiredReservation(t *testing.T) {
@@ -296,6 +403,7 @@ func TestStripeCheckout(t *testing.T) {
 	}
 	require.Equal(t, 1, f.customers)
 	require.Zero(t, f.checkoutLookups, "successful checkouts must not list sessions")
+	require.Zero(t, f.customerLookups, "successful checkouts must not list customers")
 	require.NotEqual(t, f.keys[0], f.keys[1])
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 }

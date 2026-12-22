@@ -8,10 +8,11 @@ import (
 )
 
 type paidSubscriptionItem struct {
-	invoiceID string
-	price     string
-	end       int64
-	anchorDay int
+	invoiceID       string
+	price           string
+	end             int64
+	anchorDay       int
+	anchorInvoiceID string
 }
 
 func stripeInvoiceSubscription(invoice *stripe.Invoice) string {
@@ -90,8 +91,12 @@ type invoiceSelection struct {
 }
 
 func (selection *invoiceSelection) preserveAnchor(b *entities.StripeBilling) {
-	// The dates of a confirmed annual cycle can both be clamped to February 28.
-	if selection.anchorDay != 0 && selection.invoiceID != "" && selection.invoiceID == b.PaidInvoiceID && b.BillingAnchorDay != 0 {
+	anchorID := b.BillingAnchorInvoiceID
+	if anchorID == "" {
+		// Older rows only tracked the last paid invoice, possibly a proration.
+		anchorID = b.PaidInvoiceID
+	}
+	if selection.invoiceID != "" && selection.invoiceID == anchorID && b.BillingAnchorDay != 0 {
 		selection.anchorDay = b.BillingAnchorDay
 	}
 }
@@ -169,11 +174,10 @@ func resolvePaidHistory(history []invoiceSelection, b *entities.StripeBilling, k
 			preferred = invoice.changedPrice(paid.price, knownPrice)
 		}
 		if item := invoice.resolve(preferred); item.price != "" {
-			item.anchorDay = paid.anchorDay
-			paid = item
+			paid.invoiceID, paid.price, paid.end = item.invoiceID, item.price, item.end
 		}
 		if invoice.anchorDay != 0 {
-			paid.anchorDay = invoice.anchorDay
+			paid.anchorDay, paid.anchorInvoiceID = invoice.anchorDay, invoice.invoiceID
 		}
 	}
 	return paid

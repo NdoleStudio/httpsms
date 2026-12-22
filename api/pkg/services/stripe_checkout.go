@@ -16,6 +16,7 @@ import (
 // stripeCheckout owns the lifecycle of hosted Checkout and portal sessions.
 type stripeCheckout struct {
 	client     *stripe.Client
+	customers  stripeCustomers
 	live       bool
 	logger     telemetry.Logger
 	billingURL string
@@ -45,7 +46,7 @@ func (s *stripeCheckout) advanceCheckout(ctx context.Context, user *entities.Use
 		return reserveCheckout(b, plan), nil
 	}
 	if b.CustomerID == "" {
-		return checkoutStep{nextAttempt: b.AttemptID}, s.createCustomer(ctx, user, b)
+		return s.customers.bind(ctx, user, b, plan)
 	}
 	session, err := s.checkoutSession(ctx, user, b)
 	switch {
@@ -95,52 +96,6 @@ func (s *stripeCheckout) resumeCheckout(ctx context.Context, b *entities.StripeB
 	return reserveCheckout(b, plan), nil
 }
 
-func (s *stripeCheckout) createCustomer(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
-	params := &stripe.CustomerCreateParams{Email: stripe.String(user.Email), Metadata: map[string]string{"user_id": user.ID.String()}}
-	params.SetIdempotencyKey("customer:" + b.AttemptID)
-	customer, err := s.client.V1Customers.Create(ctx, params)
-	if err != nil {
-		return stripeFailure(err, "create Stripe customer")
-	}
-	if !s.ownsCustomer(customer, user.ID) {
-		return stacktrace.NewErrorf("could not verify Stripe customer")
-	}
-	b.CustomerID = customer.ID
-	b.AttemptAt = time.Now().UTC()
-	return nil
-}
-
-func (s *stripeCheckout) ownsCustomer(customer *stripe.Customer, userID entities.UserID) bool {
-	return customer != nil && !customer.Deleted && customer.ID != "" &&
-		customer.Livemode == s.live && customer.Metadata["user_id"] == userID.String()
-}
-
-func (s *stripeCheckout) customerForDeletion(ctx context.Context, b *entities.StripeBilling) (*stripe.Customer, error) {
-	customer, err := s.client.V1Customers.Retrieve(ctx, b.CustomerID, nil)
-	if err != nil {
-		return nil, stripeFailure(err, "retrieve Stripe customer before deletion")
-	}
-	if customer == nil || customer.ID != b.CustomerID {
-		return nil, stacktrace.NewErrorf("unexpected Stripe customer before deletion")
-	}
-	// Stripe returns only the ID and deleted flag if a previous attempt succeeded.
-	if !customer.Deleted && !s.ownsCustomer(customer, b.UserID) {
-		return nil, stacktrace.NewErrorf("cannot verify Stripe customer ownership before deletion")
-	}
-	return customer, nil
-}
-
-func (s *stripeCheckout) deleteCustomer(ctx context.Context, customerID string) error {
-	customer, err := s.client.V1Customers.Delete(ctx, customerID, nil)
-	if err != nil {
-		return stripeFailure(err, "delete Stripe customer")
-	}
-	if customer == nil || customer.ID != customerID || !customer.Deleted {
-		return stacktrace.NewErrorf("Stripe did not confirm customer deletion")
-	}
-	return nil
-}
-
 func (s *stripeCheckout) createCheckoutSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
 	metadata := map[string]string{"user_id": user.ID.String()}
 	params := &stripe.CheckoutSessionCreateParams{
@@ -157,7 +112,7 @@ func (s *stripeCheckout) createCheckoutSession(ctx context.Context, user *entiti
 	}
 	params.SetIdempotencyKey("checkout:" + b.AttemptID)
 	session, err := s.client.V1CheckoutSessions.Create(ctx, params)
-	if stripeCheckoutRejected(err) {
+	if stripeRequestRejected(err) {
 		s.logger.Warn(stripeFailure(err, "create Stripe checkout"))
 		return ErrStripeConfiguration
 	}
@@ -171,7 +126,7 @@ func (s *stripeCheckout) createCheckoutSession(ctx context.Context, user *entiti
 	return nil
 }
 
-func stripeCheckoutRejected(err error) bool {
+func stripeRequestRejected(err error) bool {
 	var rejection *stripe.Error
 	return errors.As(err, &rejection) && rejection.HTTPStatusCode == http.StatusBadRequest &&
 		rejection.Type == "invalid_request_error" && rejection.Code != "idempotency_key_in_use" && rejection.Code != "lock_timeout"

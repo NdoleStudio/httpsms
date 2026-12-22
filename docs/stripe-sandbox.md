@@ -86,7 +86,9 @@ For the registered ngrok destination instead, use Workbench **Resend** or `strip
 
 For HTTP 400 check the signing secret, body, version and sandbox mode. For a processing failure, check price mapping, customer association and Stripe availability, fix the cause and resend. Never grant access from a redirect or edit entitlements to unblock a test.
 
-If a Checkout response was lost, retry the same choice. The API uses the original idempotency key for up to 24 hours. On an ambiguous error or after that window, it looks up the customer's sessions by `client_reference_id`. An open session can be resumed; completed sessions still require a signed webhook. An expired session, or a successful lookup confirming no session after 24 hours, allows a fresh attempt. Failed or ambiguous lookups keep the reservation. Check Stripe before manually resolving conflicting or untagged legacy sessions.
+If Stripe customer creation times out, retry checkout. The API preserves the attempt ID across status checks and reuses the original customer creation key for up to 24 hours. After an uncertain response, before retrying an older attempt, or before deleting an account with an unresolved customer, it checks Stripe customer metadata for the matching `user_id` and `attempt_id`. Failed or ambiguous lookups keep the reservation. Never link a customer by email alone.
+
+If a Checkout Session response was lost, retry the same choice. The API uses the original idempotency key for up to 24 hours. On an ambiguous error or after that window, it looks up the customer's sessions by `client_reference_id`. An open session can be resumed; completed sessions still require a signed webhook. An expired session, or a successful lookup confirming no session after 24 hours, allows a fresh attempt. Failed or ambiguous lookups keep the reservation. Check Stripe before manually resolving conflicting or untagged legacy sessions.
 
 Record passed, failed and unavailable cases separately. Mock tests are not proof of a real payment. Finish outstanding payments and cancellations, remove any temporary destination and tunnel, stop the listener, then set `STRIPE_MODE=disabled` and restart the API. Stripe is off by default. For compatibility, `STRIPE_SANDBOX=true` selects sandbox only when `STRIPE_MODE` is absent.
 
@@ -102,7 +104,7 @@ Deploy the API and web app with Stripe disabled before enabling live purchases. 
 
 1. Follow the [Lemon Squeezy go-live guide](https://docs.lemonsqueezy.com/migration/guide/go-live). Activate Managed Payments, copy the nine prices to live mode, verify tax codes, discounts and currencies, and configure the live portal and retries as above. Keep the customer mapping report. This integration creates Checkout Sessions, not Payment Links, and does not automatically link imported customers or migrate existing subscriptions.
 2. Register a **live** account snapshot destination at `https://api.httpsms.com/stripe/event` with the API version and 12 events listed above. Use its signing secret, not the local CLI secret.
-3. Set these **API runtime** values together on the `http-sms-api` Cloud Run service, using Secret Manager for credentials. Do not edit the web build or commit secrets. If `DATABASE_MIGRATION_SKIP` is set, provision `stripe_billings` and `stripe_events` with the API migrations before directing traffic to the live revision.
+3. Set these **API runtime** values together on the `http-sms-api` Cloud Run service, using Secret Manager for credentials. Do not edit the web build or commit secrets. If `DATABASE_MIGRATION_SKIP` is set, apply the API migrations to `stripe_billings` (including `billing_anchor_invoice_id`) and `stripe_events` before directing traffic to the live revision.
 
    | Variable | Production value |
    | --- | --- |

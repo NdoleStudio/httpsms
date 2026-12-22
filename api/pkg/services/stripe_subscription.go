@@ -157,6 +157,9 @@ func (s *stripeSubscriptions) grantSubscription(user *entities.User, b *entities
 	if paid.end <= 0 {
 		return stacktrace.NewErrorf("missing Stripe billing period")
 	}
+	if paid.anchorInvoiceID != "" {
+		b.BillingAnchorInvoiceID = paid.anchorInvoiceID
+	}
 	if paid.anchorDay != 0 {
 		b.BillingAnchorDay = paid.anchorDay
 	} else if b.BillingAnchorDay == 0 && paid.price == item.Price.ID {

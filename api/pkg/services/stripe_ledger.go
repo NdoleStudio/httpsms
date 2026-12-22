@@ -37,7 +37,9 @@ func (s *stripeLedger) paidItem(ctx context.Context, invoice *stripe.Invoice, pr
 		return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot identify paid invoice item")
 	}
 	paid := selection.resolve(preferredPrice)
-	paid.anchorDay = selection.anchorDay
+	if selection.anchorDay != 0 {
+		paid.anchorDay, paid.anchorInvoiceID = selection.anchorDay, selection.invoiceID
+	}
 	return paid, nil
 }
 

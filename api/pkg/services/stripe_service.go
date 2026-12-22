@@ -96,7 +96,10 @@ func newStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *re
 	s.secret = config.WebhookSecret
 	s.logger = logger.WithService("StripeService")
 	client := stripe.NewClient(config.SecretKey, stripe.WithBackends(stripe.NewBackendsWithConfig(backend)))
-	s.checkout = &stripeCheckout{client: client, live: s.live, logger: s.logger, billingURL: billingURL, prices: prices}
+	s.checkout = &stripeCheckout{
+		client: client, live: s.live, logger: s.logger, billingURL: billingURL, prices: prices,
+		customers: stripeCustomers{client: client, live: s.live},
+	}
 	s.subscriptions = stripeSubscriptions{ledger: stripeLedger{client: client, live: s.live}, prices: prices}
 	return s, nil
 }
@@ -226,14 +229,15 @@ func (s *StripeService) accountStatus(ctx context.Context, user *entities.User, 
 // Called under the account lock. Confirm expiration or final settlement
 // before releasing a reservation. Only signed events may grant access.
 func (s *StripeService) refreshReservation(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
-	// Checkout cannot be created before the customer binding commits. An
-	// in-flight caller rechecks the user and attempt under this same lock.
-	if unboundStripeAttempt(b) {
-		b.ReleaseAttempt()
-		return nil
-	}
 	if s.checkout == nil || b.AttemptID == "" {
 		return nil
+	}
+	if unboundStripeAttempt(b) {
+		// A status read must not discard a customer request's replay key.
+		if time.Since(b.AttemptAt) < stripeCheckoutReplayWindow {
+			return nil
+		}
+		return s.checkout.customers.reconcile(ctx, b)
 	}
 	if b.SubscriptionID != "" {
 		return s.subscriptions.refreshPendingSubscription(ctx, user, b)
@@ -310,17 +314,17 @@ func hasDeletionConflict(user *entities.User) bool {
 }
 
 func (s *StripeService) deleteStripeCustomer(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
-	if b.CustomerID == "" {
+	if b.CustomerID == "" && b.AttemptID == "" {
 		return nil
 	}
 	if s.checkout == nil {
 		return ErrStripePending
 	}
-	customer, err := s.checkout.customerForDeletion(ctx, b)
+	customer, err := s.checkout.customers.forDeletion(ctx, b)
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot verify Stripe customer for account deletion")
 	}
-	if customer.Deleted {
+	if customer == nil || customer.Deleted {
 		return nil
 	}
 	if err := s.checkBillingDeletion(ctx, user, b); err != nil {
@@ -328,7 +332,7 @@ func (s *StripeService) deleteStripeCustomer(ctx context.Context, user *entities
 	}
 	// Deleting the customer ends any remaining paid period permanently, even
 	// if a portal session is still open. Keep the mapping until Stripe confirms.
-	return s.checkout.deleteCustomer(ctx, customer.ID)
+	return s.checkout.customers.delete(ctx, customer.ID)
 }
 
 func (s *StripeService) checkBillingDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {

@@ -260,6 +260,44 @@ func TestStripeConfirmedLeapDaySurvivesPastDue(t *testing.T) {
 	require.Equal(t, 29, state.BillingAnchorDay)
 }
 
+func TestStripeLeapDaySurvivesPaidProrationAndFailedChange(t *testing.T) {
+	f := newStripeFixture(t)
+	f.price = "price_2"
+	_, err := f.Checkout(t.Context(), "owner", "5k-yearly")
+	require.NoError(t, err)
+	f.session, f.payment = "complete", "paid"
+	f.anchor = time.Date(2024, 2, 29, 0, 0, 0, 0, time.UTC).Unix()
+	const renewal = `{"id":"in_cycle","customer":"cus_1","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+		{"amount":10000,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1"}},"pricing":{"price_details":{"price":"price_2"}},"period":{"start":1740700800,"end":1772236800}}
+	]}}`
+	const upgrade = `{"id":"in_upgrade","customer":"cus_1","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
+		{"amount":5000,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_4"}},"period":{"start":1750032000,"end":1772236800}}
+	]}}`
+	f.latestInvoice = renewal
+	require.NoError(t, f.event(t, "evt_renewal", "invoice.paid", "cus_1", false))
+	f.price, f.latestInvoice = "price_4", upgrade
+	require.NoError(t, f.event(t, "evt_upgrade", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionName10KYearly, f.user(t).SubscriptionName)
+
+	f.price, f.subscription, f.latestInvoice = "price_5", "past_due", ""
+	f.paidInvoices = []string{upgrade, renewal}
+	require.NoError(t, f.event(t, "evt_unpaid", "invoice.payment_failed", "cus_1", false))
+	var state entities.StripeBilling
+	require.NoError(t, f.db.First(&state).Error)
+	require.Equal(t, 29, state.BillingAnchorDay)
+	require.Equal(t, "in_cycle", state.BillingAnchorInvoiceID)
+	require.Equal(t, "in_upgrade", state.PaidInvoiceID)
+	require.Equal(t, entities.SubscriptionName10KYearly, f.user(t).SubscriptionName)
+
+	f.paidInvoices = nil
+	f.paidStart = time.Date(2026, 3, 4, 0, 0, 0, 0, time.UTC).Unix()
+	f.paidEnd = time.Date(2026, 4, 4, 0, 0, 0, 0, time.UTC).Unix()
+	require.NoError(t, f.event(t, "evt_later_cycle", "invoice.payment_failed", "cus_1", false))
+	require.NoError(t, f.db.First(&state).Error)
+	require.Equal(t, 4, state.BillingAnchorDay)
+	require.Equal(t, "in_original", state.BillingAnchorInvoiceID)
+}
+
 func TestStripeOriginalAnchorSurvivesShortMonth(t *testing.T) {
 	f := newStripeFixture(t)
 	f.checkout5KMonthly(t)

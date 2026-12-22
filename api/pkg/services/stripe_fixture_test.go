@@ -42,6 +42,11 @@ type stripeFixture struct {
 	cancelAt                                                            int64
 	replayComplete, autoAdvance, failInvoiceLookup                      bool
 	earlierDraft, failCustomer                                          bool
+	rejectCustomer                                                      bool
+	customerKeys                                                        []string
+	customerAttempt                                                     string
+	customerPages                                                       []string
+	customerLookups                                                     int
 	customerDeleted, failCustomerDelete                                 bool
 	rejectedParam                                                       string
 	earlierOpen                                                         bool
@@ -58,6 +63,7 @@ type stripeFixture struct {
 	paidStart, paidEnd                                                  int64
 	prorationStart                                                      int64
 	discountedInvoiceID                                                 string
+	latestInvoice                                                       string
 	checkouts, expirations, customers                                   int
 	keys                                                                []string
 }
@@ -107,6 +113,8 @@ func (f *stripeFixture) handler(t *testing.T) http.HandlerFunc {
 		switch r.Method + " " + r.URL.Path {
 		case "POST /v1/customers":
 			f.createCustomer(t, w, r)
+		case "GET /v1/customers":
+			f.listCustomers(t, w, r)
 		case "GET /v1/customers/cus_1", "DELETE /v1/customers/cus_1":
 			f.handleCustomerDeletion(t, w, r)
 		case "POST /v1/checkout/sessions":
@@ -134,14 +142,25 @@ func (f *stripeFixture) handler(t *testing.T) http.HandlerFunc {
 
 func (f *stripeFixture) createCustomer(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	f.customers++
+	f.customerKeys = append(f.customerKeys, r.Header.Get("Idempotency-Key"))
+	f.customerAttempt = r.Form.Get("metadata[attempt_id]")
 	assert.NotEmpty(t, r.Header.Get("Idempotency-Key"))
 	assert.Equal(t, "owner", r.Form.Get("metadata[user_id]"))
+	if f.rejectCustomer {
+		http.Error(w, `{"error":{"type":"invalid_request_error","param":"email","message":"invalid email"}}`, http.StatusBadRequest)
+		return
+	}
 	if f.failCustomer {
 		w.Header().Set("Request-Id", "req_customer")
 		http.Error(w, `{"error":{"type":"api_error","message":"private fixture data","code":"rate_limit"}}`, http.StatusServiceUnavailable)
 		return
 	}
-	_, _ = fmt.Fprintf(w, `{"id":"cus_1","livemode":%t,"metadata":{"user_id":"owner"}}`, f.live)
+	_, _ = fmt.Fprintf(w, `{"id":"cus_1","livemode":%t,"metadata":{"user_id":"owner","attempt_id":%q}}`, f.live, f.customerAttempt)
+}
+
+func (f *stripeFixture) listCustomers(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	f.customerLookups++
+	writeStripePage(t, w, r, f.customerPages, "cus_other")
 }
 
 func (f *stripeFixture) handleCustomerDeletion(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -197,20 +216,25 @@ func (f *stripeFixture) createSession(t *testing.T, w http.ResponseWriter, r *ht
 func (f *stripeFixture) listSessions(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	f.checkoutLookups++
 	assert.Equal(t, "cus_1", r.Form.Get("customer"))
+	writeStripePage(t, w, r, f.checkoutPages, "cs_other")
+}
+
+func writeStripePage(t *testing.T, w http.ResponseWriter, r *http.Request, pages []string, firstID string) {
+	t.Helper()
 	page := 0
 	if cursor := r.Form.Get("starting_after"); cursor != "" {
-		assert.Equal(t, "cs_other", cursor)
+		assert.Equal(t, firstID, cursor)
 		page = 1
 	}
-	if len(f.checkoutPages) == 0 {
+	if len(pages) == 0 {
 		_, _ = fmt.Fprint(w, `{"object":"list","data":[],"has_more":false}`)
 		return
 	}
-	if page >= len(f.checkoutPages) || f.checkoutPages[page] == "error" {
+	if page >= len(pages) || pages[page] == "error" {
 		http.Error(w, `{"error":{"message":"lookup failed"}}`, http.StatusServiceUnavailable)
 		return
 	}
-	_, _ = fmt.Fprintf(w, `{"object":"list","data":[%s],"has_more":%t}`, f.checkoutPages[page], page+1 < len(f.checkoutPages))
+	_, _ = fmt.Fprintf(w, `{"object":"list","data":[%s],"has_more":%t}`, pages[page], page+1 < len(pages))
 }
 
 func (f *stripeFixture) getSession(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -248,6 +272,12 @@ func (f *stripeFixture) getSubscription(t *testing.T, w http.ResponseWriter, r *
 		return
 	}
 	assert.Contains(t, r.URL.RawQuery, "latest_invoice")
+	if f.latestInvoice != "" {
+		_, _ = fmt.Fprintf(w, `{"id":"sub_1","customer":"cus_1","metadata":{"user_id":"owner"},"status":%q,"billing_cycle_anchor":%d,
+			"items":{"data":[{"quantity":1,"price":{"id":%q},"current_period_end":2000000000}]},
+			"latest_invoice":%s}`, f.subscription, f.anchor, f.price, f.latestInvoice)
+		return
+	}
 	if f.discountedInvoiceID != "" {
 		f.writeDiscountedChange(w)
 		return
