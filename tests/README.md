@@ -142,16 +142,20 @@ cd tests && \
 ## CI/CD
 
 `.github/workflows/ci.yaml` generates both the fake Firebase credential and
-the adapter CA/server certificate before building the Compose stack. The
-workflow runs API handler integration tests and this complete host-side suite,
-collects service logs on failure, and always tears the stack down.
+the adapter CA/server certificate, then starts the data stores and emulators in
+the background while it builds the API. Once the API is healthy and seeded, the
+rate limit regression tests, the API integration tests, and this complete
+host-side suite run in parallel on the same runner. Service logs are collected
+on failure. The runner is discarded afterwards, so CI does not tear the stack
+down.
 
-After integration tests pass, the CI/CD workflow builds the web frontend and
-deploys the API in parallel. On pushes to `main`, the web build is deployed to
-Cloudflare and Firebase in parallel only after both jobs succeed. Pull requests
-run integration tests and web validation/build without deploying. Both the API
-and web use the GitHub Actions run ID as their version, preserving increasing
-versions across workflow file renames.
+The web frontend builds alongside these tests. On pushes to `main`, the API is
+deployed after the tests pass, and the web build is uploaded as an artifact and
+deployed to Cloudflare and Firebase in parallel only after both the API
+deployment and the web build succeed. Pull requests run the tests and web
+validation/build without uploading or deploying, and a new push to a pull
+request cancels its previous run. Runs on `main` are never canceled. Both the API and web use the GitHub Actions run ID as
+their version, preserving increasing versions across workflow file renames.
 
 ## Test Data
 

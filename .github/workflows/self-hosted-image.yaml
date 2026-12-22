@@ -1,0 +1,34 @@
+name: Self-Hosted Image
+
+# Self-hosters build api/Dockerfile on its own, so check that it still works without our prebuilt binary.
+# CI/CD already compiles the API on every pull request, so this only runs when the Docker build inputs change.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/workflows/self-hosted-image.yaml
+      - api/.dockerignore
+      - api/Dockerfile
+      - api/go.mod
+      - api/go.sum
+      - api/root.crt
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-hosted-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-self-hosted-image:
+    name: Build Self-Hosted Image
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build API Image
+        run: docker build ./api

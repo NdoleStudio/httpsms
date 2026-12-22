@@ -7,11 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/big"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,13 +72,18 @@ func newWireMockClient() *wiremock.Client {
 	return wiremock.NewClient(wiremockURL)
 }
 
-func randomPhoneNumber() string {
-	n, err := rand.Int(rand.Reader, big.NewInt(10000))
-	if err != nil {
-		return "+18005550000"
-	}
+const phoneNumberPoolSize = 4_000_000
 
-	return fmt.Sprintf("+1800555%04d", n.Int64())
+var (
+	phoneNumberStart = uuid.New().ID() % phoneNumberPoolSize
+	phoneNumberCount atomic.Uint32
+)
+
+// randomPhoneNumber never repeats a number within a test run, so parallel tests can't share a phone.
+// The +18006000000 to +18009999999 range avoids the fixed +1800554 and +1800555 numbers in other tests.
+func randomPhoneNumber() string {
+	offset := (phoneNumberStart + phoneNumberCount.Add(1)) % phoneNumberPoolSize
+	return fmt.Sprintf("+1800%07d", 6_000_000+offset)
 }
 
 func randomEncryptionKey() string {
