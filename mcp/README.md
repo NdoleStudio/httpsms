@@ -47,7 +47,7 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | `SEND_TOOLS_PER_MINUTE` | `30` | Per-user rate limit for `send_sms`. |
 | `KEY_CREATES_PER_HOUR` | `10` | Per-user rate limit for `create_phone_api_key`. |
 | `KEY_ROTATIONS_PER_HOUR` | `3` | Per-user rate limit for `rotate_user_api_key`. |
-| `AXIOM_TOKEN` | unset | With `AXIOM_DATASET_EVENTS`, exports logs and traces to Axiom; logs still go to stdout. Cloud Build binds the `axiom-token` secret. |
+| `AXIOM_TOKEN` | unset | With `AXIOM_DATASET_EVENTS`, exports logs and traces to Axiom; logs still go to stdout. The deploy job binds the `axiom-token` secret. |
 | `AXIOM_DATASET_EVENTS` | unset | Axiom dataset for logs and traces. Configure this directly on the MCP Cloud Run service; deploys preserve it with `--update-env-vars`. |
 | `AXIOM_OTLP_ENDPOINT` | `us-east-1.aws.edge.axiom.co` | Override the Axiom OTLP/HTTP endpoint, for example for another Axiom region. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | unset | Standard OpenTelemetry trace-export destination. When either is set it takes precedence over the Axiom trace exporter; all standard OTLP/HTTP headers and TLS variables remain supported. |
@@ -93,12 +93,10 @@ dependency (the httpSMS API, Firebase certificates, Client ID Metadata
 Documents) is served by an in-process `httptest` server. No Docker stack and no
 network access are required.
 
-Both commands also run in the `integration-tests` job of
-[`.github/workflows/ci.yaml`](../.github/workflows/ci.yaml), alongside the
-full-stack integration suite in [`tests/`](../tests/README.md), and the
-`deploy-api` job is gated on that job. A failing MCP unit test, a broken
-`cmd/server` build, an unhealthy MCP container, or a failing MCP integration
-test therefore blocks the deploy.
+The `integration-tests` job of [CI/CD](../.github/workflows/ci.yaml)
+builds the MCP image before starting the [full-stack suite](../tests/README.md).
+The Go race tests run alongside the integration tests. Both must pass before
+CI publishes an image.
 
 ## Health and MCP URLs
 
@@ -113,16 +111,18 @@ test therefore blocks the deploy.
 | `GET /oauth/authorize`, `POST /oauth/firebase/complete`, `POST /oauth/token` | OAuth authorization-code + PKCE flow. |
 
 Authorization starts are limited across instances to 120 per minute per
-validated client and 600 per minute overall, with a 16 KiB query limit.
+validated client, with a 16 KiB query limit. Each instance admits two new
+metadata fetches per second (burst of ten) before DNS resolution. Cached
+metadata and registered clients use no outbound fetch capacity.
 A full budget returns `429` with `Retry-After`; Redis
 unavailability returns `503` without creating a transaction. The browser
 posts consent and the Firebase ID token only to this origin. The completion
 page then navigates to the registered callback with the code or error.
 
 Cloud Run supplies the listen port through `PORT`; the container's `EXPOSE
-8080` documents the default used both locally and by Cloud Build's
+8080` documents the default used both locally and by the GitHub Actions
 `--port=8080` deploy flag. These must stay in sync: if `PORT` is ever
-overridden in Cloud Run, `--port` in `cloudbuild.yaml` must change to match,
+overridden in Cloud Run, `--port` in `ci.yaml` must change to match,
 or the health check will fail and the revision will never become ready.
 
 ## Observability
@@ -147,40 +147,29 @@ built-in OpenTelemetry integration. It exposes `AddReceivingMiddleware` and
 `AddSendingMiddleware` as its tracing/metrics integration points; this server
 instruments both directions through those APIs.
 
-## Cloud Build invocation
+## GitHub Actions deployment
 
-`mcp/cloudbuild.yaml` builds `mcp/Dockerfile`
-with Kaniko, publishes `:$SHORT_SHA` and `:latest` tags to
-`us.gcr.io/$PROJECT_ID/http-sms-mcp`, and deploys the dedicated Cloud Run
-service `http-sms-mcp` in `us-east1`.
-
-Trigger manually with:
-
-```bash
-gcloud builds submit --config=mcp/cloudbuild.yaml --substitutions="SHORT_SHA=$(git rev-parse --short HEAD)" .
-```
-
-For GitHub Actions, create a **manual** Cloud Build trigger named
-`mcp-httpsms-com` in `global`, connected to this repository with
-`mcp/cloudbuild.yaml` as its configuration. Do not configure a second
-push trigger. The `Deploy MCP` job in [CI/CD](../.github/workflows/ci.yaml)
-runs it at the tested commit after the API deploy on pushes to `main`.
+The runner compiles the binary and supplies it to `mcp/Dockerfile` as the
+`builder` context. Compose runs `http-sms-mcp:test`. After tests pass on
+`main`, [CI/CD](../.github/workflows/ci.yaml) transfers that same image to
+`Deploy MCP` as an artifact. The job pushes it to
+`us.gcr.io/httpsms-86c51/http-sms-mcp` and deploys the pushed digest to
+Cloud Run in `us-east1`. There is no Cloud Build trigger or second build.
+On pushes to `main`, MCP deployment also waits for API deployment.
 To deploy MCP alone, choose **Actions → CI/CD → Run workflow → main**;
 the integration suite still runs and must pass.
 
-Create the Cloud Run runtime service account `http-sms-mcp-runtime` in the
-deployment project (or override `_RUNTIME_SA_NAME` on the trigger). The
-Cloud Build execution identity needs permission to push the image, write
-Cloud Logging logs, deploy a public Cloud Run service, and act as that
-runtime account. The GitHub Actions identity uses Workload Identity
-Federation to invoke the trigger and read the build status, not to read
-application secrets.
+Create the Cloud Run runtime service account `http-sms-mcp-runtime` in
+`httpsms-86c51`. Reuse the API's `GCP_WORKLOAD_IDENTITY_PROVIDER` and
+`GCP_SERVICE_ACCOUNT` GitHub secrets. The federated deploy identity needs
+Artifact Registry write access, permission to deploy a public Cloud Run
+service and permission to act as the runtime account. Only the runtime
+account needs access to application secrets.
 
 Non-sensitive configuration (`ENV`, `MCP_BASE_URL`, `HTTPSMS_API_URL`,
 `FIREBASE_PROJECT_ID`, `FIREBASE_AUTH_DOMAIN`) is passed with
-`--update-env-vars` from `cloudbuild.yaml` substitutions so manually configured
-values such as `AXIOM_DATASET_EVENTS` are preserved. **Secrets are never
-placed in `cloudbuild.yaml` or Cloud Build substitutions.** They are
+`--update-env-vars` so manually configured values such as `AXIOM_DATASET_EVENTS`
+are preserved. Secret values are not supplied to GitHub Actions. They are
 referenced from Google Secret Manager with `--update-secrets`:
 
 | Cloud Run env var | Secret Manager secret |
@@ -233,7 +222,7 @@ curl -sf https://mcp.httpsms.com/healthz
 ```
 
 `MCP_BASE_URL` must already be `https://mcp.httpsms.com` (see
-`cloudbuild.yaml` substitutions) **before** mapping the domain: this service
+the `Deploy MCP to Cloud Run` step) **before** mapping the domain: this service
 signs every JWT with that value as the issuer, and OAuth/MCP discovery
 documents publish it as the resource/issuer URL. Changing `MCP_BASE_URL`
 after clients have discovered the old value invalidates every previously
@@ -289,10 +278,9 @@ JWKS. Rotation therefore works like this, in order:
    Secret Manager with the new values (add new versions; do not delete the
    old versions until the rollout below is confirmed healthy, so you can roll
    back).
-3. Set `_SIGNING_KEY_VERSION` and `_SIGNING_KID_VERSION` together to the
-   matching numeric Secret Manager versions in the build configuration used
-   for **every** subsequent deploy (including manual builds; defaults start
-   at `1`). Redeploy with the Cloud Build command above. Do not bind the
+3. Set the GitHub Actions repository variables `MCP_SIGNING_KEY_VERSION`
+   and `MCP_SIGNING_KID_VERSION` together to matching numeric Secret Manager
+   versions (both default to `1`). Run the workflow on `main`. Do not bind the
    signing pair to `latest`: Cloud Run resolves secret environment values at
    instance startup, not once per revision. Avoid traffic splitting between
    revisions using different signing keys.
@@ -346,15 +334,15 @@ environment variable that disables `2025-11-25` today.
 Deploy:
 
 ```bash
-gcloud builds submit --config=mcp/cloudbuild.yaml --substitutions="SHORT_SHA=$(git rev-parse --short HEAD)" .
+gh workflow run ci.yaml --ref main
 ```
 
-Each deploy publishes both `:$SHORT_SHA` and `:latest` image tags. To roll
+Each deploy publishes both `:<github-run-id>` and `:latest` image tags. To roll
 back to a previously known-good commit's image without rebuilding:
 
 ```bash
 gcloud run deploy http-sms-mcp \
-  --image=us.gcr.io/$PROJECT_ID/http-sms-mcp:<previous-short-sha> \
+  --image=us.gcr.io/$PROJECT_ID/http-sms-mcp:<previous-run-id> \
   --region=us-east1 --platform=managed --allow-unauthenticated --port=8080
 ```
 
@@ -374,11 +362,11 @@ if you need to restore those bindings too.
 ## Secrets and redaction
 
 - Never commit `.env` files, `*.pem`/`*.key` files, or literal secret values
-  into `cloudbuild.yaml`, `Dockerfile`, or any other tracked file (enforced
+  into `ci.yaml`, `Dockerfile`, or any other tracked file (enforced
   by `mcp/.dockerignore` for image layers; enforce it for source control with
   your usual pre-commit/secret-scanning tooling).
 - Secrets are injected only via Cloud Run `--update-secrets` from Google Secret
-  Manager, per the [Cloud Build invocation](#cloud-build-invocation) table.
+  Manager, per the [GitHub Actions deployment](#github-actions-deployment) table.
 - The following must never appear in logs, traces, metrics, or error
   messages: MCP and downstream bearer tokens, Firebase ID tokens,
   authorization codes and refresh tokens, PKCE verifiers, primary and phone

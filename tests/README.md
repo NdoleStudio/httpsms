@@ -218,7 +218,7 @@ The adapter emulator's HTTPS callback port (`9091`) is only reached over the Doc
 Integration tests run automatically in the `integration-tests` job of [`.github/workflows/ci.yaml`](../.github/workflows/ci.yaml):
 
 - **Trigger**: Push to `main`, pull request targeting `main`, or manual MCP deployment from `main`.
-- **Flow**: CI generates credentials and certificates, starts the data stores and emulators while building the API, then starts the API and MCP services. After health checks and seeding, the API regression tests, MCP race tests and build, API integration tests, and end-to-end suite run in parallel. CI collects service logs on failure and discards the runner afterwards.
+- **Flow**: CI generates credentials and certificates, starts the data stores and emulators while building both images on GitHub, then starts the API and MCP without pulling or rebuilding. After health checks and seeding, the API regression tests, MCP race tests, API integration tests, and end-to-end suite run in parallel. Deployments use the tested image digests. CI collects service logs on failure and discards the runner afterwards.
 - **Gate**: The web build runs alongside integration tests. On pushes to `main`, CI deploys the tested API image after integration succeeds, then deploys MCP. Cloudflare and Firebase deployments wait for API deployment and the web build. Manual runs deploy only MCP after integration succeeds. New pushes cancel earlier PR runs, never deployments on `main`. Pull requests do not deploy.
 
 ## Test Data

@@ -133,6 +133,7 @@ services:
       start_period: 30s
 
   mcp:
+    image: http-sms-mcp:test
     build:
       context: ../mcp
     ports:
