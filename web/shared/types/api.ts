@@ -12,6 +12,10 @@
 
 export enum EntitiesSubscriptionName {
   SubscriptionNameFree = "free",
+  SubscriptionName5KMonthly = "5k-monthly",
+  SubscriptionName5KYearly = "5k-yearly",
+  SubscriptionName10KMonthly = "10k-monthly",
+  SubscriptionName10KYearly = "10k-yearly",
   SubscriptionNameProMonthly = "pro-monthly",
   SubscriptionNameProYearly = "pro-yearly",
   SubscriptionNameUltraMonthly = "ultra-monthly",
@@ -678,6 +682,13 @@ export interface ResponsesBulkMessagesResponse {
   /** @example "Request handled successfully" */
   message: string;
   /** @example "success" */
+  status: string;
+}
+
+export interface ResponsesConflict {
+  /** @example "Billing is still in progress. Check Usage & Billing and retry deletion after your subscription ends and payments have settled." */
+  message: string;
+  /** @example "error" */
   status: string;
 }
 

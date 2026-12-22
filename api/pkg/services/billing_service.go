@@ -140,12 +140,13 @@ func (service *BillingService) RegisterSentMessage(ctx context.Context, messageI
 
 	ctxLogger := service.tracer.CtxLogger(service.logger, span)
 
-	if err := service.billingUsageRepository.RegisterSentMessage(ctx, timestamp, userID); err != nil {
+	usage, err := service.billingUsageRepository.RegisterSentMessage(ctx, timestamp, userID)
+	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not register [sent] message with ID [%s] for user with ID [%s]", messageID, userID))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("registered [sent] message with ID [%s] for user [%s]", messageID, userID))
-	service.sendUsageAlert(ctx, userID)
+	service.sendUsageAlert(ctx, usage)
 	return nil
 }
 
@@ -156,12 +157,13 @@ func (service *BillingService) RegisterReceivedMessage(ctx context.Context, mess
 
 	ctxLogger := service.tracer.CtxLogger(service.logger, span)
 
-	if err := service.billingUsageRepository.RegisterReceivedMessage(ctx, timestamp, userID); err != nil {
+	usage, err := service.billingUsageRepository.RegisterReceivedMessage(ctx, timestamp, userID)
+	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not register [received] message with ID [%s] for user with ID [%s]", messageID, userID))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("registered [received] message with ID [%s] for user [%s]", messageID, userID))
-	service.sendUsageAlert(ctx, userID)
+	service.sendUsageAlert(ctx, usage)
 	return nil
 }
 
@@ -178,27 +180,30 @@ func (service *BillingService) DeleteAllForUser(ctx context.Context, userID enti
 	return nil
 }
 
-func (service *BillingService) sendUsageAlert(ctx context.Context, userID entities.UserID) {
+func (service *BillingService) sendUsageAlert(ctx context.Context, usage *entities.BillingUsage) {
+	matchesPlan := usageAlertPlan(usage.TotalMessages())
+	if matchesPlan == nil {
+		return
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if now.Before(usage.StartTimestamp) || now.After(usage.EndTimestamp) {
+		return
+	}
+
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
 	defer span.End()
 
-	user, err := service.userRepository.Load(ctx, userID)
+	user, err := service.userRepository.Load(ctx, usage.UserID)
 	if err != nil {
-		ctxLogger.Error(service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load user with ID [%s]", userID)))
+		ctxLogger.Error(service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load user with ID [%s]", usage.UserID)))
 		return
 	}
 
-	billingUsage, err := service.billingUsageRepository.GetCurrent(ctx, userID)
-	if err != nil {
-		ctxLogger.Error(service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load billing usage for user with ID [%s]", userID)))
+	if !matchesPlan(*user) {
 		return
 	}
 
-	if !service.shouldSendAlert(user, billingUsage) {
-		return
-	}
-
-	email, err := service.emailFactory.UsageLimitAlert(user, billingUsage)
+	email, err := service.emailFactory.UsageLimitAlert(user, usage)
 	if err != nil {
 		ctxLogger.Error(stacktrace.Propagatef(err, "cannot create usage alert email for user [%s]", user.ID))
 		return
@@ -211,22 +216,17 @@ func (service *BillingService) sendUsageAlert(ctx context.Context, userID entiti
 	ctxLogger.Info(fmt.Sprintf("usage alert email sent to user [%s]", user.ID))
 }
 
-func (service *BillingService) shouldSendAlert(user *entities.User, usage *entities.BillingUsage) bool {
-	if user.IsOnFreePlan() && (usage.TotalMessages() == 160 || usage.TotalMessages() == 180 || usage.TotalMessages() == 190) {
-		return true
+func usageAlertPlan(total uint) func(entities.User) bool {
+	switch total {
+	case 160, 180, 190:
+		return entities.User.IsOnFreePlan
+	case 4000, 4500, 4750:
+		return entities.User.IsOnProPlan
+	case 8000, 9000, 9500:
+		return entities.User.IsOnUltraPlan
+	case 16000, 18000, 19000:
+		return entities.User.IsOn20kPlan
+	default:
+		return nil
 	}
-
-	if user.IsOnProPlan() && (usage.TotalMessages() == 4000 || usage.TotalMessages() == 4500 || usage.TotalMessages() == 4750) {
-		return true
-	}
-
-	if user.IsOnUltraPlan() && (usage.TotalMessages() == 8000 || usage.TotalMessages() == 9000 || usage.TotalMessages() == 9500) {
-		return true
-	}
-
-	if user.IsOn20kPlan() && (usage.TotalMessages() == 16000 || usage.TotalMessages() == 18000 || usage.TotalMessages() == 19000) {
-		return true
-	}
-
-	return false
 }

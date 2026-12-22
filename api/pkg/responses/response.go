@@ -11,6 +11,12 @@ type InternalServerError struct {
 	Message string `json:"message" example:"We ran into an internal error while handling the request."`
 }
 
+// Conflict describes a request blocked by the current account state.
+type Conflict struct {
+	Status  string `json:"status" example:"error"`
+	Message string `json:"message" example:"Check Usage & Billing. Cancel renewal and wait for pending payments to settle before retrying account deletion."`
+}
+
 // NotFound is the response with status code is 404
 type NotFound struct {
 	Status  string `json:"status" example:"error"`

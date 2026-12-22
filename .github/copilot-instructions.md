@@ -125,6 +125,7 @@ The API uses a **DI container** (`pkg/di/container.go`) that lazily initializes 
 
 ### API (Go)
 
+- **Service configuration**: Never call `os.Getenv` or `os.LookupEnv` inside a service. Read environment variables in `api/pkg/di/container.go` and inject the values or a typed configuration through the service constructor.
 - **Error handling**: Use `github.com/palantir/stacktrace` — wrap errors with `stacktrace.Propagate(err, "context")` or `stacktrace.PropagateWithCode()`. Never return bare errors.
 - **Database queries**: Always use GORM query builder with context propagation (`repository.db.WithContext(ctx)`). No raw SQL.
 - **Route registration**: Each handler defines `RegisterRoutes()` called from the DI container. Routes follow REST conventions under `/v1/`.

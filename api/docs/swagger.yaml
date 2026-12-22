@@ -528,6 +528,10 @@ definitions:
   entities.SubscriptionName:
     enum:
     - free
+    - 5k-monthly
+    - 5k-yearly
+    - 10k-monthly
+    - 10k-yearly
     - pro-monthly
     - pro-yearly
     - ultra-monthly
@@ -541,6 +545,10 @@ definitions:
     type: string
     x-enum-varnames:
     - SubscriptionNameFree
+    - SubscriptionName5KMonthly
+    - SubscriptionName5KYearly
+    - SubscriptionName10KMonthly
+    - SubscriptionName10KYearly
     - SubscriptionNameProMonthly
     - SubscriptionNameProYearly
     - SubscriptionNameUltraMonthly
@@ -1220,6 +1228,19 @@ definitions:
         type: string
     required:
     - data
+    - message
+    - status
+    type: object
+  responses.Conflict:
+    properties:
+      message:
+        example: Check Usage & Billing. Cancel renewal and wait for pending payments
+          to settle before retrying account deletion.
+        type: string
+      status:
+        example: error
+        type: string
+    required:
     - message
     - status
     type: object
@@ -3766,6 +3787,10 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/responses.Unauthorized'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/responses.Conflict'
         "500":
           description: Internal Server Error
           schema:

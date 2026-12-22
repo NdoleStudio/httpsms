@@ -71,7 +71,7 @@ dependencies {
     implementation("org.apache.commons:commons-text:1.15.0")
     implementation("com.google.android.material:material:1.14.0")
     implementation("androidx.constraintlayout:constraintlayout:2.2.1")
-    implementation("com.googlecode.libphonenumber:libphonenumber:9.0.34")
+    implementation("com.googlecode.libphonenumber:libphonenumber:9.0.46")
     implementation("com.klinkerapps:android-smsmms:5.2.6")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
