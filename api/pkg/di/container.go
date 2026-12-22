@@ -3,6 +3,7 @@ package di
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -104,6 +105,7 @@ type Container struct {
 	rateLimitMiddleware   fiber.Handler
 	redisClient           *redis.Client
 	rateLimitRedisClient  *redis.Client
+	rateLimitRedisCluster *redis.ClusterClient
 	closeOnce             sync.Once
 }
 
@@ -119,7 +121,7 @@ func (container *Container) Close() {
 	container.closeOnce.Do(func() {
 		if container.rateLimitRedisClient != nil {
 			container.logger.Info("closing rate limit Redis client after HTTP shutdown")
-			if err := container.rateLimitRedisClient.Close(); err != nil {
+			if err := errors.Join(container.rateLimitRedisClient.Close(), container.rateLimitRedisCluster.Close()); err != nil {
 				container.logger.Error(stacktrace.Propagatef(err, "cannot close rate limit Redis client"))
 				return
 			}
@@ -508,6 +510,20 @@ func (container *Container) Cache() cache.Cache {
 	return cache.NewRedisCache(container.Tracer(), container.RedisClient())
 }
 
+func (container *Container) redisOptions() *redis.Options {
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot parse REDIS_URL"))
+	}
+	if opt.TLSConfig != nil {
+		opt.TLSConfig = &tls.Config{
+			ServerName: opt.TLSConfig.ServerName,
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+	return opt
+}
+
 // RedisClient creates or returns the shared *redis.Client
 func (container *Container) RedisClient() *redis.Client {
 	if container.redisClient != nil {
@@ -515,25 +531,15 @@ func (container *Container) RedisClient() *redis.Client {
 	}
 
 	container.logger.Debug("creating *redis.Client")
-	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
-	if err != nil {
-		container.logger.Fatal(stacktrace.Propagatef(err, "cannot parse redis url [%s]", os.Getenv("REDIS_URL")))
-	}
-	if strings.HasPrefix(os.Getenv("REDIS_URL"), "rediss://") {
-		opt.TLSConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		}
-	}
-
-	container.redisClient = redis.NewClient(opt)
+	container.redisClient = redis.NewClient(container.redisOptions())
 
 	// Enable tracing instrumentation.
-	if err = redisotel.InstrumentTracing(container.redisClient); err != nil {
+	if err := redisotel.InstrumentTracing(container.redisClient); err != nil {
 		container.logger.Error(stacktrace.Propagatef(err, "cannot instrument redis tracing"))
 	}
 
 	// Enable metrics instrumentation.
-	if err = redisotel.InstrumentMetrics(container.redisClient); err != nil {
+	if err := redisotel.InstrumentMetrics(container.redisClient); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot instrument redis metrics"))
 	}
 
@@ -547,19 +553,41 @@ func (container *Container) RateLimitService() *services.RateLimitService {
 	}
 
 	container.logger.Debug("creating services.RateLimitService")
-	options := *container.RedisClient().Options()
+	options := container.redisOptions()
 	options.ContextTimeoutEnabled = true
 	options.DialTimeout = time.Second
 	options.ReadTimeout = time.Second
 	options.WriteTimeout = time.Second
 	options.PoolTimeout = time.Second
 	options.MaxRetries = -1
-	container.rateLimitRedisClient = redis.NewClient(&options)
-	if err := redisotel.InstrumentTracing(container.rateLimitRedisClient); err != nil {
-		container.logger.Error(stacktrace.Propagatef(err, "cannot instrument rate limit Redis tracing"))
-	}
-	if err := redisotel.InstrumentMetrics(container.rateLimitRedisClient); err != nil {
-		container.logger.Error(stacktrace.Propagatef(err, "cannot instrument rate limit Redis metrics"))
+	container.rateLimitRedisCluster = redis.NewClusterClient(&redis.ClusterOptions{
+		Addrs:                 []string{options.Addr},
+		Username:              options.Username,
+		Password:              options.Password,
+		AuthEmptyPassword:     options.AuthEmptyPassword,
+		TLSConfig:             options.TLSConfig,
+		Protocol:              options.Protocol,
+		ClientName:            options.ClientName,
+		PoolSize:              options.PoolSize,
+		MaxActiveConns:        options.MaxActiveConns,
+		MaxIdleConns:          options.MaxIdleConns,
+		MaxConcurrentDials:    options.MaxConcurrentDials,
+		ContextTimeoutEnabled: options.ContextTimeoutEnabled,
+		DialTimeout:           options.DialTimeout,
+		ReadTimeout:           options.ReadTimeout,
+		WriteTimeout:          options.WriteTimeout,
+		PoolTimeout:           options.PoolTimeout,
+		MaxRetries:            options.MaxRetries,
+	})
+	container.rateLimitRedisClient = redis.NewClient(options)
+	container.rateLimitRedisClient.AddHook(&rateLimitClusterHook{cluster: container.rateLimitRedisCluster})
+	for _, client := range []redis.UniversalClient{container.rateLimitRedisClient, container.rateLimitRedisCluster} {
+		if err := redisotel.InstrumentTracing(client); err != nil {
+			container.logger.Error(stacktrace.Propagatef(err, "cannot instrument rate limit Redis tracing"))
+		}
+		if err := redisotel.InstrumentMetrics(client); err != nil {
+			container.logger.Error(stacktrace.Propagatef(err, "cannot instrument rate limit Redis metrics"))
+		}
 	}
 	container.rateLimitService = services.NewRateLimitService(
 		container.Tracer(),
