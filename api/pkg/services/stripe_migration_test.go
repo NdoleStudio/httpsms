@@ -247,6 +247,9 @@ func TestStripeMigrationEndsWithoutUsableCustomer(t *testing.T) {
 			status, err := f.Status(t.Context(), "owner")
 			require.NoError(t, err)
 			require.True(t, status.Checkout)
+
+			require.NoError(t, f.migrate(t, "158"), "a redelivery must be acknowledged")
+			require.Error(t, f.migrate(t, "999"))
 		})
 	}
 }

@@ -319,6 +319,11 @@ func (s *StripeService) reconcileEvent(ctx context.Context, user *entities.User,
 	return s.subscriptions.reconcile(ctx, user, b)
 }
 
+// stripeMigrationReceipt identifies a handled migration, even after it ends.
+func stripeMigrationReceipt(lemonID, subscriptionID string) string {
+	return fmt.Sprintf("lemon_migrated:%s:%s", lemonID, subscriptionID)
+}
+
 // linkMigratedSubscription moves an account from its Lemon subscription to the
 // Stripe subscription which replaced it, keeping the plan the customer pays for.
 func (s *StripeService) linkMigratedSubscription(ctx context.Context, userID entities.UserID, lemonID, customerID, subscriptionID string) error {
@@ -328,9 +333,7 @@ func (s *StripeService) linkMigratedSubscription(ctx context.Context, userID ent
 		UserID: userID, CustomerID: customerID, SubscriptionID: subscriptionID, LemonSubscriptionID: lemonID,
 		AttemptID: uuid.NewString(), AttemptAt: time.Now().UTC(),
 	}
-	// The receipt proves this exact pair was linked, even after it ends.
-	receipt := fmt.Sprintf("lemon_migrated:%s:%s", lemonID, subscriptionID)
-	err := s.repo.Update(ctx, userID, receipt, func(user *entities.User, b *entities.StripeBilling) error {
+	err := s.repo.Update(ctx, userID, stripeMigrationReceipt(lemonID, subscriptionID), func(user *entities.User, b *entities.StripeBilling) error {
 		if user.SubscriptionID == nil || *user.SubscriptionID != lemonID || user.IsOnFreePlan() {
 			return stacktrace.NewErrorf("Lemon subscription [%s] no longer pays for user [%s]", lemonID, userID)
 		}

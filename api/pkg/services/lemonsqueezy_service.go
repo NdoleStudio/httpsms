@@ -290,6 +290,16 @@ func (service *LemonsqueezyService) HandleSubscriptionMigratedEvent(ctx context.
 		}
 		if linked != "" {
 			user, err = &entities.User{ID: linked}, nil
+		} else {
+			// Access can end without linking a customer.
+			handled, receiptErr := stripe.repo.Processed(ctx, stripeMigrationReceipt(request.Data.ID, subscriptionID))
+			if receiptErr != nil {
+				return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(receiptErr, "cannot look up migration of Lemon subscription [%s]", request.Data.ID))
+			}
+			if handled {
+				ctxLogger.Info(fmt.Sprintf("migration of Lemon subscription [%s] was already handled", request.Data.ID))
+				return nil
+			}
 		}
 	}
 	if err != nil {
