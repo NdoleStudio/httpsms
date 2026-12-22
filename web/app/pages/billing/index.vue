@@ -68,6 +68,7 @@ const { formatDecimal, formatTimestamp } = useFilters()
 
 const loading = ref(true)
 const loadingSubscriptionPayments = ref(false)
+const invoiceError = ref('')
 const dialog = ref(false)
 const cancellationPending = ref(false)
 const cancellingSubscription = ref(false)
@@ -298,6 +299,7 @@ let session = new AbortController()
 let poll: ReturnType<typeof setTimeout> | undefined
 let loadingAccount: AbortSignal | undefined
 let providerRequest = 0
+let invoiceRequest: AbortController | undefined
 
 function resetProvider() {
   clearTimeout(poll)
@@ -305,6 +307,9 @@ function resetProvider() {
   stripe.value = undefined
   statusFailed.value = false
   awaitingPayment.value = false
+  invoiceRequest?.abort()
+  invoiceRequest = undefined
+  invoiceError.value = ''
   payments.value = null
   loadingSubscriptionPayments.value = false
   selectedPayment.value = null
@@ -404,8 +409,8 @@ async function refreshProvider(
       void pollBilling(signal, returnFrom, retries - 1)
     }, 2000)
   }
-  if (legacySubscription.value || (canManage.value && !payments.value)) {
-    await loadSubscriptionInvoices(signal, request)
+  if (!invoiceRequest && (legacySubscription.value || canManage.value)) {
+    await loadSubscriptionInvoices()
   }
 }
 
@@ -432,23 +437,26 @@ async function pollBilling(
   }
 }
 
-async function loadSubscriptionInvoices(signal: AbortSignal, request: number) {
-  const current = () => !signal.aborted && request === providerRequest
+async function loadSubscriptionInvoices() {
+  if (loadingSubscriptionPayments.value) return
+  invoiceRequest = new AbortController()
+  const { signal } = invoiceRequest
+  invoiceError.value = ''
   loadingSubscriptionPayments.value = true
   try {
     const result = legacySubscription.value
       ? (await billingStore.indexSubscriptionPayments()).data
       : await billingStore.getStripeInvoices(signal)
-    if (current()) payments.value = result
+    if (!signal.aborted) payments.value = result
   } catch (error) {
-    if (current()) {
-      notificationsStore.addNotification({
-        message: getApiErrorMessage(error, 'Could not load your invoices.'),
-        type: 'error',
-      })
+    if (!signal.aborted) {
+      invoiceError.value = getApiErrorMessage(
+        error,
+        'Could not load your invoices.',
+      )
     }
   } finally {
-    if (current()) loadingSubscriptionPayments.value = false
+    if (!signal.aborted) loadingSubscriptionPayments.value = false
   }
 }
 
@@ -1002,7 +1010,10 @@ onBeforeUnmount(resetBilling)
             <template
               v-if="
                 legacySubscription ||
-                (canManage && (loadingSubscriptionPayments || payments?.length))
+                (canManage &&
+                  (loadingSubscriptionPayments ||
+                    invoiceError ||
+                    payments?.length))
               "
             >
               <h4 class="text-headline-large mb-3 mt-8">
@@ -1021,6 +1032,17 @@ onBeforeUnmount(resetBilling)
               <p v-else class="text-medium-emphasis">
                 Your most recent subscription payments through Stripe.
               </p>
+              <VAlert
+                v-if="invoiceError"
+                type="warning"
+                variant="tonal"
+                class="mt-4"
+              >
+                {{ invoiceError }}
+                <VBtn variant="text" @click="loadSubscriptionInvoices"
+                  >Retry</VBtn
+                >
+              </VAlert>
               <VProgressCircular
                 v-if="payments == null && loadingSubscriptionPayments"
                 :size="20"
