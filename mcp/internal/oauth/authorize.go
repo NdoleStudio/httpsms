@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -96,6 +97,9 @@ type oauthError struct {
 
 // ServerConfig configures a Server.
 type ServerConfig struct {
+	// CloudRunIngress trusts exactly the last hop appended by Cloud Run.
+	CloudRunIngress bool
+
 	// Issuer is this authorization server's own issuer identifier (e.g.
 	// "https://mcp.httpsms.com", matching the "issuer" field this service
 	// publishes in its RFC 8414 metadata document). It is echoed back as
@@ -237,10 +241,14 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.resolver.Resolve(r.Context(), clientID)
-	if errors.Is(err, errMetadataFetchLimited) {
-		w.Header().Set("Retry-After", "1")
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "client metadata fetch capacity reached")
+	client, err := s.resolver.Resolve(r.Context(), clientID, metadataSource(r, s.config.CloudRunIngress))
+	var limited *metadataFetchLimited
+	if errors.As(err, &limited) {
+		grantBudgetAvailable(w, limited.retryAfter, nil)
+		return
+	}
+	if errors.Is(err, errMetadataAdmission) {
+		grantBudgetAvailable(w, 0, err)
 		return
 	}
 	if err != nil {
@@ -582,6 +590,26 @@ func (s *Server) redirectError(w http.ResponseWriter, r *http.Request, redirectU
 		"iss":               s.config.Issuer,
 	})
 	s.redirect(w, r, target)
+}
+
+func metadataSource(r *http.Request, cloudRun bool) netip.Addr {
+	if cloudRun {
+		// Only the rightmost entry is appended by the ingress. Clients may
+		// supply arbitrary earlier entries or entire preceding header lines.
+		if headers := r.Header.Values("X-Forwarded-For"); len(headers) > 0 {
+			last := headers[len(headers)-1]
+			addr, err := netip.ParseAddr(strings.TrimSpace(last[strings.LastIndexByte(last, ',')+1:]))
+			if err == nil && addr.Zone() == "" {
+				return addr.Unmap()
+			}
+		}
+		return netip.Addr{}
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return peer.Addr().Unmap()
 }
 
 func grantBudgetAvailable(w http.ResponseWriter, retryAfter time.Duration, err error) bool {

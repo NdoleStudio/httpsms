@@ -290,6 +290,17 @@ func TestHandleAuthorizeRejectsMissingClientID(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "invalid_request")
 }
 
+func TestMetadataSourceTrustsOnlyTheIngressHop(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/oauth/authorize", nil)
+	r.RemoteAddr = "192.0.2.10:5555"
+	r.Header.Add("X-Forwarded-For", "192.0.2.1")
+	r.Header.Add("X-Forwarded-For", "192.0.2.2, 192.0.2.3")
+	require.Equal(t, "192.0.2.10", metadataSource(r, false).String())
+	require.Equal(t, "192.0.2.3", metadataSource(r, true).String())
+	r.Header.Set("X-Forwarded-For", "192.0.2.1, invalid")
+	require.False(t, metadataSource(r, true).IsValid())
+}
+
 func TestAuthorizationBudgetIsSharedAndRequestsAreSizeBounded(t *testing.T) {
 	redisServer, redisClient := newLimiterTestRedis(t)
 	store := NewRedisStore(redisClient)

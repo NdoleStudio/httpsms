@@ -111,9 +111,12 @@ CI publishes an image.
 | `GET /oauth/authorize`, `POST /oauth/firebase/complete`, `POST /oauth/token` | OAuth authorization-code + PKCE flow. |
 
 Authorization starts are limited across instances to 120 per minute per
-validated client, with a 16 KiB query limit. Each instance admits two new
-metadata fetches per second (burst of ten) before DNS resolution. Cached
-metadata and registered clients use no outbound fetch capacity.
+validated client, with a 16 KiB query limit. Uncached metadata lookups have a
+separate Redis budget of ten per five seconds per source IPv4 address or
+IPv6 /64, checked before DNS. Cached and registered clients bypass this
+network budget. Direct listeners use the TCP peer. On Cloud Run (`K_SERVICE`
+set), the rightmost `X-Forwarded-For` entry must be supplied by the ingress.
+An additional upstream proxy can cause its clients to share that proxy's budget.
 A full budget returns `429` with `Retry-After`; Redis
 unavailability returns `503` without creating a transaction. The browser
 posts consent and the Firebase ID token only to this origin. The completion

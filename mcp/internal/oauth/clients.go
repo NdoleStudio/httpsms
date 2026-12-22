@@ -10,20 +10,19 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/time/rate"
 )
 
 // Sentinel errors returned by ClientResolver.Resolve and the DCR
 // registration handler. Callers should use errors.Is against these rather
 // than matching error strings.
 var (
-	errMetadataFetchLimited = errors.New("oauth: client metadata fetch budget exhausted")
+	errMetadataAdmission = errors.New("oauth: cannot check metadata fetch budget")
 
 	// ErrUnsafeClientMetadataURL is returned when a client_id's scheme,
 	// host, or resolved address is not a safe target for a server-side
@@ -102,9 +101,8 @@ var supportedGrantTypes = map[string]bool{
 // clientID is an HTTPS URL, or by looking up a Dynamic Client Registration
 // (DCR) record in store otherwise.
 type ClientResolver struct {
-	httpClient  *http.Client
-	store       Store
-	fetchBudget *rate.Limiter
+	httpClient *http.Client
+	store      Store
 
 	// lookupIP resolves host to its IP addresses for the SSRF safety
 	// check. It defaults to a wrapper around net.DefaultResolver and is
@@ -154,7 +152,6 @@ func NewClientResolver(httpClient *http.Client, store Store) *ClientResolver {
 	return &ClientResolver{
 		httpClient:      &safeClient,
 		store:           store,
-		fetchBudget:     rate.NewLimiter(2, 10),
 		lookupIP:        defaultLookupIP,
 		canPinTransport: canPin,
 		cache:           make(map[string]cachedClient),
@@ -239,17 +236,21 @@ func defaultLookupIP(ctx context.Context, host string) ([]net.IP, error) {
 // Resolve returns the Client identified by clientID. When clientID is an
 // absolute URL it is resolved as a Client ID Metadata Document; otherwise
 // it is looked up as a Dynamic Client Registration record.
-func (r *ClientResolver) Resolve(ctx context.Context, clientID string) (Client, error) {
+func (r *ClientResolver) Resolve(ctx context.Context, clientID string, source netip.Addr) (Client, error) {
 	parsed, err := url.Parse(clientID)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return r.store.GetDynamicClient(ctx, clientID)
 	}
-	return r.resolveCIMD(ctx, clientID, parsed)
+	return r.resolveCIMD(ctx, clientID, parsed, source)
 }
+
+type metadataFetchLimited struct{ retryAfter time.Duration }
+
+func (*metadataFetchLimited) Error() string { return "oauth: client metadata fetch budget exhausted" }
 
 // resolveCIMD fetches and validates the Client ID Metadata Document at
 // clientID, using a cached result when available.
-func (r *ClientResolver) resolveCIMD(ctx context.Context, clientID string, parsed *url.URL) (Client, error) {
+func (r *ClientResolver) resolveCIMD(ctx context.Context, clientID string, parsed *url.URL, source netip.Addr) (Client, error) {
 	if parsed.Scheme != "https" {
 		return Client{}, fmt.Errorf("%w: client metadata document must use https, got %q", ErrUnsafeClientMetadataURL, parsed.Scheme)
 	}
@@ -257,10 +258,15 @@ func (r *ClientResolver) resolveCIMD(ctx context.Context, clientID string, parse
 	if client, ok := r.cached(clientID); ok {
 		return client, nil
 	}
-	// Limit outbound work before DNS. Cached clients and Redis registrations
-	// never compete for this instance's network budget.
-	if !r.fetchBudget.Allow() {
-		return Client{}, errMetadataFetchLimited
+	if !source.IsValid() {
+		return Client{}, errMetadataAdmission
+	}
+	retryAfter, err := r.store.AdmitMetadataFetch(ctx, source)
+	if err != nil {
+		return Client{}, fmt.Errorf("%w: %w", errMetadataAdmission, err)
+	}
+	if retryAfter > 0 {
+		return Client{}, &metadataFetchLimited{retryAfter: retryAfter}
 	}
 	timeout := cimdFetchTimeout
 	if r.httpClient.Timeout > 0 && r.httpClient.Timeout < timeout {

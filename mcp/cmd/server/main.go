@@ -185,6 +185,7 @@ func build(ctx context.Context, cfg config.Config, version string) (http.Handler
 	resolver := oauth.NewClientResolver(cimdHTTPClient, store)
 
 	oauthServerConfig := oauth.ServerConfig{
+		CloudRunIngress:      os.Getenv("K_SERVICE") != "",
 		Issuer:               issuer,
 		Resource:             cfg.MCPAudience,
 		FirebaseAPIKey:       cfg.FirebaseAPIKey,

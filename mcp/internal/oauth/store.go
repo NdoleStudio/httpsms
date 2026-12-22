@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -163,6 +164,7 @@ type Store interface {
 	// AdmitAuthorization charges a validated client's authorization-start budget.
 	// A positive duration means retry after that interval without starting a transaction.
 	AdmitAuthorization(ctx context.Context, clientID string) (time.Duration, error)
+	AdmitMetadataFetch(ctx context.Context, source netip.Addr) (time.Duration, error)
 	AdmitRefresh(ctx context.Context, userID string) (time.Duration, error)
 	PutAuthorizationTransaction(context.Context, AuthorizationTransaction, time.Duration) error
 	GetAuthorizationTransaction(context.Context, string) (AuthorizationTransaction, error)
@@ -206,6 +208,15 @@ return 0
 
 func (s *RedisStore) AdmitAuthorization(ctx context.Context, clientID string) (time.Duration, error) {
 	return s.admit(ctx, hashedKey("httpsms:mcp:oauth:authorize:ratelimit:", clientID), time.Minute, 120)
+}
+
+func (s *RedisStore) AdmitMetadataFetch(ctx context.Context, source netip.Addr) (time.Duration, error) {
+	source = source.Unmap()
+	if source.Is6() {
+		// IPv6 privacy addresses commonly rotate within a single network.
+		source = netip.PrefixFrom(source, 64).Masked().Addr()
+	}
+	return s.admit(ctx, hashedKey("httpsms:mcp:oauth:metadata:ratelimit:", source.String()), 5*time.Second, 10)
 }
 
 func (s *RedisStore) AdmitRefresh(ctx context.Context, userID string) (time.Duration, error) {

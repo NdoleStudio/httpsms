@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,6 +51,8 @@ func newClientsTestLimiter(t *testing.T) RegistrationLimiter {
 // hostname for verification; only the TCP connection goes to loopback.
 const testMetadataClientID = "https://client.example.com/client.json"
 
+var testMetadataSource = netip.MustParseAddr("192.0.2.10")
+
 func newLocalizedHTTPClient(t *testing.T, server *httptest.Server) *http.Client {
 	t.Helper()
 
@@ -86,21 +89,21 @@ func validTestClient(clientID string, redirectURIs []string) Client {
 func TestClientResolverRejectsPrivateMetadataTarget(t *testing.T) {
 	resolver := NewClientResolver(http.DefaultClient, newClientsTestStore(t))
 
-	_, err := resolver.Resolve(context.Background(), "https://127.0.0.1/client.json")
+	_, err := resolver.Resolve(context.Background(), "https://127.0.0.1/client.json", testMetadataSource)
 	require.ErrorIs(t, err, ErrUnsafeClientMetadataURL)
 }
 
 func TestClientResolverRejectsLoopbackIPv6MetadataTarget(t *testing.T) {
 	resolver := NewClientResolver(http.DefaultClient, newClientsTestStore(t))
 
-	_, err := resolver.Resolve(context.Background(), "https://[::1]/client.json")
+	_, err := resolver.Resolve(context.Background(), "https://[::1]/client.json", testMetadataSource)
 	require.ErrorIs(t, err, ErrUnsafeClientMetadataURL)
 }
 
 func TestClientResolverRejectsNonHTTPSClientID(t *testing.T) {
 	resolver := NewClientResolver(http.DefaultClient, newClientsTestStore(t))
 
-	_, err := resolver.Resolve(context.Background(), "http://client.example/client.json")
+	_, err := resolver.Resolve(context.Background(), "http://client.example/client.json", testMetadataSource)
 	require.ErrorIs(t, err, ErrUnsafeClientMetadataURL)
 }
 
@@ -110,7 +113,7 @@ func TestClientResolverRejectsPrivateDNSResult(t *testing.T) {
 		return []net.IP{net.ParseIP("10.0.0.5")}, nil
 	}
 
-	_, err := resolver.Resolve(context.Background(), "https://internal.example/client.json")
+	_, err := resolver.Resolve(context.Background(), "https://internal.example/client.json", testMetadataSource)
 	require.ErrorIs(t, err, ErrUnsafeClientMetadataURL)
 }
 
@@ -119,22 +122,34 @@ func TestMetadataBudgetAppliesBeforeDNSButNotToKnownClients(t *testing.T) {
 	registerTestClient(t, store, testClientID, []string{testRedirect})
 	resolver := NewClientResolver(http.DefaultClient, store)
 	resolver.cacheClient(testMetadataClientID, cacheTestClient(testMetadataClientID))
-	resolver.fetchBudget.SetBurst(0)
+	for range 10 {
+		wait, err := store.AdmitMetadataFetch(t.Context(), testMetadataSource)
+		require.NoError(t, err)
+		require.Zero(t, wait)
+	}
 	resolver.lookupIP = func(context.Context, string) ([]net.IP, error) {
 		t.Fatal("throttled request reached DNS")
 		return nil, nil
 	}
-	_, err := resolver.Resolve(t.Context(), "https://other.example/metadata")
-	require.ErrorIs(t, err, errMetadataFetchLimited)
+	_, err := resolver.Resolve(t.Context(), "https://other.example/metadata", testMetadataSource)
+	var limited *metadataFetchLimited
+	require.ErrorAs(t, err, &limited)
+	require.Positive(t, limited.retryAfter)
+	other := NewClientResolver(http.DefaultClient, store)
+	other.lookupIP = func(context.Context, string) ([]net.IP, error) {
+		return nil, context.DeadlineExceeded
+	}
+	_, err = other.Resolve(t.Context(), "https://other.example/metadata", netip.MustParseAddr("192.0.2.11"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	for _, id := range []string{testClientID, testMetadataClientID} {
-		client, err := resolver.Resolve(t.Context(), id)
+		client, err := resolver.Resolve(t.Context(), id, testMetadataSource)
 		require.NoError(t, err)
 		require.Equal(t, id, client.ID)
 	}
 }
 
 func TestClientResolverDeadlineIncludesDNS(t *testing.T) {
-	resolver := NewClientResolver(&http.Client{Timeout: time.Second}, nil)
+	resolver := NewClientResolver(&http.Client{Timeout: time.Second}, newClientsTestStore(t))
 	resolver.lookupIP = func(ctx context.Context, _ string) ([]net.IP, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > time.Second {
@@ -142,7 +157,7 @@ func TestClientResolverDeadlineIncludesDNS(t *testing.T) {
 		}
 		return nil, context.DeadlineExceeded
 	}
-	_, err := resolver.Resolve(context.Background(), "https://client.example/client.json")
+	_, err := resolver.Resolve(context.Background(), "https://client.example/client.json", testMetadataSource)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -159,7 +174,7 @@ func TestClientResolverRejectsLinkLocalDNSResult(t *testing.T) {
 		return []net.IP{net.ParseIP("169.254.1.1")}, nil
 	}
 
-	_, err := resolver.Resolve(context.Background(), "https://link-local.example/client.json")
+	_, err := resolver.Resolve(context.Background(), "https://link-local.example/client.json", testMetadataSource)
 	require.ErrorIs(t, err, ErrUnsafeClientMetadataURL)
 }
 
@@ -218,7 +233,7 @@ func TestClientResolverPinsConnectionToValidatedIPPreventingDNSRebinding(t *test
 		return []net.IP{net.ParseIP(validatedPublicIP)}, nil
 	}
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.NoError(t, err)
 	assert.Equal(t, validatedPublicIP, dialedHost,
 		"the actual TCP connection must be pinned to the validated IP address, not a second, unvalidated resolution of the hostname")
@@ -231,7 +246,7 @@ func TestClientResolverRejectsMismatchedTLSHostname(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(t.Context(), "https://other.example/client.json")
+	_, err := resolver.Resolve(t.Context(), "https://other.example/client.json", testMetadataSource)
 	var hostnameError x509.HostnameError
 	require.ErrorAs(t, err, &hostnameError)
 }
@@ -249,7 +264,7 @@ func TestClientResolverFetchFailsWhenTransportCannotBePinned(t *testing.T) {
 	resolver := NewClientResolver(unpinnable, newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), "https://client.example/client.json")
+	_, err := resolver.Resolve(context.Background(), "https://client.example/client.json", testMetadataSource)
 	require.ErrorIs(t, err, errTransportCannotBePinned)
 }
 
@@ -268,7 +283,7 @@ func TestClientResolverRejectsNonJSONContentType(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.ErrorIs(t, err, ErrClientMetadataInvalid)
 }
 
@@ -282,7 +297,7 @@ func TestClientResolverAcceptsJSONContentTypeWithCharsetParameter(t *testing.T) 
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	client, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	client, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.NoError(t, err)
 	assert.Equal(t, testMetadataClientID, client.ID)
 }
@@ -302,7 +317,7 @@ func TestClientResolverAcceptsValidClientMetadataDocument(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	client, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	client, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.NoError(t, err)
 	assert.Equal(t, testMetadataClientID, client.ID)
 	assert.Equal(t, "Test Client", client.Name)
@@ -310,7 +325,7 @@ func TestClientResolverAcceptsValidClientMetadataDocument(t *testing.T) {
 
 	// A second Resolve within the 15-minute cache window must not issue a
 	// second HTTP request.
-	_, err = resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err = resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, atomic.LoadInt32(&requests))
 }
@@ -327,7 +342,7 @@ func TestClientResolverRefetchesAfterCacheExpiry(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, atomic.LoadInt32(&requests))
 
@@ -339,7 +354,7 @@ func TestClientResolverRefetchesAfterCacheExpiry(t *testing.T) {
 	resolver.cache[testMetadataClientID] = entry
 	resolver.cacheMu.Unlock()
 
-	_, err = resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err = resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, atomic.LoadInt32(&requests))
 }
@@ -354,7 +369,7 @@ func TestClientResolverRejectsResponseOverSizeLimit(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.ErrorIs(t, err, ErrClientMetadataTooLarge)
 }
 
@@ -367,7 +382,7 @@ func TestClientResolverRejectsRedirect(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.ErrorIs(t, err, ErrClientMetadataRedirected)
 }
 
@@ -381,7 +396,7 @@ func TestClientResolverRejectsClientIDMismatch(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.ErrorIs(t, err, ErrClientIDMismatch)
 }
 
@@ -405,7 +420,7 @@ func TestClientResolverRejectsUnsupportedGrantTypes(t *testing.T) {
 			resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 			resolver.lookupIP = publicLookupIP
 
-			_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+			_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 			require.ErrorIs(t, err, ErrUnsupportedGrantType)
 		})
 	}
@@ -423,7 +438,7 @@ func TestClientResolverRejectsUnsupportedResponseTypes(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.ErrorIs(t, err, ErrUnsupportedResponseType)
 }
 
@@ -439,7 +454,7 @@ func TestClientResolverRejectsUnsupportedAuthMethod(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.ErrorIs(t, err, ErrUnsupportedAuthMethod)
 }
 
@@ -453,7 +468,7 @@ func TestClientResolverRejectsNonLoopbackHTTPRedirectURI(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	_, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.ErrorIs(t, err, ErrInvalidRedirectURI)
 }
 
@@ -470,7 +485,7 @@ func TestClientResolverAllowsLoopbackHTTPRedirectURI(t *testing.T) {
 	resolver := NewClientResolver(newLocalizedHTTPClient(t, server), newClientsTestStore(t))
 	resolver.lookupIP = publicLookupIP
 
-	client, err := resolver.Resolve(context.Background(), testMetadataClientID)
+	client, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.NoError(t, err)
 	assert.Contains(t, client.RedirectURIs, "http://127.0.0.1:51820/callback")
 	assert.Contains(t, client.RedirectURIs, "http://localhost:51820/callback")
@@ -489,7 +504,7 @@ func TestClientResolverResolvesDynamicallyRegisteredClient(t *testing.T) {
 
 	resolver := NewClientResolver(http.DefaultClient, store)
 
-	client, err := resolver.Resolve(context.Background(), "dcr-opaque-client-id")
+	client, err := resolver.Resolve(context.Background(), "dcr-opaque-client-id", testMetadataSource)
 	require.NoError(t, err)
 	assert.Equal(t, "DCR Client", client.Name)
 }
@@ -497,7 +512,7 @@ func TestClientResolverResolvesDynamicallyRegisteredClient(t *testing.T) {
 func TestClientResolverResolveUnknownDynamicClientNotFound(t *testing.T) {
 	resolver := NewClientResolver(http.DefaultClient, newClientsTestStore(t))
 
-	_, err := resolver.Resolve(context.Background(), "never-registered")
+	_, err := resolver.Resolve(context.Background(), "never-registered", testMetadataSource)
 	require.ErrorIs(t, err, ErrNotFound)
 }
 
