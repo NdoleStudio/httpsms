@@ -13,8 +13,10 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -86,7 +88,11 @@ func TestMessageHandlerIncoming_ForcesMobileOriginatedType(t *testing.T) {
 	repository := &messageIncomingRepositoryStub{}
 	service := services.NewMessageService(logger, tracer, repository, nil, nil, nil, "http://localhost")
 	validator := validators.NewMessageHandlerValidator(logger, tracer, nil, nil)
-	handler := NewMessageHandler(logger, tracer, validator, nil, service)
+	redisServer := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	limits := services.NewRateLimitService(tracer, logger, client)
+	handler := NewMessageHandler(logger, tracer, validator, nil, service, limits)
 
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
@@ -108,6 +114,23 @@ func TestMessageHandlerIncoming_ForcesMobileOriginatedType(t *testing.T) {
 	require.False(t, repository.searchParams.SortDescending)
 	require.Equal(t, 3, repository.searchParams.Skip)
 	require.Equal(t, 25, repository.searchParams.Limit)
+	resp.Body.Close()
+
+	for range 119 {
+		allowed, _, err := limits.AllowIncomingSearch(t.Context(), "user-id")
+		require.NoError(t, err)
+		require.True(t, allowed)
+	}
+	repository.searchUserID = ""
+	limited, err := app.Test(httptest.NewRequest(http.MethodGet, "/v1/messages/incoming", nil))
+	require.NoError(t, err)
+	defer limited.Body.Close()
+	require.Equal(t, http.StatusTooManyRequests, limited.StatusCode)
+	require.NotEmpty(t, limited.Header.Get("Retry-After"))
+	require.Empty(t, repository.searchUserID)
+	allowed, _, err := limits.AllowIncomingSearch(t.Context(), "other-user")
+	require.NoError(t, err)
+	require.True(t, allowed)
 }
 
 func TestMessageHandlerIncoming_ReturnsUnprocessableEntityForInvalidOwner(t *testing.T) {
@@ -116,7 +139,7 @@ func TestMessageHandlerIncoming_ReturnsUnprocessableEntityForInvalidOwner(t *tes
 	repository := &messageIncomingRepositoryStub{}
 	service := services.NewMessageService(logger, tracer, repository, nil, nil, nil, "http://localhost")
 	validator := validators.NewMessageHandlerValidator(logger, tracer, nil, nil)
-	handler := NewMessageHandler(logger, tracer, validator, nil, service)
+	handler := NewMessageHandler(logger, tracer, validator, nil, service, nil)
 
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {

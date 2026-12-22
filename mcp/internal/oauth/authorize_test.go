@@ -303,6 +303,9 @@ func TestAuthorizationBudgetIsSharedAndRequestsAreSizeBounded(t *testing.T) {
 		return rec
 	}
 	require.Equal(t, http.StatusRequestURITooLong, request(one, strings.Repeat("x", 16384)).Code)
+	invalid := httptest.NewRecorder()
+	one.HandleAuthorize(invalid, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(url.Values{"redirect_uri": {"https://other.example/callback"}}), nil))
+	require.Equal(t, http.StatusBadRequest, invalid.Code)
 	for range 120 {
 		require.Equal(t, http.StatusOK, request(one, "normal-state").Code)
 	}
@@ -310,6 +313,10 @@ func TestAuthorizationBudgetIsSharedAndRequestsAreSizeBounded(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, throttled.Code)
 	require.NotEmpty(t, throttled.Header().Get("Retry-After"))
 	require.NotContains(t, throttled.Body.String(), "transaction_id")
+	registerTestClient(t, store, "another-client", []string{testRedirect})
+	other := httptest.NewRecorder()
+	two.HandleAuthorize(other, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(url.Values{"client_id": {"another-client"}}), nil))
+	require.Equal(t, http.StatusOK, other.Code)
 	redisServer.FastForward(time.Minute + time.Second)
 	require.Equal(t, http.StatusOK, request(two, "normal-state").Code)
 }

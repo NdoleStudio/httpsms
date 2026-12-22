@@ -160,9 +160,9 @@ type Confirmation struct {
 // their record exactly once, atomically: a second call with the same
 // public value returns ErrNotFound.
 type Store interface {
-	// AdmitAuthorization charges a deployment-wide authorization-start budget.
+	// AdmitAuthorization charges a validated client's authorization-start budget.
 	// A positive duration means retry after that interval without starting a transaction.
-	AdmitAuthorization(context.Context) (time.Duration, error)
+	AdmitAuthorization(ctx context.Context, clientID string) (time.Duration, error)
 	AdmitRefresh(ctx context.Context, userID string) (time.Duration, error)
 	PutAuthorizationTransaction(context.Context, AuthorizationTransaction, time.Duration) error
 	GetAuthorizationTransaction(context.Context, string) (AuthorizationTransaction, error)
@@ -204,8 +204,14 @@ end
 return 0
 `)
 
-func (s *RedisStore) AdmitAuthorization(ctx context.Context) (time.Duration, error) {
-	return s.admit(ctx, "httpsms:mcp:oauth:authorize:ratelimit", time.Minute, 120)
+func (s *RedisStore) AdmitAuthorization(ctx context.Context, clientID string) (time.Duration, error) {
+	const prefix = "httpsms:mcp:oauth:authorize:ratelimit"
+	retryAfter, err := s.admit(ctx, hashedKey(prefix+":", clientID), time.Minute, 120)
+	if err != nil || retryAfter > 0 {
+		return retryAfter, err
+	}
+	// Bound total transaction storage even when many clients register.
+	return s.admit(ctx, prefix, time.Minute, 600)
 }
 
 func (s *RedisStore) AdmitRefresh(ctx context.Context, userID string) (time.Duration, error) {

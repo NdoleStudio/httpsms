@@ -237,11 +237,6 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	retryAfter, err := s.store.AdmitAuthorization(r.Context())
-	if !grantBudgetAvailable(w, retryAfter, err) {
-		return
-	}
-
 	client, err := s.resolver.Resolve(r.Context(), clientID)
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client", "client_id could not be resolved")
@@ -281,6 +276,11 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	scopes, err := parseRequestedScopes(query.Get("scope"))
 	if err != nil {
 		s.redirectError(w, r, redirectURI, state, "invalid_scope", err.Error())
+		return
+	}
+
+	retryAfter, err := s.store.AdmitAuthorization(r.Context(), client.ID)
+	if !grantBudgetAvailable(w, retryAfter, err) {
 		return
 	}
 

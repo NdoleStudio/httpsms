@@ -1374,6 +1374,7 @@ func (container *Container) MessageHandler() (handler *handlers.MessageHandler) 
 		container.MessageHandlerValidator(),
 		container.BillingService(),
 		container.MessageService(),
+		container.RateLimitService(),
 	)
 }
 

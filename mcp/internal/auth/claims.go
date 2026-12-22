@@ -14,9 +14,7 @@ type Principal struct {
 	// UserID is the Firebase UID. It is always used as the JWT subject.
 	UserID string
 
-	// Email is the user's Firebase account email. It is included in minted
-	// tokens for observability only; authorization decisions never depend
-	// on it.
+	// Email is available at Firebase sign-in only, not in issued JWTs.
 	Email string
 }
 
@@ -36,9 +34,6 @@ type AccessClaims struct {
 	// ClientID is the OAuth client this MCP access token was issued to. It
 	// is empty for API delegation tokens.
 	ClientID string `json:"client_id,omitempty"`
-
-	// Email is the Firebase account email of the token's subject.
-	Email string `json:"email,omitempty"`
 
 	// Scopes are the scopes granted to this token.
 	Scopes []string `json:"scopes"`

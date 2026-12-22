@@ -50,7 +50,7 @@ func NewVerifier(keys *KeySet) *Verifier {
 // mcpauth.RequireBearerToken. It never logs or returns raw, and the
 // mcpauth.TokenInfo it returns never carries raw or any other secret
 // material -- only the claims already present in an MCP access token
-// (subject, scopes, expiry, client, email).
+// (subject, scopes, expiry, client).
 func (v *Verifier) VerifyMCPToken(_ context.Context, raw string, _ *http.Request) (*mcpauth.TokenInfo, error) {
 	claims, err := v.keys.VerifyAccessToken(raw)
 	if err != nil {
@@ -67,7 +67,7 @@ func (v *Verifier) VerifyMCPToken(_ context.Context, raw string, _ *http.Request
 		Scopes:     claims.Scopes,
 		Expiration: expiration,
 		Extra: map[string]any{
-			tokenInfoPrincipalKey: Principal{UserID: claims.Subject, Email: claims.Email},
+			tokenInfoPrincipalKey: Principal{UserID: claims.Subject},
 			tokenInfoClientIDKey:  claims.ClientID,
 		},
 	}, nil

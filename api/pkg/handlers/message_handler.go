@@ -29,6 +29,7 @@ type MessageHandler struct {
 	billingService *services.BillingService
 	validator      *validators.MessageHandlerValidator
 	service        *services.MessageService
+	rateLimits     *services.RateLimitService
 }
 
 // NewMessageHandler creates a new MessageHandler
@@ -38,6 +39,7 @@ func NewMessageHandler(
 	validator *validators.MessageHandlerValidator,
 	billingService *services.BillingService,
 	service *services.MessageService,
+	rateLimits *services.RateLimitService,
 ) (h *MessageHandler) {
 	return &MessageHandler{
 		logger:         logger.WithService(fmt.Sprintf("%T", h)),
@@ -45,6 +47,7 @@ func NewMessageHandler(
 		validator:      validator,
 		billingService: billingService,
 		service:        service,
+		rateLimits:     rateLimits,
 	}
 }
 
@@ -569,6 +572,7 @@ func (h *MessageHandler) Search(c fiber.Ctx) error {
 // @Failure 	 401    	{object}	responses.Unauthorized
 // @Failure      403    	"MCP token cannot access this API operation"
 // @Failure      422		{object}	responses.UnprocessableEntity
+// @Failure      429      "Incoming message search limit exceeded (120 requests per minute per user)"
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /messages/incoming [get]
 func (h *MessageHandler) Incoming(c fiber.Ctx) error {
@@ -586,7 +590,20 @@ func (h *MessageHandler) Incoming(c fiber.Ctx) error {
 		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching incoming messages")
 	}
 
-	messages, err := h.service.SearchMessages(ctx, request.ToSearchParams(h.userIDFomContext(c)))
+	userID := h.userIDFomContext(c)
+	allowed, retryAfter, err := h.rateLimits.AllowIncomingSearch(ctx, userID)
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot check incoming message search limit"))
+		return h.responseInternalServerError(c)
+	}
+	if !allowed {
+		c.Set(fiber.HeaderRetryAfter, fmt.Sprint(max(1, int((retryAfter+time.Second-1)/time.Second))))
+		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+			"status":  "error",
+			"message": "Incoming message search limit exceeded. Try again after the time indicated by Retry-After.",
+		})
+	}
+	messages, err := h.service.SearchMessages(ctx, request.ToSearchParams(userID))
 	if err != nil {
 		ctxLogger.Error(stacktrace.Propagate(err, "cannot fetch incoming messages"))
 		return h.responseInternalServerError(c)

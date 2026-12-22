@@ -17,7 +17,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags "-s -w -X main.Version=${GIT_COMMIT}" \
     -o /out/mcp-server ./cmd/server
 

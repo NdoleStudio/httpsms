@@ -279,7 +279,6 @@ func (keys *KeySet) baseClaims(issuer string, principal Principal, audience stri
 
 	now := time.Now().UTC()
 	return &AccessClaims{
-		Email:  principal.Email,
 		Scopes: scopes,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    issuer,

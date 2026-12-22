@@ -344,7 +344,9 @@ func TestKeySetVerifyAccessTokenAcceptsItsOwnMCPAccessToken(t *testing.T) {
 	claims, err := keys.VerifyAccessToken(raw)
 	require.NoError(t, err)
 	assert.Equal(t, testFirebaseUserID, claims.Subject)
-	assert.Equal(t, testUserEmail, claims.Email)
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(raw, ".")[1])
+	require.NoError(t, err)
+	assert.NotContains(t, string(payload), `"email"`)
 	assert.Equal(t, []string{"messages:read"}, claims.Scopes)
 	assert.Equal(t, "https://client.example/metadata.json", claims.ClientID)
 }

@@ -1742,6 +1742,9 @@ const docTemplate = `{
                             "$ref": "#/definitions/responses.UnprocessableEntity"
                         }
                     },
+                    "429": {
+                        "description": "Incoming message search limit exceeded (120 requests per minute per user)"
+                    },
                     "500": {
                         "description": "Internal Server Error",
                         "schema": {

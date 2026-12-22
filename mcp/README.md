@@ -112,8 +112,9 @@ test therefore blocks the deploy.
 | `POST /oauth/register` | Legacy Dynamic Client Registration (compatibility only; Client ID Metadata Documents are preferred). |
 | `GET /oauth/authorize`, `POST /oauth/firebase/complete`, `POST /oauth/token` | OAuth authorization-code + PKCE flow. |
 
-Authorization starts are limited across instances to 120 per minute and a
-16 KiB query string. A full budget returns `429` with `Retry-After`; Redis
+Authorization starts are limited across instances to 120 per minute per
+validated client and 600 per minute overall, with a 16 KiB query limit.
+A full budget returns `429` with `Retry-After`; Redis
 unavailability returns `503` without creating a transaction. The browser
 posts consent and the Firebase ID token only to this origin. The completion
 page then navigates to the registered callback with the code or error.

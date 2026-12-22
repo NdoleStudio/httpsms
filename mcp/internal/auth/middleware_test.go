@@ -148,7 +148,7 @@ func TestRequireBearerTokenAcceptsValidTokenAndStoresTokenInfo(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, testFirebaseUserID, resp.Header.Get("X-Test-User-ID"))
-	assert.Equal(t, testUserEmail, resp.Header.Get("X-Test-Principal-Email"))
+	assert.Empty(t, resp.Header.Get("X-Test-Principal-Email"))
 	assert.Equal(t, "client", resp.Header.Get("X-Test-Client-ID"))
 }
 
