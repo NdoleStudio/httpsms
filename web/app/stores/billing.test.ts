@@ -49,6 +49,63 @@ void test('Stripe billing uses the authenticated API with just the selected plan
   ])
 })
 
+void test('Stripe invoice downloads use the signed URL and the payment currency', async () => {
+  const invoice = {
+    id: 'in_paid',
+    created_at: '2026-12-01T00:00:00Z',
+    currency: 'usd',
+    amount_paid: 1100,
+    tax: 100,
+    pdf: 'https://invoice.stripe.com/i/acct_test/in_paid/pdf?s=test',
+  }
+  const { store, calls } = setupStore({
+    data: [invoice, { ...invoice, id: 'in_yen', currency: 'jpy', pdf: '' }],
+  })
+  const [paid, yen] = await store.getStripeInvoices()
+  assert.equal(calls[0]?.path, '/stripe/invoices')
+  assert.equal(paid?.pdf, invoice.pdf)
+  assert.equal(paid?.attributes.tax_formatted, '$1.00')
+  assert.equal(paid?.attributes.total_formatted, '$11.00')
+  assert.match(yen?.attributes.total_formatted ?? '', /1,100$/)
+  assert.ok(!yen?.pdf)
+  for (const pdf of [
+    'http://invoice.stripe.com/invoice',
+    'https://invoice.stripe.com.example.org/invoice',
+  ]) {
+    const { store: invalid } = setupStore({ data: [{ ...invoice, pdf }] })
+    await assert.rejects(() => invalid.getStripeInvoices())
+  }
+})
+
+void test('Stripe invoice amounts use charge units rather than browser display digits', async () => {
+  for (const [currency, amount, tax, totalText, taxText] of [
+    ['afn', 1234, 123, '12.34', '1.23'],
+    ['isk', 1200, 100, '12', '1'],
+    ['ugx', 1200, 100, '12', '1'],
+    ['bhd', 12340, 1230, '12.340', '1.230'],
+  ] as const) {
+    const { store } = setupStore({
+      data: [
+        {
+          id: 'in_paid',
+          created_at: '2026-12-01T00:00:00Z',
+          currency,
+          amount_paid: amount,
+          tax,
+          pdf: '',
+        },
+      ],
+    })
+    const [payment] = await store.getStripeInvoices()
+    assert.ok(payment)
+    assert.equal(
+      payment.attributes.total_formatted.replace(/^\D+/, ''),
+      totalText,
+    )
+    assert.equal(payment.attributes.tax_formatted.replace(/^\D+/, ''), taxText)
+  }
+})
+
 void test('disabled Stripe can still report a reserved account', async () => {
   const data = { enabled: false, portal: false, pending: true, checkout: false }
   const { store } = setupStore({ data })

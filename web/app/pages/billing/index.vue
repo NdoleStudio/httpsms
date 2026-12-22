@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from '#imports'
-import type { StripeBilling } from '~/stores/billing'
+import type { StripeBilling, SubscriptionPayment } from '~/stores/billing'
 import {
   mdiAlert,
   mdiArrowLeft,
@@ -14,15 +14,11 @@ import {
 import type {
   EntitiesUser,
   RequestsUserPaymentInvoice,
-  ResponsesUserSubscriptionPaymentsResponse,
 } from '~~/shared/types/api'
 
 import { countries, getStateOptions } from '~/utils/countries'
 import { getApiErrorMessage } from '~/utils/api-error'
 import { getBlackFridayCheckoutUrl } from '~/utils/black-friday'
-
-type SubscriptionPayment =
-  ResponsesUserSubscriptionPaymentsResponse['data'][number]
 
 definePageMeta({
   middleware: ['auth'],
@@ -71,7 +67,6 @@ const notificationsStore = useNotificationsStore()
 const { formatDecimal, formatTimestamp } = useFilters()
 
 const loading = ref(true)
-const loadingSubscriptionPayments = ref(false)
 const dialog = ref(false)
 const cancellationPending = ref(false)
 const cancellingSubscription = ref(false)
@@ -97,7 +92,22 @@ watch(
   { flush: 'sync' },
 )
 const subscriptionInvoiceDialog = ref(false)
-const payments = ref<ResponsesUserSubscriptionPaymentsResponse | null>(null)
+interface InvoiceHistory {
+  provider: 'lemon' | 'stripe'
+  payments: SubscriptionPayment[]
+  loading: boolean
+  error: string
+}
+const invoiceHistories = ref<InvoiceHistory[]>([])
+const visibleHistories = computed(() =>
+  invoiceHistories.value.filter(
+    (history) =>
+      history.provider === 'lemon' ||
+      history.loading ||
+      history.error ||
+      history.payments.length,
+  ),
+)
 const selectedPayment = ref<SubscriptionPayment | null>(null)
 const invoiceFormName = ref('')
 const invoiceFormAddress = ref('')
@@ -302,6 +312,7 @@ let session = new AbortController()
 let poll: ReturnType<typeof setTimeout> | undefined
 let loadingAccount: AbortSignal | undefined
 let providerRequest = 0
+let invoiceSession = new AbortController()
 
 function resetProvider() {
   clearTimeout(poll)
@@ -309,8 +320,9 @@ function resetProvider() {
   stripe.value = undefined
   statusFailed.value = false
   awaitingPayment.value = false
-  payments.value = null
-  loadingSubscriptionPayments.value = false
+  invoiceSession.abort()
+  invoiceSession = new AbortController()
+  invoiceHistories.value = []
   selectedPayment.value = null
   subscriptionInvoiceDialog.value = false
 }
@@ -408,7 +420,10 @@ async function refreshProvider(
       void pollBilling(signal, returnFrom, retries - 1)
     }, 2000)
   }
-  if (legacySubscription.value) await loadSubscriptionInvoices(signal, request)
+  await Promise.all([
+    legacySubscription.value && loadSubscriptionInvoices('lemon'),
+    (status?.invoices || canManage.value) && loadSubscriptionInvoices('stripe'),
+  ])
 }
 
 async function pollBilling(
@@ -434,22 +449,38 @@ async function pollBilling(
   }
 }
 
-async function loadSubscriptionInvoices(signal: AbortSignal, request: number) {
-  const current = () =>
-    !signal.aborted && request === providerRequest && legacySubscription.value
-  loadingSubscriptionPayments.value = true
+async function loadSubscriptionInvoices(
+  provider: InvoiceHistory['provider'],
+  retry = false,
+) {
+  let history = invoiceHistories.value.find(
+    (item) => item.provider === provider,
+  )
+  if (history && (!retry || history.loading)) return
+  if (!history) {
+    history = reactive<InvoiceHistory>({
+      provider,
+      payments: [],
+      loading: false,
+      error: '',
+    })
+    invoiceHistories.value.push(history)
+  }
+  const { signal } = invoiceSession
+  history.error = ''
+  history.loading = true
   try {
-    const result = await billingStore.indexSubscriptionPayments()
-    if (current()) payments.value = result
+    const result =
+      provider === 'lemon'
+        ? (await billingStore.indexSubscriptionPayments()).data
+        : await billingStore.getStripeInvoices(signal)
+    if (!signal.aborted) history.payments = result
   } catch (error) {
-    if (current()) {
-      notificationsStore.addNotification({
-        message: getApiErrorMessage(error, 'Could not load your invoices.'),
-        type: 'error',
-      })
+    if (!signal.aborted) {
+      history.error = getApiErrorMessage(error, 'Could not load your invoices.')
     }
   } finally {
-    if (current()) loadingSubscriptionPayments.value = false
+    if (!signal.aborted) history.loading = false
   }
 }
 
@@ -1000,11 +1031,21 @@ onBeforeUnmount(resetBilling)
             </VRow>
 
             <!-- Subscription Payments -->
-            <template v-if="legacySubscription">
-              <h4 class="text-headline-large mb-3 mt-8">
-                Subscription Payments
-              </h4>
-              <p class="text-medium-emphasis">
+            <h4
+              v-if="visibleHistories.length"
+              class="text-headline-large mb-3 mt-8"
+            >
+              Subscription Payments
+            </h4>
+            <div
+              v-for="history in visibleHistories"
+              :key="history.provider"
+              class="mb-4"
+            >
+              <p
+                v-if="history.provider === 'lemon'"
+                class="text-medium-emphasis"
+              >
                 This is a list of your last 10 subscription payments made using
                 our payment provider
                 <a
@@ -1014,14 +1055,31 @@ onBeforeUnmount(resetBilling)
                   Lemon Squeezy</a
                 >.
               </p>
+              <p v-else class="text-medium-emphasis">
+                Your most recent subscription payments through Stripe.
+              </p>
+              <VAlert
+                v-if="history.error"
+                type="warning"
+                variant="tonal"
+                class="mt-4"
+              >
+                {{ history.error }}
+                <VBtn
+                  variant="text"
+                  @click="loadSubscriptionInvoices(history.provider, true)"
+                >
+                  Retry
+                </VBtn>
+              </VAlert>
               <VProgressCircular
-                v-if="payments == null && loadingSubscriptionPayments"
+                v-if="history.loading"
                 :size="20"
                 :width="2"
                 color="primary"
                 indeterminate
               />
-              <VTable v-if="payments">
+              <VTable v-if="history.payments.length">
                 <thead>
                   <tr class="text-uppercase">
                     <th v-if="lgAndUp" class="text-left">ID</th>
@@ -1033,7 +1091,7 @@ onBeforeUnmount(resetBilling)
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="payment in payments.data" :key="payment.id">
+                  <tr v-for="payment in history.payments" :key="payment.id">
                     <td v-if="lgAndUp">{{ payment.id }}</td>
                     <td>
                       {{ formatTimestamp(payment.attributes.created_at) }}
@@ -1060,9 +1118,16 @@ onBeforeUnmount(resetBilling)
                     </td>
                     <td class="font-weight-bold">
                       {{ payment.attributes.total_formatted }}
+                      <div
+                        v-if="!lgAndUp"
+                        class="text-body-small font-weight-regular"
+                      >
+                        Tax: {{ payment.attributes.tax_formatted }}
+                      </div>
                     </td>
                     <td class="text-right">
                       <VBtn
+                        v-if="history.provider === 'lemon'"
                         color="primary"
                         size="small"
                         @click="showInvoiceDialog(payment)"
@@ -1070,11 +1135,25 @@ onBeforeUnmount(resetBilling)
                         <VIcon start :icon="mdiInvoice" />
                         Invoice
                       </VBtn>
+                      <VBtn
+                        v-else-if="payment.pdf"
+                        color="primary"
+                        size="small"
+                        :href="payment.pdf"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <VIcon start :icon="mdiDownloadOutline" />
+                        Download Invoice
+                      </VBtn>
+                      <span v-else class="text-medium-emphasis">
+                        PDF unavailable
+                      </span>
                     </td>
                   </tr>
                 </tbody>
               </VTable>
-            </template>
+            </div>
 
             <!-- Usage History -->
             <h4 class="text-headline-large mb-3 mt-8">Usage History</h4>

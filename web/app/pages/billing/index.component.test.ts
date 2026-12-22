@@ -115,16 +115,28 @@ const enabled = { ...disabled, enabled: true, checkout: true }
 const portal = { ...enabled, portal: true, checkout: false }
 const pending = { ...enabled, pending: true, checkout: false }
 const free = { subscription_name: 'free', subscription_id: null }
+const stripeInvoice = {
+  id: 'in_paid',
+  pdf: 'https://invoice.stripe.com/i/acct_test/in_paid/pdf?s=test',
+  attributes: {
+    created_at: '2026-12-01T00:00:00Z',
+    status: 'paid',
+    status_formatted: 'Paid',
+    tax_formatted: '$1.00',
+    total_formatted: '$11.00',
+  },
+}
 
 function mountBilling(
   options: {
     banner?: boolean
     holdInitialLoad?: boolean
     user?: { subscription_name: string; subscription_id: string | null }
-    stripe?: typeof enabled
+    stripe?: typeof enabled & { invoices?: boolean }
     query?: string
     accountReady?: Promise<void>
     getStatus?: () => Promise<typeof enabled>
+    getStripeInvoices?: () => Promise<(typeof stripeInvoice)[]>
     checkout?: () => Promise<string>
   } = {},
 ) {
@@ -201,6 +213,7 @@ function mountBilling(
       calls.portal++
       return Promise.resolve('https://billing.stripe.com/p/session/test_123')
     },
+    getStripeInvoices: options.getStripeInvoices ?? (() => Promise.resolve([])),
     indexSubscriptionPayments: () => {
       calls.invoices++
       return Promise.resolve({ data: [] })
@@ -435,7 +448,7 @@ void test('cancel return leaves checkout available; Upgrade and Continue share a
   assert.equal(calls.loadUser, 1)
 })
 
-void test('Stripe customers including free recovery accounts use the portal, not legacy actions or invoices', async (t) => {
+void test('current and former Stripe customers get direct invoice downloads without legacy actions', async (t) => {
   for (const user of [
     free,
     { subscription_name: '5k-monthly', subscription_id: 'sub_active' },
@@ -443,12 +456,19 @@ void test('Stripe customers including free recovery accounts use the portal, not
     const { app, root, calls, location } = mountBilling({
       user,
       stripe: portal,
+      getStripeInvoices: () => Promise.resolve([stripeInvoice]),
     })
     t.after(() => {
       app.unmount()
     })
     await setImmediate()
     assert.equal(calls.invoices, 0)
+    assert.match(text(root), /Subscription Payments.*Paid.*\$11\.00/)
+    assert.match(text(root), /Tax: \$1\.00/)
+    const [download] = buttons(root, 'Download Invoice')
+    assert.ok(download)
+    assert.equal(download.props.href, stripeInvoice.pdf)
+    assert.equal(download.props.rel, 'noopener noreferrer')
     assert.doesNotMatch(
       text(root),
       /Cancel Plan|Update Plan|Upgrade Plan|Lemon Squeezy|Continue to Stripe/,
@@ -461,6 +481,70 @@ void test('Stripe customers including free recovery accounts use the portal, not
     assert.equal(calls.portal, 1)
     assert.equal(location.href, 'https://billing.stripe.com/p/session/test_123')
   }
+})
+
+void test('a Lemon subscriber retains Stripe downloads without gaining Stripe management', async (t) => {
+  const { app, root, billingStore } = mountBilling({
+    stripe: { ...disabled, invoices: true },
+    getStripeInvoices: () => Promise.resolve([stripeInvoice]),
+  })
+  t.after(() => {
+    app.unmount()
+  })
+  Object.assign(billingStore, {
+    indexSubscriptionPayments: () =>
+      Promise.resolve({
+        data: [
+          {
+            id: '12345',
+            attributes: {
+              ...stripeInvoice.attributes,
+              total_formatted: '$20.00',
+            },
+          },
+        ],
+      }),
+  })
+  await setImmediate()
+  assert.equal(buttons(root, 'Manage billing').length, 0)
+  assert.equal(buttons(root, 'Download Invoice').length, 1)
+  await click(buttons(root, 'Invoice')[0])
+  await vue.nextTick()
+  assert.match(text(root), /Create an invoice for your\s*\$20\.00/)
+})
+
+void test('a failed Stripe invoice request stays visible and retries only invoices', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let attempts = 0
+  const { app, root, calls } = mountBilling({
+    user: { subscription_name: '5k-monthly', subscription_id: 'sub_active' },
+    stripe: portal,
+    query: 'portal',
+    getStripeInvoices: () =>
+      ++attempts === 1
+        ? Promise.reject(new Error('offline'))
+        : Promise.resolve([stripeInvoice]),
+  })
+  t.after(() => {
+    app.unmount()
+  })
+  await setImmediate()
+  assert.match(
+    text(root),
+    /Subscription Payments.*Could not load your invoices/,
+  )
+  assert.equal(buttons(root, 'Manage billing').length, 1)
+  t.mock.timers.tick(2000)
+  await setImmediate()
+  assert.equal(attempts, 1)
+  const statusRequests = calls.status
+  await click(buttons(root, 'Retry')[0])
+  await setImmediate()
+  assert.equal(calls.status, statusRequests)
+  assert.equal(calls.usage, 1)
+  assert.equal(buttons(root, 'Retry').length, 0)
+  assert.doesNotMatch(text(root), /Could not load your invoices/)
+  assert.equal(buttons(root, 'Download Invoice').length, 1)
 })
 
 void test('a free account without a stored plan name can check out', async (t) => {

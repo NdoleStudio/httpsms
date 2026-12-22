@@ -21,11 +21,63 @@ export interface StripeBilling {
   portal: boolean
   pending: boolean
   checkout: boolean
+  invoices?: boolean
 }
 
-function stripeURL(url: string, host: 'checkout' | 'billing') {
-  if (new URL(url).origin !== `https://${host}.stripe.com`) {
-    throw new Error('Invalid Stripe session URL')
+// Stripe charge units differ from Intl display precision (https://docs.stripe.com/currencies).
+const zeroDecimal = new Set([
+  'bif',
+  'clp',
+  'djf',
+  'gnf',
+  'jpy',
+  'kmf',
+  'krw',
+  'mga',
+  'pyg',
+  'rwf',
+  'vnd',
+  'vuv',
+  'xaf',
+  'xof',
+  'xpf',
+])
+const threeDecimal = new Set(['bhd', 'jod', 'kwd', 'omr', 'tnd'])
+
+function stripeChargeDigits(currency: string) {
+  if (zeroDecimal.has(currency)) return 0
+  return threeDecimal.has(currency) ? 3 : 2
+}
+
+interface StripeInvoice {
+  id: string
+  created_at: string
+  amount_paid: number
+  tax: number
+  currency: string
+  pdf: string
+}
+
+export interface SubscriptionPayment {
+  id: string
+  attributes: Pick<
+    ResponsesUserSubscriptionPaymentsResponse['data'][number]['attributes'],
+    | 'created_at'
+    | 'status'
+    | 'status_formatted'
+    | 'tax_formatted'
+    | 'total_formatted'
+  >
+  pdf?: string
+}
+
+function stripeURL(
+  url: string,
+  ...hosts: ('checkout' | 'billing' | 'invoice' | 'pay')[]
+) {
+  const { origin } = new URL(url)
+  if (!hosts.some((host) => origin === `https://${host}.stripe.com`)) {
+    throw new Error('Invalid Stripe URL')
   }
   return url
 }
@@ -72,6 +124,7 @@ export const useBillingStore = defineStore('billing', () => {
       typeof data.portal !== 'boolean' ||
       typeof data.pending !== 'boolean' ||
       typeof data.checkout !== 'boolean' ||
+      (data.invoices !== undefined && typeof data.invoices !== 'boolean') ||
       (!data.enabled && (data.portal || data.checkout)) ||
       (data.pending && data.checkout)
     ) {
@@ -93,6 +146,38 @@ export const useBillingStore = defineStore('billing', () => {
       method: 'POST',
     })
     return stripeURL(data, 'billing')
+  }
+
+  async function getStripeInvoices(
+    signal?: AbortSignal,
+  ): Promise<SubscriptionPayment[]> {
+    const { data } = await apiFetch<{ data: StripeInvoice[] }>(
+      '/stripe/invoices',
+      { signal },
+    )
+    return data.map(({ id, pdf, created_at, currency, tax, amount_paid }) => {
+      const digits = stripeChargeDigits(currency)
+      // ISK and UGX are encoded in hundredths but charged in whole units.
+      const precision = currency === 'isk' || currency === 'ugx' ? 0 : digits
+      const money = new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency,
+        minimumFractionDigits: precision,
+        maximumFractionDigits: precision,
+      })
+      const scale = 10 ** digits
+      return {
+        id,
+        pdf: pdf && stripeURL(pdf, 'invoice', 'pay'),
+        attributes: {
+          created_at,
+          status: 'paid',
+          status_formatted: 'Paid',
+          tax_formatted: money.format(tax / scale),
+          total_formatted: money.format(amount_paid / scale),
+        },
+      }
+    })
   }
 
   async function getSubscriptionUpdateLink(): Promise<string> {
@@ -342,6 +427,7 @@ export const useBillingStore = defineStore('billing', () => {
     getStripeBilling,
     startStripeCheckout,
     openStripePortal,
+    getStripeInvoices,
     getSubscriptionUpdateLink,
     cancelSubscription,
     indexSubscriptionPayments,

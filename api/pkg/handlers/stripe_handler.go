@@ -31,8 +31,20 @@ func (h *StripeHandler) RegisterRoutes(app *fiber.App, auth fiber.Handler) {
 	router := app.Group("stripe")
 	middlewares := []fiber.Handler{auth}
 	h.register(router, fiber.MethodGet, "/status", middlewares, h.status)
+	h.register(router, fiber.MethodGet, "/invoices", middlewares, h.invoices)
 	h.register(router, fiber.MethodPost, "/checkout", middlewares, h.checkout)
 	h.register(router, fiber.MethodPost, "/portal", middlewares, h.portal)
+}
+
+func (h *StripeHandler) invoices(c fiber.Ctx) error {
+	ctx, span := h.tracer.StartFromFiberCtx(c)
+	defer span.End()
+	invoices, err := h.service.Invoices(ctx, h.userIDFomContext(c))
+	if err != nil {
+		return h.failure(c, err)
+	}
+	c.Set(fiber.HeaderCacheControl, "private, no-store")
+	return h.responseOK(c, "Stripe invoices", invoices)
 }
 
 func (h *StripeHandler) status(c fiber.Ctx) error {

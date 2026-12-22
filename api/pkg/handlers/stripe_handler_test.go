@@ -78,9 +78,11 @@ func TestStripeRoutes(t *testing.T) {
 		code               int
 	}{
 		{"GET", "/stripe/status", "", false, 401},
+		{"GET", "/stripe/invoices", "", false, 401},
 		{"POST", "/stripe/portal", "", false, 401},
 		{"POST", "/stripe/checkout", "", false, 401},
 		{"GET", "/stripe/status", "", true, 200},
+		{"GET", "/stripe/invoices", "", true, 403},
 		{"POST", "/stripe/checkout", "{", true, 400},
 		{"POST", "/stripe/checkout", `{"plan":"5k-monthly"}`, true, 403},
 		{"POST", "/stripe/portal", "", true, 403},

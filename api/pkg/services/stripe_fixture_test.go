@@ -313,7 +313,12 @@ func (f *stripeFixture) listInvoiceLines(t *testing.T, w http.ResponseWriter, r 
 }
 
 func (f *stripeFixture) listInvoices(t *testing.T, w http.ResponseWriter, r *http.Request) {
-	assert.Equal(t, "sub_1", r.Form.Get("subscription"))
+	if r.Form.Get("limit") == "10" {
+		assert.Empty(t, r.Form.Get("subscription"))
+		assert.Equal(t, "paid", r.Form.Get("status"))
+	} else {
+		assert.Equal(t, "sub_1", r.Form.Get("subscription"))
+	}
 	assert.Equal(t, "cus_1", r.Form.Get("customer"))
 	if f.failInvoiceLookup {
 		http.Error(w, `{"error":{"message":"invoice lookup failed"}}`, http.StatusServiceUnavailable)

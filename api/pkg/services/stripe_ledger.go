@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/stacktrace"
@@ -12,6 +13,41 @@ import (
 type stripeLedger struct {
 	client *stripe.Client
 	live   bool
+}
+
+func (s *stripeLedger) invoices(ctx context.Context, customerID string) ([]StripeInvoice, error) {
+	// A customer keeps their invoices even after a subscription ends.
+	params := &stripe.InvoiceListParams{Customer: stripe.String(customerID), Status: stripe.String("paid")}
+	params.Limit = stripe.Int64(10)
+	page := s.client.V1Invoices.List(ctx, params)
+	if err := page.Err(); err != nil {
+		return nil, stripeFailure(err, "list Stripe invoices")
+	}
+	invoices := make([]StripeInvoice, 0, len(page.Data()))
+	for _, invoice := range page.Data() {
+		if !stripeInvoiceForCustomer(invoice, customerID, s.live) || invoice.Status != stripe.InvoiceStatusPaid {
+			return nil, stacktrace.NewErrorf("cannot verify paid Stripe invoice")
+		}
+		if stripeInvoiceSubscription(invoice) == "" {
+			continue
+		}
+		var tax int64
+		for _, item := range invoice.TotalTaxes {
+			if item == nil {
+				return nil, stacktrace.NewErrorf("missing Stripe invoice tax")
+			}
+			tax += item.Amount
+		}
+		invoices = append(invoices, StripeInvoice{
+			ID:         invoice.ID,
+			CreatedAt:  time.Unix(invoice.Created, 0).UTC(),
+			AmountPaid: invoice.AmountPaid,
+			Tax:        tax,
+			Currency:   string(invoice.Currency),
+			PDF:        invoice.InvoicePDF,
+		})
+	}
+	return invoices, nil
 }
 
 func (s *stripeLedger) subscription(ctx context.Context, b *entities.StripeBilling) (*stripe.Subscription, error) {
