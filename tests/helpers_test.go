@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	mathrand "math/rand/v2"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -76,7 +75,7 @@ func newWireMockClient() *wiremock.Client {
 const phoneNumberPoolSize = 4_000_000
 
 var (
-	phoneNumberStart = mathrand.Uint32N(phoneNumberPoolSize)
+	phoneNumberStart = uuid.New().ID() % phoneNumberPoolSize
 	phoneNumberCount atomic.Uint32
 )
 
