@@ -41,7 +41,7 @@ func (s *stripeSubscriptions) checkDeletion(ctx context.Context, b *entities.Str
 
 // Portal cancellations keep the subscription active through its paid period.
 func stripeStopsBeforeRenewal(sub *stripe.Subscription) bool {
-	if sub.Status != stripe.SubscriptionStatusActive {
+	if sub.Status != stripe.SubscriptionStatusActive && sub.Status != stripe.SubscriptionStatusTrialing {
 		return false
 	}
 	if sub.CancelAt == 0 {
@@ -74,15 +74,71 @@ func (s *stripeSubscriptions) reconcile(ctx context.Context, user *entities.User
 	return s.applySubscription(ctx, user, b, sub)
 }
 
+// adoptMigrated records what the Lemon customer already paid for, then applies
+// the current Stripe state. The caller must reconcile again once this is saved.
+func (s *stripeSubscriptions) adoptMigrated(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	sub, err := s.ledger.subscription(ctx, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot verify migrated subscription")
+	}
+	if stripeTerminated(sub) {
+		user.SubscriptionID = &sub.ID // Reconciling ends access after the customer is claimed.
+		return nil
+	}
+	item, err := s.singleItem(sub)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot identify migrated price")
+	}
+	// Users cannot change plans in Stripe until their account is linked.
+	if plan := s.prices.planForSubscription(item.Price.ID, b.Plan); plan != "" && plan != b.Plan {
+		return stacktrace.NewErrorf("migrated Stripe subscription [%s] is on plan [%s] instead of [%s]", sub.ID, plan, b.Plan)
+	}
+	b.MigratedPriceID, b.MigratedPeriodEnd = item.Price.ID, item.CurrentPeriodEnd
+	if sub.LatestInvoice != nil && sub.LatestInvoice.Status != stripe.InvoiceStatusPaid {
+		b.MigratedPeriodEnd = lemonPaidThrough(user, item.CurrentPeriodStart)
+	}
+	if err := s.applySubscription(ctx, user, b, sub); err != nil {
+		return err
+	}
+	if hasLemonSubscription(user) {
+		return stacktrace.NewErrorf("migrated Stripe subscription [%s] is not ready in state [%s]", sub.ID, sub.Status)
+	}
+	return nil
+}
+
+// endMigrated ends access for a subscription whose customer cannot be linked.
+// The account can then subscribe again with a customer of its own.
+func (s *stripeSubscriptions) endMigrated(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	sub, err := s.ledger.subscription(ctx, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot verify migrated subscription")
+	}
+	if !stripeTerminated(sub) {
+		return stacktrace.Propagatef(errStripeCustomerTaken, "cancel subscription [%s] in Stripe and resend this event once it ends", sub.ID)
+	}
+	endStripeAccess(user)
+	return nil
+}
+
+func lemonPaidThrough(user *entities.User, fallback int64) int64 {
+	switch {
+	case user.SubscriptionRenewsAt != nil:
+		return user.SubscriptionRenewsAt.Unix()
+	case user.SubscriptionEndsAt != nil:
+		return user.SubscriptionEndsAt.Unix()
+	}
+	return fallback
+}
+
 func (s *stripeSubscriptions) applySubscription(ctx context.Context, user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription) error {
 	if stripeTerminated(sub) || sub.Status == "unpaid" {
 		return s.revokeSubscription(ctx, user, b, sub)
 	}
-	item, err := s.subscriptionItem(sub)
+	item, err := s.subscriptionItem(sub, b)
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot determine Stripe subscription item")
 	}
-	paid, err := s.confirmedItem(ctx, sub, item, b, user.SubscriptionName)
+	paid, err := s.confirmedItem(ctx, sub, item, b)
 	if err != nil {
 		return stacktrace.Propagatef(err, "cannot determine paid Stripe plan")
 	}
@@ -99,8 +155,7 @@ func (s *stripeSubscriptions) applySubscription(ctx context.Context, user *entit
 }
 
 func (s *stripeSubscriptions) revokeSubscription(ctx context.Context, user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription) error {
-	user.SubscriptionID, user.SubscriptionName, user.SubscriptionStatus = nil, entities.SubscriptionNameFree, nil
-	user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, nil
+	endStripeAccess(user)
 	b.Pending = false
 	if stripeTerminated(sub) {
 		return s.releaseIfSettled(ctx, b, sub.LatestInvoice)
@@ -108,7 +163,12 @@ func (s *stripeSubscriptions) revokeSubscription(ctx context.Context, user *enti
 	return nil
 }
 
-func (s *stripeSubscriptions) subscriptionItem(sub *stripe.Subscription) (*stripe.SubscriptionItem, error) {
+func endStripeAccess(user *entities.User) {
+	user.SubscriptionID, user.SubscriptionName, user.SubscriptionStatus = nil, entities.SubscriptionNameFree, nil
+	user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, nil
+}
+
+func (s *stripeSubscriptions) singleItem(sub *stripe.Subscription) (*stripe.SubscriptionItem, error) {
 	if sub.Items == nil || sub.Items.HasMore || len(sub.Items.Data) != 1 {
 		return nil, stacktrace.NewErrorf("expected a single Stripe subscription price")
 	}
@@ -116,20 +176,48 @@ func (s *stripeSubscriptions) subscriptionItem(sub *stripe.Subscription) (*strip
 	if item == nil || item.Quantity != 1 || !stripePriceMatchesMode(item.Price, s.ledger.live) {
 		return nil, stacktrace.NewErrorf("expected a single Stripe subscription price")
 	}
-	if s.prices.plan(item.Price.ID) == "" {
+	return item, nil
+}
+
+func (s *stripeSubscriptions) subscriptionItem(sub *stripe.Subscription, b *entities.StripeBilling) (*stripe.SubscriptionItem, error) {
+	item, err := s.singleItem(sub)
+	if err != nil {
+		return nil, err
+	}
+	if s.planFor(item.Price.ID, b) == "" {
 		return nil, stacktrace.NewErrorf("unknown Stripe price; check STRIPE_PRICE_IDS")
 	}
 	return item, nil
 }
 
-func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Subscription, item *stripe.SubscriptionItem, b *entities.StripeBilling, current entities.SubscriptionName) (paidSubscriptionItem, error) {
+// Lemon Squeezy creates a separate price for each subscription it migrates.
+func (s *stripeSubscriptions) planFor(price string, b *entities.StripeBilling) entities.SubscriptionName {
+	if plan := s.prices.planForSubscription(price, b.Plan); plan != "" {
+		return plan
+	}
+	if price != "" && price == b.MigratedPriceID {
+		return b.Plan
+	}
+	return ""
+}
+
+func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Subscription, item *stripe.SubscriptionItem, b *entities.StripeBilling) (paidSubscriptionItem, error) {
+	migrated := paidSubscriptionItem{price: b.MigratedPriceID, end: b.MigratedPeriodEnd}
 	switch sub.Status {
 	case "incomplete":
 		return paidSubscriptionItem{}, nil
+	case "trialing":
+		if !b.Migrated() {
+			return paidSubscriptionItem{}, stacktrace.NewErrorf("unsupported Stripe subscription status [%s]", sub.Status)
+		}
+		// Nothing is charged before the first renewal, so keep the Lemon plan.
+		migrated.end = item.CurrentPeriodEnd
+		return migrated, nil
 	case "active":
-		// An unseen zero-value proration needs paid history, not the requested price.
-		preferred := b.ConfirmedPrice(sub.LatestInvoice.ID, "")
-		paid, err := s.ledger.paidItem(ctx, sub.LatestInvoice, preferred)
+		if sub.LatestInvoice == nil {
+			return migrated, nil
+		}
+		paid, err := s.ledger.paidItem(ctx, sub.LatestInvoice)
 		if err != nil {
 			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read latest subscription invoice")
 		}
@@ -143,11 +231,16 @@ func (s *stripeSubscriptions) confirmedItem(ctx context.Context, sub *stripe.Sub
 		return paidSubscriptionItem{}, stacktrace.NewErrorf("unsupported Stripe subscription status [%s]", sub.Status)
 	}
 	// An active subscription can have an unpaid proration as its latest invoice.
-	return s.ledger.lastPaidItem(ctx, b, s.prices.price(current))
+	paid, err := s.ledger.lastPaidItem(ctx, b)
+	if err == nil && paid.price == "" {
+		// The last payment was made through Lemon Squeezy.
+		return migrated, nil
+	}
+	return paid, err
 }
 
 func (s *stripeSubscriptions) grantSubscription(user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription, item *stripe.SubscriptionItem, paid paidSubscriptionItem) error {
-	plan := s.prices.planForSubscription(paid.price, b.Plan)
+	plan := s.planFor(paid.price, b)
 	if plan == "" {
 		return stacktrace.NewErrorf("unknown last paid subscription price")
 	}
@@ -165,7 +258,7 @@ func (s *stripeSubscriptions) grantSubscription(user *entities.User, b *entities
 	} else if b.BillingAnchorDay == 0 && paid.price == item.Price.ID {
 		b.BillingAnchorDay = stripeAnchorDay(sub, b.BillingAnchorDay)
 	}
-	b.PaidInvoiceID, b.PaidPriceID = paid.invoiceID, paid.price
+	b.PaidInvoiceID = paid.invoiceID
 	end := time.Unix(paid.end, 0).UTC()
 	user.SubscriptionName = plan
 	user.SubscriptionID = &sub.ID

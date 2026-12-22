@@ -57,37 +57,34 @@ func (s *stripeLedger) subscription(ctx context.Context, b *entities.StripeBilli
 	if err != nil {
 		return nil, stripeFailure(err, "retrieve Stripe subscription")
 	}
-	if sub == nil || sub.Livemode != s.live || sub.ID != b.SubscriptionID || sub.Customer == nil || sub.Customer.ID != b.CustomerID || sub.Metadata["user_id"] != b.UserID.String() {
+	if sub == nil || sub.Livemode != s.live || sub.ID != b.SubscriptionID || sub.Customer == nil || sub.Customer.ID != b.CustomerID || !stripeSubscriptionOwned(sub, b) {
 		return nil, stacktrace.NewErrorf("cannot verify Stripe subscription ownership")
 	}
 	invoice := sub.LatestInvoice
+	if invoice == nil && b.Migrated() {
+		return sub, nil // Stripe sends the first invoice at the next renewal.
+	}
 	if !stripeInvoiceOwned(invoice, b, s.live) {
 		return nil, stacktrace.NewErrorf("cannot verify latest Stripe subscription invoice")
 	}
 	return sub, nil
 }
 
-func (s *stripeLedger) paidItem(ctx context.Context, invoice *stripe.Invoice, preferredPrice string) (paidSubscriptionItem, error) {
-	selection, err := s.paidLines(ctx, invoice)
-	if err != nil {
-		return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot identify paid invoice item")
-	}
-	paid := selection.resolve(preferredPrice)
-	if selection.anchorDay != 0 {
-		paid.anchorDay, paid.anchorInvoiceID = selection.anchorDay, selection.invoiceID
-	}
-	return paid, nil
+// Lemon Squeezy does not add our metadata to the subscriptions it migrates.
+func stripeSubscriptionOwned(sub *stripe.Subscription, b *entities.StripeBilling) bool {
+	owner := sub.Metadata["user_id"]
+	return owner == b.UserID.String() || (owner == "" && b.Migrated())
 }
 
-func (s *stripeLedger) paidLines(ctx context.Context, invoice *stripe.Invoice) (invoiceSelection, error) {
+func (s *stripeLedger) paidItem(ctx context.Context, invoice *stripe.Invoice) (paidSubscriptionItem, error) {
 	if invoice.Status != "paid" {
-		return invoiceSelection{}, nil
+		return paidSubscriptionItem{}, nil
 	}
 	lines, err := s.invoiceLines(ctx, invoice)
 	if err != nil {
-		return invoiceSelection{}, stacktrace.Propagatef(err, "cannot read Stripe invoice lines")
+		return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read Stripe invoice lines")
 	}
-	return selectInvoiceLines(invoice, lines), nil
+	return paidInvoiceItem(invoice, lines), nil
 }
 
 func (s *stripeLedger) invoiceLines(ctx context.Context, invoice *stripe.Invoice) ([]*stripe.InvoiceLineItem, error) {
@@ -125,8 +122,8 @@ func stripeInvoicesByStatus(b *entities.StripeBilling, status string) *stripe.In
 
 // The newest paid tier may be a proration. Only a full recurring line can
 // establish the current usage anchor, independently of the selected tier.
-func (s *stripeLedger) lastPaidItem(ctx context.Context, b *entities.StripeBilling, knownPrice string) (paidSubscriptionItem, error) {
-	var history []invoiceSelection
+func (s *stripeLedger) lastPaidItem(ctx context.Context, b *entities.StripeBilling) (paidSubscriptionItem, error) {
+	var paid paidSubscriptionItem
 	params := stripeInvoicesByStatus(b, "paid")
 	for invoice, err := range s.client.V1Invoices.List(ctx, params).All(ctx) {
 		if err != nil {
@@ -135,25 +132,30 @@ func (s *stripeLedger) lastPaidItem(ctx context.Context, b *entities.StripeBilli
 		if !stripeInvoiceOwned(invoice, b, s.live) {
 			return paidSubscriptionItem{}, stacktrace.NewErrorf("cannot verify paid subscription history")
 		}
-		selection, err := s.paidLines(ctx, invoice)
+		item, err := s.paidItem(ctx, invoice)
 		if err != nil {
 			return paidSubscriptionItem{}, stacktrace.Propagatef(err, "cannot read paid invoice history")
 		}
-		selection.preserveAnchor(b)
-		history = append(history, selection)
-		if selection.anchorDay != 0 {
+		item.preserveAnchor(b)
+		if paid.price == "" {
+			paid = item
+		}
+		if item.anchorDay != 0 {
+			paid.anchorDay, paid.anchorInvoiceID = item.anchorDay, item.anchorInvoiceID
 			break
 		}
 	}
-	return resolvePaidHistory(history, b, knownPrice), nil
+	return paid, nil
 }
 
 // Stopping automatic collection does not prevent manual finalization or payment.
 func (s *stripeLedger) settled(ctx context.Context, b *entities.StripeBilling, latest *stripe.Invoice) (bool, error) {
-	switch latest.Status {
-	case "paid", "void", "uncollectible":
-	default:
-		return false, nil
+	if latest != nil {
+		switch latest.Status {
+		case "paid", "void", "uncollectible":
+		default:
+			return false, nil
+		}
 	}
 	// A draft can become open between reads, never the reverse.
 	for _, status := range []string{"draft", "open"} {

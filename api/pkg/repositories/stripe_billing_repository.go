@@ -31,6 +31,18 @@ func (r *StripeBillingRepository) UserID(ctx context.Context, customerID string)
 	return state.UserID, nil
 }
 
+// Processed reports whether an event was already recorded.
+func (r *StripeBillingRepository) Processed(ctx context.Context, eventID string) (bool, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+	var event entities.StripeEvent
+	result := r.db.WithContext(ctx).Where("id = ?", eventID).Limit(1).Find(&event)
+	if result.Error != nil {
+		return false, r.tracer.WrapErrorSpan(span, stacktrace.Propagatef(result.Error, "cannot look up billing event [%s]", eventID))
+	}
+	return result.RowsAffected > 0, nil
+}
+
 type StripeUpdate func(*entities.User, *entities.StripeBilling) error
 
 const ErrCodeStripeSettlementPending = stacktrace.ErrorCode(1001)

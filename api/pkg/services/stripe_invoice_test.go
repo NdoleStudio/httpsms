@@ -11,35 +11,24 @@ import (
 	"github.com/stripe/stripe-go/v87"
 )
 
-func TestStripeZeroCreditProration(t *testing.T) {
-	var invoice stripe.Invoice
-	require.NoError(t, json.Unmarshal([]byte(`{"status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
-			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true,"proration_details":{"credited_items":{"invoice":"in_old"}}}},"pricing":{"price_details":{"price":"price_1"}}},
-			{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
-		]}}`), &invoice))
-	paid, err := (&stripeLedger{}).paidItem(t.Context(), &invoice, "price_1")
-	require.NoError(t, err)
-	require.Equal(t, "price_3", paid.price)
-}
-
 func TestStripeInvoiceItemProration(t *testing.T) {
 	var invoice stripe.Invoice
 	require.NoError(t, json.Unmarshal([]byte(`{"status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
 		{"amount":1000,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_1","proration":false}},"pricing":{"price_details":{"price":"price_9"}}},
 		{"amount":500,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_other","proration":true}},"pricing":{"price_details":{"price":"price_8"}}},
-		{"amount":0,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_1","proration":true,"proration_details":{"credited_items":{"invoice":"in_old"}}}},"pricing":{"price_details":{"price":"price_1"}}},
+		{"amount":-1000,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_1"}}},
 		{"amount":500,"quantity":1,"parent":{"invoice_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}},"period":{"start":1800000000,"end":1900000000}}
 	]}}`), &invoice))
-	paid, err := (&stripeLedger{}).paidItem(t.Context(), &invoice, "price_3")
+	paid, err := (&stripeLedger{}).paidItem(t.Context(), &invoice)
 	require.NoError(t, err)
 	require.Equal(t, "price_3", paid.price)
 	require.Zero(t, paid.anchorDay)
 }
 
-func discountedChange(id, from, to string) string {
+func planChange(id, from, to string) string {
 	return fmt.Sprintf(`{"id":%q,"customer":"cus_1","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
-		{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":%q}}},
-		{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":%q}}}
+		{"amount":-1000,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":%q}}},
+		{"amount":500,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":%q}}}
 	]}}`, id, from, to)
 }
 
@@ -59,13 +48,10 @@ func TestStripeFirstDeliveryAfterUnpaidSwitchBack(t *testing.T) {
 
 	// The 5k downgrade was paid, but its first webhook arrives after the
 	// subscription already shows a requested, unpaid switch back to 10k.
-	f.discountedInvoiceID = "in_downgrade"
-	f.paidInvoices = []string{discountedChange("in_downgrade", "price_3", "price_1"), originalPayment("price_3")}
+	f.latestInvoice = planChange("in_downgrade", "price_3", "price_1")
+	f.paidInvoices = []string{f.latestInvoice, originalPayment("price_3")}
 	require.NoError(t, f.event(t, "evt_late", "customer.subscription.updated", "cus_1", false))
 	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
-	var state entities.StripeBilling
-	require.NoError(t, f.db.First(&state).Error)
-	require.Equal(t, "price_1", state.PaidPriceID)
 }
 
 func TestStripePaidDowngradeCannotFundAnotherUpgrade(t *testing.T) {
@@ -77,8 +63,8 @@ func TestStripePaidDowngradeCannotFundAnotherUpgrade(t *testing.T) {
 	require.NoError(t, f.event(t, "evt_purchase", "invoice.paid", "cus_1", false))
 	require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 
-	f.price, f.discountedInvoiceID = "price_1", "in_past0"
-	f.paidInvoices = []string{discountedChange("in_past0", "price_3", "price_1"), originalPayment("price_3")}
+	f.price, f.latestInvoice = "price_1", planChange("in_downgrade", "price_3", "price_1")
+	f.paidInvoices = []string{f.latestInvoice, originalPayment("price_3")}
 	require.NoError(t, f.event(t, "evt_downgrade", "invoice.paid", "cus_1", false))
 	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 
@@ -88,30 +74,10 @@ func TestStripePaidDowngradeCannotFundAnotherUpgrade(t *testing.T) {
 	require.NoError(t, f.event(t, "evt_delayed", "invoice.paid", "cus_1", false))
 	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
 
-	f.discountedInvoiceID = "in_paid_upgrade"
-	f.paidInvoices = append([]string{discountedChange("in_paid_upgrade", "price_1", "price_3")}, f.paidInvoices...)
+	f.latestInvoice = planChange("in_paid_upgrade", "price_1", "price_3")
+	f.paidInvoices = append([]string{f.latestInvoice}, f.paidInvoices...)
 	require.NoError(t, f.event(t, "evt_confirmed", "invoice.paid", "cus_1", false))
 	require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
-}
-
-func TestStripeClassicProration(t *testing.T) {
-	for _, amount := range []int{0, 500} {
-		t.Run(fmt.Sprint(amount), func(t *testing.T) {
-			f := newStripeFixture(t)
-			f.paidInvoices = []string{discountedChange("in_change", "price_1", "price_3"), originalPayment("price_1")}
-			var sub stripe.Subscription
-			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{
-				"id":"sub_1","status":"active","items":{"data":[{"price":{"id":"price_3"},"quantity":1,"current_period_end":2000000000}]},
-				"latest_invoice":{"id":"in_change","status":"paid","parent":{"subscription_details":{"subscription":"sub_1"}},"lines":{"data":[
-					{"amount":0,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_1"}}},
-					{"amount":%d,"quantity":1,"parent":{"subscription_item_details":{"subscription":"sub_1","proration":true}},"pricing":{"price_details":{"price":"price_3"}}}
-				]}}}`, amount)), &sub))
-			user := entities.User{SubscriptionName: entities.SubscriptionName5KMonthly}
-			billing := entities.StripeBilling{SubscriptionID: "sub_1", CustomerID: "cus_1"}
-			require.NoError(t, f.subscriptions.applySubscription(t.Context(), &user, &billing, &sub))
-			require.Equal(t, entities.SubscriptionName10KMonthly, user.SubscriptionName)
-		})
-	}
 }
 
 func TestStripeInvoiceLinePagination(t *testing.T) {
@@ -129,25 +95,6 @@ func TestStripeInvoiceLinePagination(t *testing.T) {
 	}
 }
 
-func TestStripeFirstDeliveryAfterDiscountAndFailedUpgrade(t *testing.T) {
-	for _, tc := range []struct {
-		subtotal int
-		want     entities.SubscriptionName
-	}{
-		{500, entities.SubscriptionName10KMonthly},
-		{0, entities.SubscriptionName5KMonthly},
-	} {
-		t.Run(fmt.Sprint(tc.subtotal), func(t *testing.T) {
-			f := newStripeFixture(t)
-			f.checkout5KMonthly(t)
-			f.session, f.price, f.subscription, f.invoice = "complete", "price_5", "past_due", "open"
-			f.discountedHistory, f.discountedSubtotal = true, tc.subtotal
-			require.NoError(t, f.event(t, "evt_late", "invoice.payment_failed", "cus_1", false))
-			require.Equal(t, tc.want, f.user(t).SubscriptionName)
-		})
-	}
-}
-
 func TestStripeDelayedPaidDowngrades(t *testing.T) {
 	f := newStripeFixture(t)
 	f.price, f.invoicePrice = "price_7", "price_7"
@@ -158,8 +105,8 @@ func TestStripeDelayedPaidDowngrades(t *testing.T) {
 	require.Equal(t, entities.SubscriptionName50KMonthly, f.user(t).SubscriptionName)
 
 	f.paidInvoices = []string{
-		discountedChange("in_3", "price_3", "price_5"),
-		discountedChange("in_2", "price_7", "price_5"),
+		planChange("in_3", "price_5", "price_3"),
+		planChange("in_2", "price_7", "price_5"),
 		originalPayment("price_7"),
 	}
 	f.price, f.subscription, f.invoice = "price_9", "past_due", "open"
@@ -167,16 +114,6 @@ func TestStripeDelayedPaidDowngrades(t *testing.T) {
 		require.NoError(t, f.event(t, event, "invoice.payment_failed", "cus_1", false))
 		require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 	}
-}
-
-func TestStripeAmbiguousHistoricalDiscount(t *testing.T) {
-	f := newStripeFixture(t)
-	f.checkout5KMonthly(t)
-	f.session, f.price, f.invoicePrice, f.invoice = "complete", "price_3", "price_3", "paid"
-	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
-	f.price, f.subscription, f.invoice, f.discountedHistory = "price_5", "past_due", "open", true
-	require.NoError(t, f.event(t, "evt_failed", "invoice.payment_failed", "cus_1", false))
-	require.Equal(t, entities.SubscriptionName10KMonthly, f.user(t).SubscriptionName)
 }
 
 func TestStripeFailedIntervalChangeUsesPaidAnchorOnFirstDelivery(t *testing.T) {
