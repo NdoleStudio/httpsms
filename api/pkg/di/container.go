@@ -338,11 +338,12 @@ func (container *Container) DedicatedDB() (db *gorm.DB) {
 	}
 
 	container.logger.Debug(fmt.Sprintf("Running migrations for dedicated [%T]", db))
-	if err = db.AutoMigrate(&entities.Heartbeat{}); err != nil {
+	migrationDB := repositories.NewGormMigrationDB(db)
+	if err = migrationDB.AutoMigrate(&entities.Heartbeat{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Heartbeat{}))
 	}
 
-	if err = db.AutoMigrate(&entities.HeartbeatMonitor{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.HeartbeatMonitor{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.HeartbeatMonitor{}))
 	}
 
@@ -421,71 +422,58 @@ func (container *Container) DB() (db *gorm.DB) {
 
 	container.logger.Debug(fmt.Sprintf("Running migrations for %T", db))
 
-	// CockroachDB needs these constraints before GORM attempts to drop them.
-	if os.Getenv("DATABASE_MIGRATION_CONSTRAINT_FIX") == "1" {
-		for _, repair := range []string{
-			"ALTER TABLE IF EXISTS users ADD CONSTRAINT IF NOT EXISTS uni_users_api_key CHECK (api_key IS NOT NULL)",
-			"ALTER TABLE IF EXISTS phone_api_keys ADD CONSTRAINT IF NOT EXISTS uni_phone_api_keys_api_key CHECK (api_key IS NOT NULL)",
-			"ALTER TABLE IF EXISTS discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (server_id IS NOT NULL)",
-			"ALTER TABLE IF EXISTS stripe_billings ADD CONSTRAINT IF NOT EXISTS uni_stripe_billings_customer_id CHECK (customer_id IS NOT NULL)",
-		} {
-			if err = db.Exec(repair).Error; err != nil {
-				container.logger.Fatal(stacktrace.Propagatef(err, "cannot repair migration constraint: %s", repair))
-			}
-		}
-	}
-
-	if err = db.AutoMigrate(&entities.Message{}); err != nil {
+	migrationDB := repositories.NewGormMigrationDB(db)
+	if err = migrationDB.AutoMigrate(&entities.Message{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Message{}))
 	}
 
-	if err = db.AutoMigrate(&entities.MessageThread{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.MessageThread{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.MessageThread{}))
 	}
 
-	if err = db.AutoMigrate(&entities.User{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.User{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.User{}))
 	}
 
 	if stripeConfig().Enabled() {
-		if err = db.AutoMigrate(&entities.StripeBilling{}, &entities.StripeEvent{}); err != nil {
+		if err = migrationDB.AutoMigrate(&entities.StripeBilling{}, &entities.StripeEvent{}); err != nil {
 			container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate Stripe billing state"))
 		}
 	}
 
-	if err = db.AutoMigrate(&entities.MessageSendSchedule{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.MessageSendSchedule{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.MessageSendSchedule{}))
 	}
 
-	if err = db.AutoMigrate(&entities.Phone{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.Phone{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Phone{}))
 	}
 
-	if err = db.AutoMigrate(&entities.PhoneNotification{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.PhoneNotification{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.PhoneNotification{}))
 	}
 
-	if err = db.AutoMigrate(&entities.BillingUsage{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.BillingUsage{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.BillingUsage{}))
 	}
 
-	if err = db.AutoMigrate(&entities.Webhook{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.Webhook{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Webhook{}))
 	}
 
-	if err = db.AutoMigrate(&entities.Discord{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.Discord{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Discord{}))
 	}
 
-	if err = db.AutoMigrate(&entities.Integration3CX{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.Integration3CX{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Integration3CX{}))
 	}
 
-	if err = db.AutoMigrate(&entities.PhoneAPIKey{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.PhoneAPIKey{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.PhoneAPIKey{}))
 	}
 
-	if err = db.AutoMigrate(&entities.Contact{}); err != nil {
+	if err = migrationDB.AutoMigrate(&entities.Contact{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Contact{}))
 	}
 
