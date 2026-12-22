@@ -93,6 +93,14 @@ func (s *stripeSubscriptions) adoptMigrated(ctx context.Context, user *entities.
 	if plan := s.prices.planForSubscription(item.Price.ID, b.Plan); plan != "" && plan != b.Plan {
 		// The price already changed in Stripe. Only a paid invoice can grant its plan.
 		b.MigratedPriceID = "lemon:" + b.LemonSubscriptionID
+		// A renewal paid before the change still uses the original price.
+		paid, err := s.ledger.lastPaidItem(ctx, b, "")
+		if err != nil {
+			return stacktrace.Propagatef(err, "cannot find the original migrated price")
+		}
+		if paid.price != "" && s.planFor(paid.price, b) == "" {
+			b.MigratedPriceID = paid.price
+		}
 	}
 	if sub.LatestInvoice != nil && sub.LatestInvoice.Status != stripe.InvoiceStatusPaid {
 		b.MigratedPeriodEnd = lemonPaidThrough(user, item.CurrentPeriodStart)
@@ -103,6 +111,20 @@ func (s *stripeSubscriptions) adoptMigrated(ctx context.Context, user *entities.
 	if hasLemonSubscription(user) {
 		return stacktrace.NewErrorf("migrated Stripe subscription [%s] is not ready in state [%s]", sub.ID, sub.Status)
 	}
+	return nil
+}
+
+// endMigrated ends access for a subscription whose customer cannot be linked.
+// The account can then subscribe again with a customer of its own.
+func (s *stripeSubscriptions) endMigrated(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	sub, err := s.ledger.subscription(ctx, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot verify migrated subscription")
+	}
+	if !stripeTerminated(sub) {
+		return stacktrace.Propagatef(errStripeCustomerTaken, "cancel subscription [%s] in Stripe and resend this event once it ends", sub.ID)
+	}
+	endStripeAccess(user)
 	return nil
 }
 
@@ -141,13 +163,17 @@ func (s *stripeSubscriptions) applySubscription(ctx context.Context, user *entit
 }
 
 func (s *stripeSubscriptions) revokeSubscription(ctx context.Context, user *entities.User, b *entities.StripeBilling, sub *stripe.Subscription) error {
-	user.SubscriptionID, user.SubscriptionName, user.SubscriptionStatus = nil, entities.SubscriptionNameFree, nil
-	user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, nil
+	endStripeAccess(user)
 	b.Pending = false
 	if stripeTerminated(sub) {
 		return s.releaseIfSettled(ctx, b, sub.LatestInvoice)
 	}
 	return nil
+}
+
+func endStripeAccess(user *entities.User) {
+	user.SubscriptionID, user.SubscriptionName, user.SubscriptionStatus = nil, entities.SubscriptionNameFree, nil
+	user.SubscriptionRenewsAt, user.SubscriptionEndsAt = nil, nil
 }
 
 func (s *stripeSubscriptions) singleItem(sub *stripe.Subscription) (*stripe.SubscriptionItem, error) {

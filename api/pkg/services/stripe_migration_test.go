@@ -152,6 +152,18 @@ func TestStripeMigrationUnpaidUpgradeBeforeLink(t *testing.T) {
 	}
 }
 
+func TestStripeMigrationUnpaidUpgradeAfterPaidRenewal(t *testing.T) {
+	f := newStripeMigrationFixture(t)
+	f.price, f.latestInvoice = "price_3", migratedInvoice("in_2", "open", "price_3")
+	f.paidInvoices = []string{migratedInvoice("in_1", "paid", "price_migrated")}
+	require.NoError(t, f.migrate(t, "158"))
+	f.requirePaid(t, entities.SubscriptionNameProMonthly, 2000000000)
+
+	f.latestInvoice = migratedInvoice("in_2", "paid", "price_3")
+	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+	f.requirePaid(t, entities.SubscriptionNameUltraMonthly, 2000000000)
+}
+
 // Stripe events sent before the link commits have no owner and are not resent.
 func TestStripeMigrationCanceledWhileLinking(t *testing.T) {
 	for _, failRefresh := range []bool{false, true} {
@@ -216,6 +228,27 @@ func TestStripeMigrationSharedCustomer(t *testing.T) {
 	require.Error(t, f.migrate(t, "158"))
 	require.Empty(t, f.owner, "a rejected link must not claim the other account's customer")
 	require.Equal(t, "158", *f.user(t).SubscriptionID)
+}
+
+// The event can be resent once the subscription has ended, so the account can
+// subscribe again with its own customer.
+func TestStripeMigrationEndsWithoutUsableCustomer(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("customer deleted %t", deleted), func(t *testing.T) {
+			f := newStripeMigrationFixture(t)
+			f.owner, f.customerDeleted = "other", deleted
+			require.Error(t, f.migrate(t, "158"))
+			require.Equal(t, "158", *f.user(t).SubscriptionID)
+
+			f.subscription = "canceled"
+			require.NoError(t, f.migrate(t, "158"))
+			require.Empty(t, f.billing(t).CustomerID)
+			require.Equal(t, "other", f.owner)
+			status, err := f.Status(t.Context(), "owner")
+			require.NoError(t, err)
+			require.True(t, status.Checkout)
+		})
+	}
 }
 
 func TestStripeMigrationUnrelatedSubscription(t *testing.T) {

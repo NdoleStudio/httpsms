@@ -10,6 +10,8 @@ import (
 	"github.com/stripe/stripe-go/v87"
 )
 
+var errStripeCustomerTaken = errors.New("migrated Stripe customer is deleted or belongs to another account")
+
 type stripeCustomers struct {
 	client *stripe.Client
 	live   bool
@@ -73,11 +75,12 @@ func (s stripeCustomers) verifyMigrated(ctx context.Context, b *entities.StripeB
 	if err != nil {
 		return stripeFailure(err, "retrieve migrated Stripe customer")
 	}
-	if customer == nil || customer.ID != b.CustomerID || customer.Deleted || customer.Livemode != s.live {
+	// Stripe returns only the ID and deleted flag for a deleted customer.
+	if customer == nil || customer.ID != b.CustomerID || (!customer.Deleted && customer.Livemode != s.live) {
 		return stacktrace.NewErrorf("cannot verify migrated Stripe customer [%s]", b.CustomerID)
 	}
-	if owner := customer.Metadata["user_id"]; owner != "" && owner != b.UserID.String() {
-		return stacktrace.NewErrorf("migrated Stripe customer [%s] already belongs to user [%s]", b.CustomerID, owner)
+	if owner := customer.Metadata["user_id"]; customer.Deleted || (owner != "" && owner != b.UserID.String()) {
+		return stacktrace.Propagatef(errStripeCustomerTaken, "cannot use Stripe customer [%s] owned by user [%s]", b.CustomerID, owner)
 	}
 	return nil
 }

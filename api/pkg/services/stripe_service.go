@@ -337,14 +337,19 @@ func (s *StripeService) linkMigratedSubscription(ctx context.Context, userID ent
 		if b.AttemptID != "" {
 			return ErrStripePending
 		}
+		next := linked // The transaction can be retried.
+		next.Plan = user.SubscriptionName
+		err := s.checkout.customers.verifyMigrated(ctx, &next)
+		if errors.Is(err, errStripeCustomerTaken) {
+			return s.subscriptions.endMigrated(ctx, user, &next)
+		}
+		if err != nil {
+			return err
+		}
 		if b.CustomerID != "" && b.CustomerID != customerID {
 			ctxLogger.Warn(stacktrace.NewErrorf("replacing Stripe customer [%s] with migrated customer [%s] for user [%s]", b.CustomerID, customerID, userID))
 		}
-		*b = linked // The transaction can be retried.
-		b.Plan = user.SubscriptionName
-		if err := s.checkout.customers.verifyMigrated(ctx, b); err != nil {
-			return err
-		}
+		*b = next
 		return s.subscriptions.adoptMigrated(ctx, user, b)
 	})
 	if err != nil {

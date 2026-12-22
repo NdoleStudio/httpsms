@@ -132,7 +132,7 @@ A failed link returns HTTP 500 and leaves the user on their current plan. Lemon 
 
 These cases need manual work:
 
-- **Two httpSMS accounts under one Lemon Squeezy customer.** Both subscriptions move to one Stripe customer, which can belong to only one httpSMS account. The second link fails. Cancel that subscription in Stripe and have the user subscribe again from the second account. Until it ends, the first account cannot be deleted, because deleting a Stripe customer cancels all of its subscriptions.
+- **Two httpSMS accounts under one Lemon Squeezy customer.** Both subscriptions move to one Stripe customer, which can belong to only one httpSMS account. The second link fails and that account keeps its old plan. Cancel its subscription in Stripe. Once it has ended, resend the `subscription_migrated` event. The account then moves to the free plan and can subscribe again. Until then, the first account cannot be deleted, because deleting a Stripe customer cancels all of its subscriptions. If the first account was deleted before the second subscription moved, resolve the second account the same way.
 - **Users who already had a Stripe customer.** The migrated customer replaces it. The API logs both IDs. Earlier Stripe invoices no longer appear on the billing page, and deleting the account does not delete the earlier customer.
 - **PayPal and usage-based subscriptions.** Lemon Squeezy cannot migrate them. Those users must subscribe again after their Lemon Squeezy subscription ends.
 
