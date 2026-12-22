@@ -132,7 +132,7 @@ function mountBilling(
     banner?: boolean
     holdInitialLoad?: boolean
     user?: { subscription_name: string; subscription_id: string | null }
-    stripe?: typeof enabled
+    stripe?: typeof enabled & { invoices?: boolean }
     query?: string
     accountReady?: Promise<void>
     getStatus?: () => Promise<typeof enabled>
@@ -464,6 +464,7 @@ void test('current and former Stripe customers get direct invoice downloads with
     await setImmediate()
     assert.equal(calls.invoices, 0)
     assert.match(text(root), /Subscription Payments.*Paid.*\$11\.00/)
+    assert.match(text(root), /Tax: \$1\.00/)
     const [download] = buttons(root, 'Download Invoice')
     assert.ok(download)
     assert.equal(download.props.href, stripeInvoice.pdf)
@@ -480,6 +481,36 @@ void test('current and former Stripe customers get direct invoice downloads with
     assert.equal(calls.portal, 1)
     assert.equal(location.href, 'https://billing.stripe.com/p/session/test_123')
   }
+})
+
+void test('a Lemon subscriber retains Stripe downloads without gaining Stripe management', async (t) => {
+  const { app, root, billingStore } = mountBilling({
+    stripe: { ...disabled, invoices: true },
+    getStripeInvoices: () => Promise.resolve([stripeInvoice]),
+  })
+  t.after(() => {
+    app.unmount()
+  })
+  Object.assign(billingStore, {
+    indexSubscriptionPayments: () =>
+      Promise.resolve({
+        data: [
+          {
+            id: '12345',
+            attributes: {
+              ...stripeInvoice.attributes,
+              total_formatted: '$20.00',
+            },
+          },
+        ],
+      }),
+  })
+  await setImmediate()
+  assert.equal(buttons(root, 'Manage billing').length, 0)
+  assert.equal(buttons(root, 'Download Invoice').length, 1)
+  await click(buttons(root, 'Invoice')[0])
+  await vue.nextTick()
+  assert.match(text(root), /Create an invoice for your\s*\$20\.00/)
 })
 
 void test('a failed Stripe invoice request stays visible and retries only invoices', async (t) => {

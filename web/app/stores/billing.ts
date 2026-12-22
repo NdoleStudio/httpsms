@@ -21,6 +21,32 @@ export interface StripeBilling {
   portal: boolean
   pending: boolean
   checkout: boolean
+  invoices?: boolean
+}
+
+// Stripe charge units differ from Intl display precision (https://docs.stripe.com/currencies).
+const zeroDecimal = new Set([
+  'bif',
+  'clp',
+  'djf',
+  'gnf',
+  'jpy',
+  'kmf',
+  'krw',
+  'mga',
+  'pyg',
+  'rwf',
+  'vnd',
+  'vuv',
+  'xaf',
+  'xof',
+  'xpf',
+])
+const threeDecimal = new Set(['bhd', 'jod', 'kwd', 'omr', 'tnd'])
+
+function stripeChargeDigits(currency: string) {
+  if (zeroDecimal.has(currency)) return 0
+  return threeDecimal.has(currency) ? 3 : 2
 }
 
 interface StripeInvoice {
@@ -98,6 +124,7 @@ export const useBillingStore = defineStore('billing', () => {
       typeof data.portal !== 'boolean' ||
       typeof data.pending !== 'boolean' ||
       typeof data.checkout !== 'boolean' ||
+      (data.invoices !== undefined && typeof data.invoices !== 'boolean') ||
       (!data.enabled && (data.portal || data.checkout)) ||
       (data.pending && data.checkout)
     ) {
@@ -129,14 +156,15 @@ export const useBillingStore = defineStore('billing', () => {
       { signal },
     )
     return data.map(({ id, pdf, created_at, currency, tax, amount_paid }) => {
+      const digits = stripeChargeDigits(currency)
+      // ISK and UGX are encoded in hundredths but charged in whole units.
+      const precision = currency === 'isk' || currency === 'ugx' ? 0 : digits
       const money = new Intl.NumberFormat('en-US', {
         style: 'currency',
         currency,
+        minimumFractionDigits: precision,
+        maximumFractionDigits: precision,
       })
-      // Stripe still encodes ISK and UGX with two decimal places.
-      const digits = ['isk', 'ugx'].includes(currency)
-        ? 2
-        : (money.resolvedOptions().maximumFractionDigits ?? 2)
       const scale = 10 ** digits
       return {
         id,

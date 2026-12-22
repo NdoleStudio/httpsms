@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from '#imports'
 import type { StripeBilling, SubscriptionPayment } from '~/stores/billing'
 import {
@@ -67,8 +67,6 @@ const notificationsStore = useNotificationsStore()
 const { formatDecimal, formatTimestamp } = useFilters()
 
 const loading = ref(true)
-const loadingSubscriptionPayments = ref(false)
-const invoiceError = ref('')
 const dialog = ref(false)
 const cancellationPending = ref(false)
 const cancellingSubscription = ref(false)
@@ -94,7 +92,22 @@ watch(
   { flush: 'sync' },
 )
 const subscriptionInvoiceDialog = ref(false)
-const payments = ref<SubscriptionPayment[] | null>(null)
+type InvoiceHistory = {
+  provider: 'lemon' | 'stripe'
+  payments: SubscriptionPayment[]
+  loading: boolean
+  error: string
+}
+const invoiceHistories = ref<InvoiceHistory[]>([])
+const visibleHistories = computed(() =>
+  invoiceHistories.value.filter(
+    (history) =>
+      history.provider === 'lemon' ||
+      history.loading ||
+      history.error ||
+      history.payments.length,
+  ),
+)
 const selectedPayment = ref<SubscriptionPayment | null>(null)
 const invoiceFormName = ref('')
 const invoiceFormAddress = ref('')
@@ -299,7 +312,7 @@ let session = new AbortController()
 let poll: ReturnType<typeof setTimeout> | undefined
 let loadingAccount: AbortSignal | undefined
 let providerRequest = 0
-let invoiceRequest: AbortController | undefined
+let invoiceSession = new AbortController()
 
 function resetProvider() {
   clearTimeout(poll)
@@ -307,11 +320,9 @@ function resetProvider() {
   stripe.value = undefined
   statusFailed.value = false
   awaitingPayment.value = false
-  invoiceRequest?.abort()
-  invoiceRequest = undefined
-  invoiceError.value = ''
-  payments.value = null
-  loadingSubscriptionPayments.value = false
+  invoiceSession.abort()
+  invoiceSession = new AbortController()
+  invoiceHistories.value = []
   selectedPayment.value = null
   subscriptionInvoiceDialog.value = false
 }
@@ -409,9 +420,10 @@ async function refreshProvider(
       void pollBilling(signal, returnFrom, retries - 1)
     }, 2000)
   }
-  if (!invoiceRequest && (legacySubscription.value || canManage.value)) {
-    await loadSubscriptionInvoices()
-  }
+  await Promise.all([
+    legacySubscription.value && loadSubscriptionInvoices('lemon'),
+    (status?.invoices || canManage.value) && loadSubscriptionInvoices('stripe'),
+  ])
 }
 
 async function pollBilling(
@@ -437,26 +449,38 @@ async function pollBilling(
   }
 }
 
-async function loadSubscriptionInvoices() {
-  if (loadingSubscriptionPayments.value) return
-  invoiceRequest = new AbortController()
-  const { signal } = invoiceRequest
-  invoiceError.value = ''
-  loadingSubscriptionPayments.value = true
+async function loadSubscriptionInvoices(
+  provider: InvoiceHistory['provider'],
+  retry = false,
+) {
+  let history = invoiceHistories.value.find(
+    (item) => item.provider === provider,
+  )
+  if (history && (!retry || history.loading)) return
+  if (!history) {
+    history = reactive<InvoiceHistory>({
+      provider,
+      payments: [],
+      loading: false,
+      error: '',
+    })
+    invoiceHistories.value.push(history)
+  }
+  const { signal } = invoiceSession
+  history.error = ''
+  history.loading = true
   try {
-    const result = legacySubscription.value
-      ? (await billingStore.indexSubscriptionPayments()).data
-      : await billingStore.getStripeInvoices(signal)
-    if (!signal.aborted) payments.value = result
+    const result =
+      provider === 'lemon'
+        ? (await billingStore.indexSubscriptionPayments()).data
+        : await billingStore.getStripeInvoices(signal)
+    if (!signal.aborted) history.payments = result
   } catch (error) {
     if (!signal.aborted) {
-      invoiceError.value = getApiErrorMessage(
-        error,
-        'Could not load your invoices.',
-      )
+      history.error = getApiErrorMessage(error, 'Could not load your invoices.')
     }
   } finally {
-    if (!signal.aborted) loadingSubscriptionPayments.value = false
+    if (!signal.aborted) history.loading = false
   }
 }
 
@@ -1007,19 +1031,21 @@ onBeforeUnmount(resetBilling)
             </VRow>
 
             <!-- Subscription Payments -->
-            <template
-              v-if="
-                legacySubscription ||
-                (canManage &&
-                  (loadingSubscriptionPayments ||
-                    invoiceError ||
-                    payments?.length))
-              "
+            <h4
+              v-if="visibleHistories.length"
+              class="text-headline-large mb-3 mt-8"
             >
-              <h4 class="text-headline-large mb-3 mt-8">
-                Subscription Payments
-              </h4>
-              <p v-if="legacySubscription" class="text-medium-emphasis">
+              Subscription Payments
+            </h4>
+            <div
+              v-for="history in visibleHistories"
+              :key="history.provider"
+              class="mb-4"
+            >
+              <p
+                v-if="history.provider === 'lemon'"
+                class="text-medium-emphasis"
+              >
                 This is a list of your last 10 subscription payments made using
                 our payment provider
                 <a
@@ -1033,24 +1059,27 @@ onBeforeUnmount(resetBilling)
                 Your most recent subscription payments through Stripe.
               </p>
               <VAlert
-                v-if="invoiceError"
+                v-if="history.error"
                 type="warning"
                 variant="tonal"
                 class="mt-4"
               >
-                {{ invoiceError }}
-                <VBtn variant="text" @click="loadSubscriptionInvoices"
-                  >Retry</VBtn
+                {{ history.error }}
+                <VBtn
+                  variant="text"
+                  @click="loadSubscriptionInvoices(history.provider, true)"
                 >
+                  Retry
+                </VBtn>
               </VAlert>
               <VProgressCircular
-                v-if="payments == null && loadingSubscriptionPayments"
+                v-if="history.loading"
                 :size="20"
                 :width="2"
                 color="primary"
                 indeterminate
               />
-              <VTable v-if="payments">
+              <VTable v-if="history.payments.length">
                 <thead>
                   <tr class="text-uppercase">
                     <th v-if="lgAndUp" class="text-left">ID</th>
@@ -1062,7 +1091,7 @@ onBeforeUnmount(resetBilling)
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="payment in payments" :key="payment.id">
+                  <tr v-for="payment in history.payments" :key="payment.id">
                     <td v-if="lgAndUp">{{ payment.id }}</td>
                     <td>
                       {{ formatTimestamp(payment.attributes.created_at) }}
@@ -1089,10 +1118,16 @@ onBeforeUnmount(resetBilling)
                     </td>
                     <td class="font-weight-bold">
                       {{ payment.attributes.total_formatted }}
+                      <div
+                        v-if="!lgAndUp"
+                        class="text-body-small font-weight-regular"
+                      >
+                        Tax: {{ payment.attributes.tax_formatted }}
+                      </div>
                     </td>
                     <td class="text-right">
                       <VBtn
-                        v-if="legacySubscription"
+                        v-if="history.provider === 'lemon'"
                         color="primary"
                         size="small"
                         @click="showInvoiceDialog(payment)"
@@ -1118,7 +1153,7 @@ onBeforeUnmount(resetBilling)
                   </tr>
                 </tbody>
               </VTable>
-            </template>
+            </div>
 
             <!-- Usage History -->
             <h4 class="text-headline-large mb-3 mt-8">Usage History</h4>

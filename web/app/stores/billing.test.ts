@@ -77,6 +77,35 @@ void test('Stripe invoice downloads use the signed URL and the payment currency'
   }
 })
 
+void test('Stripe invoice amounts use charge units rather than browser display digits', async () => {
+  for (const [currency, amount, tax, totalText, taxText] of [
+    ['afn', 1234, 123, '12.34', '1.23'],
+    ['isk', 1200, 100, '12', '1'],
+    ['ugx', 1200, 100, '12', '1'],
+    ['bhd', 12340, 1230, '12.340', '1.230'],
+  ] as const) {
+    const { store } = setupStore({
+      data: [
+        {
+          id: 'in_paid',
+          created_at: '2026-12-01T00:00:00Z',
+          currency,
+          amount_paid: amount,
+          tax,
+          pdf: '',
+        },
+      ],
+    })
+    const [payment] = await store.getStripeInvoices()
+    assert.ok(payment)
+    assert.equal(
+      payment.attributes.total_formatted.replace(/^\D+/, ''),
+      totalText,
+    )
+    assert.equal(payment.attributes.tax_formatted.replace(/^\D+/, ''), taxText)
+  }
+})
+
 void test('disabled Stripe can still report a reserved account', async () => {
   const data = { enabled: false, portal: false, pending: true, checkout: false }
   const { store } = setupStore({ data })

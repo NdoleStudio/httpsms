@@ -33,6 +33,7 @@ type StripeStatus struct {
 	Portal   bool `json:"portal"`
 	Pending  bool `json:"pending"`
 	Checkout bool `json:"checkout"`
+	Invoices bool `json:"invoices,omitempty"`
 }
 
 const (
@@ -181,8 +182,8 @@ func (s *StripeService) Invoices(ctx context.Context, userID entities.UserID) ([
 	ctx, span := s.tracer.Start(ctx)
 	defer span.End()
 	var customerID string
-	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
-		if !stripeOwner(user, b) || b.CustomerID == "" {
+	err := s.repo.Update(ctx, userID, "", func(_ *entities.User, b *entities.StripeBilling) error {
+		if b.CustomerID == "" {
 			return ErrStripeUnavailable
 		}
 		customerID = b.CustomerID
@@ -222,6 +223,8 @@ func (s *StripeService) Status(ctx context.Context, userID entities.UserID) (Str
 	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
 		var err error
 		status, err = s.accountStatus(ctx, user, b)
+		// Historical invoices belong to the customer even after switching providers.
+		status.Invoices = s.checkout != nil && b.CustomerID != ""
 		return err
 	})
 	if err != nil {

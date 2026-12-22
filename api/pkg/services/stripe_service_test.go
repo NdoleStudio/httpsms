@@ -157,7 +157,15 @@ func TestStripeInvoices(t *testing.T) {
 	require.Error(t, err)
 
 	require.NoError(t, f.db.Model(&entities.User{}).Where("id = ?", "owner").Update("subscription_id", "12345").Error)
-	_, err = f.Invoices(t.Context(), "owner")
+	f.failInvoiceLookup = false
+	f.paidInvoices = []string{paid}
+	invoices, err = f.Invoices(t.Context(), "owner")
+	require.NoError(t, err)
+	require.Len(t, invoices, 1)
+	status, err := f.Status(t.Context(), "owner")
+	require.NoError(t, err)
+	assert.Equal(t, StripeStatus{Invoices: true}, status)
+	_, err = f.Portal(t.Context(), "owner")
 	require.Equal(t, ErrStripeUnavailable, stacktrace.RootCause(err))
 }
 
