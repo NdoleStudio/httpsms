@@ -92,7 +92,7 @@ watch(
   { flush: 'sync' },
 )
 const subscriptionInvoiceDialog = ref(false)
-type InvoiceHistory = {
+interface InvoiceHistory {
   provider: 'lemon' | 'stripe'
   payments: SubscriptionPayment[]
   loading: boolean
