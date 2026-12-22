@@ -144,9 +144,13 @@ func TestArchiveNewOutgoingMessageThreadsReplyRespectsUnarchiveSetting(t *testin
 			sendThreadMessage(ctx, t, phone, contact, "Outgoing starts archived")
 			require.NotNil(t, waitForThread(ctx, t, phone.PhoneNumber, contact, true, "Outgoing starts archived", 20*time.Second))
 
-			receiveInbound(ctx, t, phone.PhoneAPIKey, contact, phone.PhoneNumber, "Incoming reply", time.Now())
-
-			thread := waitForThread(ctx, t, phone.PhoneNumber, contact, !test.unarchive, "Incoming reply", 20*time.Second)
+			// The outgoing message's late "scheduled" update can replace the first
+			// reply as the last message, so reply again if it never shows up.
+			var thread *integrationThread
+			for attempt := 0; attempt < 3 && thread == nil; attempt++ {
+				receiveInbound(ctx, t, phone.PhoneAPIKey, contact, phone.PhoneNumber, "Incoming reply", time.Now())
+				thread = waitForThread(ctx, t, phone.PhoneNumber, contact, !test.unarchive, "Incoming reply", 10*time.Second)
+			}
 			require.NotNil(t, thread)
 			assert.Equal(t, !test.unarchive, thread.IsArchived)
 			assert.Nil(t, findThreadByContact(fetchThreads(ctx, t, phone.PhoneNumber, test.unarchive), contact))

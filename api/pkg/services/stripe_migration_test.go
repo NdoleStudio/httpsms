@@ -136,41 +136,6 @@ func TestStripeMigrationAlreadyCanceled(t *testing.T) {
 	require.Equal(t, entities.StripeBilling{UserID: "owner", CustomerID: "cus_1"}, f.billing(t))
 }
 
-func TestStripeMigrationUnpaidUpgradeBeforeLink(t *testing.T) {
-	for _, status := range []string{"active", "past_due"} {
-		t.Run(status, func(t *testing.T) {
-			f := newStripeMigrationFixture(t)
-			f.subscription, f.price, f.latestInvoice = status, "price_3", migratedInvoice("in_1", "open", "price_3")
-			require.NoError(t, f.migrate(t, "158"))
-			f.requirePaid(t, entities.SubscriptionNameProMonthly, 2000000000)
-			require.NotEqual(t, "price_3", f.billing(t).PaidPriceID)
-
-			f.subscription, f.latestInvoice = "active", migratedInvoice("in_1", "paid", "price_3")
-			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
-			f.requirePaid(t, entities.SubscriptionNameUltraMonthly, 2000000000)
-		})
-	}
-}
-
-func TestStripeMigrationUnpaidPriceChangeAfterPaidRenewal(t *testing.T) {
-	for price, plan := range map[string]entities.SubscriptionName{
-		"price_1": entities.SubscriptionNameProMonthly, // Same plan at the catalog price.
-		"price_3": entities.SubscriptionNameUltraMonthly,
-	} {
-		t.Run(string(plan), func(t *testing.T) {
-			f := newStripeMigrationFixture(t)
-			f.price, f.latestInvoice = price, migratedInvoice("in_2", "open", price)
-			f.paidInvoices = []string{migratedInvoice("in_1", "paid", "price_migrated")}
-			require.NoError(t, f.migrate(t, "158"))
-			f.requirePaid(t, entities.SubscriptionNameProMonthly, 2000000000)
-
-			f.latestInvoice = migratedInvoice("in_2", "paid", price)
-			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
-			f.requirePaid(t, plan, 2000000000)
-		})
-	}
-}
-
 // Stripe events sent before the link commits have no owner and are not resent.
 func TestStripeMigrationCanceledWhileLinking(t *testing.T) {
 	for _, failRefresh := range []bool{false, true} {
@@ -277,26 +242,6 @@ func TestStripeMigrationDiscountedFirstChange(t *testing.T) {
 	f.requirePaid(t, entities.SubscriptionNameUltraMonthly, 2000000000)
 }
 
-func TestStripeMigrationDiscountedChangeBeforeLink(t *testing.T) {
-	upgrade := discountedChange("in_1", "price_migrated", "price_3")
-	for _, tc := range []struct {
-		name, price, latest string
-		paid                []string
-		plan                entities.SubscriptionName
-	}{
-		{"upgrade", "price_3", upgrade, []string{upgrade}, entities.SubscriptionNameUltraMonthly},
-		{"upgrade then downgrade", "price_1", discountedChange("in_2", "price_3", "price_1"), []string{discountedChange("in_2", "price_3", "price_1"), upgrade}, entities.SubscriptionNameProMonthly},
-		{"upgrade then unpaid downgrade", "price_1", migratedInvoice("in_2", "open", "price_1"), []string{upgrade}, entities.SubscriptionNameUltraMonthly},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newStripeMigrationFixture(t)
-			f.price, f.latestInvoice, f.paidInvoices = tc.price, tc.latest, tc.paid
-			require.NoError(t, f.migrate(t, "158"))
-			f.requirePaid(t, tc.plan, 2000000000)
-		})
-	}
-}
-
 func TestStripeMigrationReplacesFormerCustomer(t *testing.T) {
 	f := newStripeMigrationFixture(t)
 	require.NoError(t, f.db.Create(&entities.StripeBilling{UserID: "owner", CustomerID: "cus_former"}).Error)
@@ -315,6 +260,7 @@ func TestStripeMigrationRejectsUnverifiedLink(t *testing.T) {
 		{"different Stripe mode", "158", func(_ *testing.T, f *stripeMigrationFixture) { f.live = true }},
 		{"unpaid initial subscription", "158", func(_ *testing.T, f *stripeMigrationFixture) { f.subscription = "incomplete" }},
 		{"Stripe lookup failure", "158", func(_ *testing.T, f *stripeMigrationFixture) { f.failFetch = true }},
+		{"different plan in Stripe", "158", func(_ *testing.T, f *stripeMigrationFixture) { f.price = "price_3" }},
 		{"checkout in progress", "158", func(t *testing.T, f *stripeMigrationFixture) {
 			require.NoError(t, f.db.Create(&entities.StripeBilling{UserID: "owner", CustomerID: "cus_1", AttemptID: "attempt"}).Error)
 		}},
