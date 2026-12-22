@@ -153,6 +153,7 @@ func TestReceiveSMS_Encrypted(t *testing.T) {
 }
 
 func TestSendSMS_RateLimit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	phone := setupPhone(ctx, t, 10)
 
@@ -407,6 +408,7 @@ func TestHeartbeat_StoreAndIndex(t *testing.T) {
 }
 
 func TestBulkSMS_CSV(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	phone := setupPhone(ctx, t, 30)
 
@@ -473,6 +475,7 @@ func TestBulkSMS_CSV(t *testing.T) {
 }
 
 func TestBulkSMS_Excel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	phone := setupPhone(ctx, t, 30)
 

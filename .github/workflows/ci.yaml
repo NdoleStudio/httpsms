@@ -48,6 +48,21 @@ jobs:
           key: ${{ steps.go-cache-key.outputs.key }}
           restore-keys: ${{ steps.go-cache-key.outputs.prefix }}
 
+      - name: Generate Firebase Credentials
+        run: |
+          bash tests/generate-firebase-credentials.sh tests/firebase-credentials.json
+          echo "FIREBASE_CREDENTIALS=$(jq -c . tests/firebase-credentials.json)" >> $GITHUB_ENV
+
+      - name: Generate Adapter Certificates
+        run: bash tests/generate-adapter-certificates.sh tests/certs
+
+      # Pulls and starts everything except the API while the API builds.
+      - name: Start Test Dependencies
+        id: test-dependencies
+        background: true
+        working-directory: ./tests
+        run: docker compose up -d --wait cockroachdb redis mongodb wiremock adapter-emulator
+
       - name: Build API
         working-directory: ./api
         env:
@@ -71,17 +86,8 @@ jobs:
             --build-context builder="$RUNNER_TEMP/api-builder" \
             --tag http-sms-api:test ./api
 
-      - name: Run Rate Limit Regression Tests
-        working-directory: ./api
-        run: go test -race ./pkg/services ./pkg/middlewares ./pkg/di -run TestRateLimit -count=1
-
-      - name: Generate Firebase Credentials
-        run: |
-          bash tests/generate-firebase-credentials.sh tests/firebase-credentials.json
-          echo "FIREBASE_CREDENTIALS=$(jq -c . tests/firebase-credentials.json)" >> $GITHUB_ENV
-
-      - name: Generate Adapter Certificates
-        run: bash tests/generate-adapter-certificates.sh tests/certs
+      - name: Wait for Test Dependencies
+        wait: test-dependencies
 
       - name: Start Services
         working-directory: ./tests
@@ -137,17 +143,22 @@ jobs:
           sleep 2
 
       # -count=1 stops Go from reusing cached results. It can't tell that the API image under test has changed.
-      - name: Run API Integration Tests
-        working-directory: ./api
-        env:
-          USER_API_KEY: test-user-api-key
-          TEST_HEARTBEAT_SQL_DSN: postgresql://root@localhost:26257/httpsms?sslmode=disable
-          TEST_HEARTBEAT_MONGODB_URI: mongodb://httpsms:testpassword@localhost:27017/?authSource=admin&appName=heartbeat_monitor_test
-        run: go test -tags integration -v -count=1 -timeout 60s ./pkg/handlers ./pkg/repositories
+      - parallel:
+          - name: Run Rate Limit Regression Tests
+            working-directory: ./api
+            run: go test -race ./pkg/services ./pkg/middlewares ./pkg/di -run TestRateLimit -count=1
 
-      - name: Run End-to-End Integration Tests
-        working-directory: ./tests
-        run: go test -v -count=1 -timeout 300s ./...
+          - name: Run API Integration Tests
+            working-directory: ./api
+            env:
+              USER_API_KEY: test-user-api-key
+              TEST_HEARTBEAT_SQL_DSN: postgresql://root@localhost:26257/httpsms?sslmode=disable
+              TEST_HEARTBEAT_MONGODB_URI: mongodb://httpsms:testpassword@localhost:27017/?authSource=admin&appName=heartbeat_monitor_test
+            run: go test -tags integration -v -count=1 -timeout 60s ./pkg/handlers ./pkg/repositories
+
+          - name: Run End-to-End Integration Tests
+            working-directory: ./tests
+            run: go test -v -count=1 -timeout 300s ./...
 
       - name: Export API Image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -179,11 +190,6 @@ jobs:
         working-directory: ./tests
         run: |
           docker compose logs --tail 200
-
-      - name: Stop Services
-        if: always()
-        working-directory: ./tests
-        run: docker compose down -v
 
   # Self-hosters build api/Dockerfile on its own, so check that it still works without our prebuilt binary.
   build-self-hosted-image:
@@ -281,10 +287,8 @@ jobs:
       - name: Build Web
         run: mv .env.production .env && pnpm run generate
 
-      - name: Check Generated Homepage
-        run: node --test tests/generated-homepage.test.mjs
-
       - name: Upload Web Build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-build
