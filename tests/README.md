@@ -149,11 +149,12 @@ host-side suite run in parallel on the same runner. Service logs are collected
 on failure. The runner is discarded afterwards, so CI does not tear the stack
 down.
 
-After these tests pass, the CI/CD workflow builds the web frontend and deploys
-the API in parallel. On pushes to `main`, the web build is uploaded as an
-artifact and deployed to Cloudflare and Firebase in parallel only after both
-jobs succeed. Pull requests run the tests and web validation/build without
-uploading or deploying. Both the API and web use the GitHub Actions run ID as
+The web frontend builds alongside these tests. On pushes to `main`, the API is
+deployed after the tests pass, and the web build is uploaded as an artifact and
+deployed to Cloudflare and Firebase in parallel only after both the API
+deployment and the web build succeed. Pull requests run the tests and web
+validation/build without uploading or deploying, and a new push to a pull
+request cancels its previous run. Runs on `main` are never canceled. Both the API and web use the GitHub Actions run ID as
 their version, preserving increasing versions across workflow file renames.
 
 ## Test Data

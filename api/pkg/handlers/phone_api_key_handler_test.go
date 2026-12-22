@@ -98,8 +98,10 @@ func TestPhoneAPIKeyHandler_index(t *testing.T) {
 		ToJSON(createResponse).
 		Fetch(context.Background())
 
+	// Filter by name because the end-to-end suite creates keys for the same user in parallel.
 	err := testClient().
 		Path("/v1/phone-api-keys").
+		Param("query", payload.Name).
 		ToJSON(response).
 		Fetch(context.Background())
 

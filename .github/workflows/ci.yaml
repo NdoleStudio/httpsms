@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: ci-cd-${{ github.ref }}
-  cancel-in-progress: false
+  # Never cancel a run on main, because it could be in the middle of a deployment.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   integration-tests:
@@ -244,7 +245,6 @@ jobs:
 
   build-web:
     name: Build Web
-    needs: integration-tests
     runs-on: ubuntu-26.04
     defaults:
       run:
