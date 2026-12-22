@@ -50,13 +50,6 @@ jobs:
           key: ${{ steps.go-cache-key.outputs.key }}
           restore-keys: ${{ steps.go-cache-key.outputs.prefix }}
 
-      - name: Run Delegated API Regression Tests
-        working-directory: ./api
-        run: >-
-          go test -race -count=1
-          -run 'Test(MCP|HasUnverifiedIssuer|Bearer|MessageIncoming|ValidateMessageIncoming|DelegatedListPagination|MessageSearchOrders|MessageHandlerIncoming|GormQueryPrivacy)'
-          ./pkg/auth ./pkg/di ./pkg/middlewares ./pkg/requests ./pkg/validators ./pkg/repositories ./pkg/handlers ./pkg/telemetry
-
       - name: Generate Firebase Credentials
         run: |
           bash tests/generate-firebase-credentials.sh tests/firebase-credentials.json
@@ -162,9 +155,12 @@ jobs:
               go test -race -count=1 ./...
               go build ./cmd/server
 
-          - name: Run Rate Limit Regression Tests
+          - name: Run Rate Limit and Delegated API Regression Tests
             working-directory: ./api
-            run: go test -race ./pkg/services ./pkg/middlewares ./pkg/di -run TestRateLimit -count=1
+            run: >-
+              go test -race -count=1
+              -run 'Test(RateLimit|MCP|HasUnverifiedIssuer|Bearer|MessageIncoming|ValidateMessageIncoming|DelegatedListPagination|MessageSearchOrders|MessageHandlerIncoming|GormQueryPrivacy)'
+              ./pkg/services ./pkg/middlewares ./pkg/di ./pkg/auth ./pkg/requests ./pkg/validators ./pkg/repositories ./pkg/handlers ./pkg/telemetry
 
           - name: Run API Integration Tests
             working-directory: ./api
@@ -277,12 +273,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
-      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Build and Deploy MCP
         env:

@@ -94,7 +94,7 @@ Documents) is served by an in-process `httptest` server. No Docker stack and no
 network access are required.
 
 Both commands also run in the `integration-tests` job of
-[`.github/workflows/ci.yaml`](../.github/workflows/ci.yaml), ahead of the
+[`.github/workflows/ci.yaml`](../.github/workflows/ci.yaml), alongside the
 full-stack integration suite in [`tests/`](../tests/README.md), and the
 `deploy-api` job is gated on that job. A failing MCP unit test, a broken
 `cmd/server` build, an unhealthy MCP container, or a failing MCP integration
@@ -148,7 +148,7 @@ instruments both directions through those APIs.
 
 ## Cloud Build invocation
 
-`cloudbuild.yaml` mirrors `api/cloudbuild.yaml`: it builds `mcp/Dockerfile`
+`mcp/cloudbuild.yaml` builds `mcp/Dockerfile`
 with Kaniko, publishes `:$SHORT_SHA` and `:latest` tags to
 `us.gcr.io/$PROJECT_ID/http-sms-mcp`, and deploys the dedicated Cloud Run
 service `http-sms-mcp` in `us-east1`.
