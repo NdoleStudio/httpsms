@@ -59,12 +59,15 @@ func (c StripeConfig) validate() error {
 	if !c.Enabled() {
 		return stacktrace.NewErrorf("STRIPE_MODE must be disabled, sandbox (ENV=local), or live (ENV=production)")
 	}
-	prefix := "sk_test_"
+	mode := "test"
 	if c.Mode == StripeModeLive {
-		prefix = "sk_live_"
+		mode = "live"
 	}
-	if !stripePrefixed(c.SecretKey, prefix) || !stripePrefixed(c.WebhookSecret, "whsec_") {
-		return stacktrace.NewErrorf("Stripe %s requires a %s key and webhook signing secret", c.Mode, prefix)
+	if !stripePrefixed(c.SecretKey, "sk_"+mode+"_") && !stripePrefixed(c.SecretKey, "rk_"+mode+"_") {
+		return stacktrace.NewErrorf("STRIPE_SECRET_KEY must be a %s secret or restricted key for Stripe %s mode", mode, c.Mode)
+	}
+	if !stripePrefixed(c.WebhookSecret, "whsec_") {
+		return stacktrace.NewErrorf("STRIPE_WEBHOOK_SECRET must be a Stripe webhook signing secret")
 	}
 	return nil
 }
