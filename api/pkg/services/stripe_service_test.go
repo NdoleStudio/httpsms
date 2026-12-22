@@ -121,6 +121,46 @@ func TestStripeLiveCheckout(t *testing.T) {
 	require.Error(t, f.event(t, "evt_wrong_account", "invoice.paid", "cus_1", true))
 }
 
+func TestStripeInvoices(t *testing.T) {
+	f := newStripeFixture(t)
+	_, err := f.Invoices(t.Context(), "owner")
+	require.Equal(t, ErrStripeUnavailable, stacktrace.RootCause(err))
+
+	require.NoError(t, f.db.Create(&entities.StripeBilling{UserID: "owner", CustomerID: "cus_1"}).Error)
+	const paid = `{"id":"in_paid","customer":"cus_1","status":"paid","livemode":false,
+		"parent":{"subscription_details":{"subscription":"sub_previous"}},
+		"created":1700000000,"amount_paid":1100,"currency":"usd","total_taxes":[{"amount":70},{"amount":30}],
+		"invoice_pdf":"https://invoice.stripe.com/i/acct_test/in_paid/pdf?s=test"}`
+	f.paidInvoices = []string{paid, `{"id":"in_manual","customer":"cus_1","status":"paid"}`}
+	invoices, err := f.Invoices(t.Context(), "owner")
+	require.NoError(t, err)
+	require.Len(t, invoices, 1)
+	assert.Equal(t, "in_paid", invoices[0].ID)
+	assert.Equal(t, "https://invoice.stripe.com/i/acct_test/in_paid/pdf?s=test", invoices[0].PDF)
+	assert.Equal(t, int64(1100), invoices[0].AmountPaid)
+	assert.Equal(t, int64(100), invoices[0].Tax)
+	assert.Equal(t, "usd", invoices[0].Currency)
+	assert.Equal(t, int64(1700000000), invoices[0].CreatedAt.Unix())
+
+	for _, invalid := range []string{
+		strings.Replace(paid, "cus_1", "cus_other", 1),
+		strings.Replace(paid, "false", "true", 1),
+		strings.Replace(paid, `"paid"`, `"open"`, 1),
+	} {
+		f.paidInvoices = []string{paid, invalid}
+		invoices, err = f.Invoices(t.Context(), "owner")
+		require.Error(t, err)
+		assert.Empty(t, invoices)
+	}
+	f.failInvoiceLookup = true
+	_, err = f.Invoices(t.Context(), "owner")
+	require.Error(t, err)
+
+	require.NoError(t, f.db.Model(&entities.User{}).Where("id = ?", "owner").Update("subscription_id", "12345").Error)
+	_, err = f.Invoices(t.Context(), "owner")
+	require.Equal(t, ErrStripeUnavailable, stacktrace.RootCause(err))
+}
+
 func TestStripeUnrelatedInvoices(t *testing.T) {
 	f := newStripeFixture(t)
 	for _, parent := range []any{nil, map[string]any{"subscription_details": nil}} {

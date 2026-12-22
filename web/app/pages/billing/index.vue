@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from '#imports'
-import type { StripeBilling } from '~/stores/billing'
+import type { StripeBilling, SubscriptionPayment } from '~/stores/billing'
 import {
   mdiAlert,
   mdiArrowLeft,
@@ -14,15 +14,11 @@ import {
 import type {
   EntitiesUser,
   RequestsUserPaymentInvoice,
-  ResponsesUserSubscriptionPaymentsResponse,
 } from '~~/shared/types/api'
 
 import { countries, getStateOptions } from '~/utils/countries'
 import { getApiErrorMessage } from '~/utils/api-error'
 import { getBlackFridayCheckoutUrl } from '~/utils/black-friday'
-
-type SubscriptionPayment =
-  ResponsesUserSubscriptionPaymentsResponse['data'][number]
 
 definePageMeta({
   middleware: ['auth'],
@@ -97,7 +93,7 @@ watch(
   { flush: 'sync' },
 )
 const subscriptionInvoiceDialog = ref(false)
-const payments = ref<ResponsesUserSubscriptionPaymentsResponse | null>(null)
+const payments = ref<SubscriptionPayment[] | null>(null)
 const selectedPayment = ref<SubscriptionPayment | null>(null)
 const invoiceFormName = ref('')
 const invoiceFormAddress = ref('')
@@ -408,7 +404,9 @@ async function refreshProvider(
       void pollBilling(signal, returnFrom, retries - 1)
     }, 2000)
   }
-  if (legacySubscription.value) await loadSubscriptionInvoices(signal, request)
+  if (legacySubscription.value || (canManage.value && !payments.value)) {
+    await loadSubscriptionInvoices(signal, request)
+  }
 }
 
 async function pollBilling(
@@ -435,11 +433,12 @@ async function pollBilling(
 }
 
 async function loadSubscriptionInvoices(signal: AbortSignal, request: number) {
-  const current = () =>
-    !signal.aborted && request === providerRequest && legacySubscription.value
+  const current = () => !signal.aborted && request === providerRequest
   loadingSubscriptionPayments.value = true
   try {
-    const result = await billingStore.indexSubscriptionPayments()
+    const result = legacySubscription.value
+      ? (await billingStore.indexSubscriptionPayments()).data
+      : await billingStore.getStripeInvoices(signal)
     if (current()) payments.value = result
   } catch (error) {
     if (current()) {
@@ -1000,11 +999,16 @@ onBeforeUnmount(resetBilling)
             </VRow>
 
             <!-- Subscription Payments -->
-            <template v-if="legacySubscription">
+            <template
+              v-if="
+                legacySubscription ||
+                (canManage && (loadingSubscriptionPayments || payments?.length))
+              "
+            >
               <h4 class="text-headline-large mb-3 mt-8">
                 Subscription Payments
               </h4>
-              <p class="text-medium-emphasis">
+              <p v-if="legacySubscription" class="text-medium-emphasis">
                 This is a list of your last 10 subscription payments made using
                 our payment provider
                 <a
@@ -1013,6 +1017,9 @@ onBeforeUnmount(resetBilling)
                 >
                   Lemon Squeezy</a
                 >.
+              </p>
+              <p v-else class="text-medium-emphasis">
+                Your most recent subscription payments through Stripe.
               </p>
               <VProgressCircular
                 v-if="payments == null && loadingSubscriptionPayments"
@@ -1033,7 +1040,7 @@ onBeforeUnmount(resetBilling)
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="payment in payments.data" :key="payment.id">
+                  <tr v-for="payment in payments" :key="payment.id">
                     <td v-if="lgAndUp">{{ payment.id }}</td>
                     <td>
                       {{ formatTimestamp(payment.attributes.created_at) }}
@@ -1063,6 +1070,7 @@ onBeforeUnmount(resetBilling)
                     </td>
                     <td class="text-right">
                       <VBtn
+                        v-if="legacySubscription"
                         color="primary"
                         size="small"
                         @click="showInvoiceDialog(payment)"
@@ -1070,6 +1078,20 @@ onBeforeUnmount(resetBilling)
                         <VIcon start :icon="mdiInvoice" />
                         Invoice
                       </VBtn>
+                      <VBtn
+                        v-else-if="payment.pdf"
+                        color="primary"
+                        size="small"
+                        :href="payment.pdf"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <VIcon start :icon="mdiDownloadOutline" />
+                        Download Invoice
+                      </VBtn>
+                      <span v-else class="text-medium-emphasis">
+                        PDF unavailable
+                      </span>
                     </td>
                   </tr>
                 </tbody>

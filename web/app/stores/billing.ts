@@ -23,9 +23,35 @@ export interface StripeBilling {
   checkout: boolean
 }
 
-function stripeURL(url: string, host: 'checkout' | 'billing') {
-  if (new URL(url).origin !== `https://${host}.stripe.com`) {
-    throw new Error('Invalid Stripe session URL')
+interface StripeInvoice {
+  id: string
+  created_at: string
+  amount_paid: number
+  tax: number
+  currency: string
+  pdf: string
+}
+
+export interface SubscriptionPayment {
+  id: string
+  attributes: Pick<
+    ResponsesUserSubscriptionPaymentsResponse['data'][number]['attributes'],
+    | 'created_at'
+    | 'status'
+    | 'status_formatted'
+    | 'tax_formatted'
+    | 'total_formatted'
+  >
+  pdf?: string
+}
+
+function stripeURL(
+  url: string,
+  ...hosts: ('checkout' | 'billing' | 'invoice' | 'pay')[]
+) {
+  const { origin } = new URL(url)
+  if (!hosts.some((host) => origin === `https://${host}.stripe.com`)) {
+    throw new Error('Invalid Stripe URL')
   }
   return url
 }
@@ -93,6 +119,37 @@ export const useBillingStore = defineStore('billing', () => {
       method: 'POST',
     })
     return stripeURL(data, 'billing')
+  }
+
+  async function getStripeInvoices(
+    signal?: AbortSignal,
+  ): Promise<SubscriptionPayment[]> {
+    const { data } = await apiFetch<{ data: StripeInvoice[] }>(
+      '/stripe/invoices',
+      { signal },
+    )
+    return data.map(({ id, pdf, created_at, currency, tax, amount_paid }) => {
+      const money = new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency,
+      })
+      // Stripe still encodes ISK and UGX with two decimal places.
+      const digits = ['isk', 'ugx'].includes(currency)
+        ? 2
+        : (money.resolvedOptions().maximumFractionDigits ?? 2)
+      const scale = 10 ** digits
+      return {
+        id,
+        pdf: pdf && stripeURL(pdf, 'invoice', 'pay'),
+        attributes: {
+          created_at,
+          status: 'paid',
+          status_formatted: 'Paid',
+          tax_formatted: money.format(tax / scale),
+          total_formatted: money.format(amount_paid / scale),
+        },
+      }
+    })
   }
 
   async function getSubscriptionUpdateLink(): Promise<string> {
@@ -342,6 +399,7 @@ export const useBillingStore = defineStore('billing', () => {
     getStripeBilling,
     startStripeCheckout,
     openStripePortal,
+    getStripeInvoices,
     getSubscriptionUpdateLink,
     cancelSubscription,
     indexSubscriptionPayments,

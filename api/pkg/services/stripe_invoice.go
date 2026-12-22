@@ -7,6 +7,15 @@ import (
 	"github.com/stripe/stripe-go/v87"
 )
 
+type StripeInvoice struct {
+	ID         string    `json:"id"`
+	CreatedAt  time.Time `json:"created_at"`
+	AmountPaid int64     `json:"amount_paid"`
+	Tax        int64     `json:"tax"`
+	Currency   string    `json:"currency"`
+	PDF        string    `json:"pdf"`
+}
+
 type paidSubscriptionItem struct {
 	invoiceID       string
 	price           string
@@ -22,9 +31,13 @@ func stripeInvoiceSubscription(invoice *stripe.Invoice) string {
 	return invoice.Parent.SubscriptionDetails.Subscription.ID
 }
 
-func stripeInvoiceOwned(invoice *stripe.Invoice, b *entities.StripeBilling, live bool) bool {
+func stripeInvoiceForCustomer(invoice *stripe.Invoice, customerID string, live bool) bool {
 	return invoice != nil && invoice.Livemode == live && invoice.Customer != nil &&
-		invoice.Customer.ID == b.CustomerID && stripeInvoiceSubscription(invoice) == b.SubscriptionID
+		invoice.Customer.ID == customerID
+}
+
+func stripeInvoiceOwned(invoice *stripe.Invoice, b *entities.StripeBilling, live bool) bool {
+	return stripeInvoiceForCustomer(invoice, b.CustomerID, live) && stripeInvoiceSubscription(invoice) == b.SubscriptionID
 }
 
 func stripeLinePrice(line *stripe.InvoiceLineItem, live bool) string {

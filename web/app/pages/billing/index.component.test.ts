@@ -201,6 +201,7 @@ function mountBilling(
       calls.portal++
       return Promise.resolve('https://billing.stripe.com/p/session/test_123')
     },
+    getStripeInvoices: () => Promise.resolve([]),
     indexSubscriptionPayments: () => {
       calls.invoices++
       return Promise.resolve({ data: [] })
@@ -435,20 +436,40 @@ void test('cancel return leaves checkout available; Upgrade and Continue share a
   assert.equal(calls.loadUser, 1)
 })
 
-void test('Stripe customers including free recovery accounts use the portal, not legacy actions or invoices', async (t) => {
+void test('current and former Stripe customers get direct invoice downloads without legacy actions', async (t) => {
   for (const user of [
     free,
     { subscription_name: '5k-monthly', subscription_id: 'sub_active' },
   ]) {
-    const { app, root, calls, location } = mountBilling({
+    const { app, root, calls, location, billingStore } = mountBilling({
       user,
       stripe: portal,
+    })
+    const pdf = 'https://invoice.stripe.com/i/acct_test/in_paid/pdf?s=test'
+    Object.assign(billingStore, {
+      getStripeInvoices: async () => [
+        {
+          id: 'in_paid',
+          pdf,
+          attributes: {
+            created_at: '2026-12-01T00:00:00Z',
+            status: 'paid',
+            status_formatted: 'Paid',
+            tax_formatted: '$1.00',
+            total_formatted: '$11.00',
+          },
+        },
+      ],
     })
     t.after(() => {
       app.unmount()
     })
     await setImmediate()
     assert.equal(calls.invoices, 0)
+    assert.match(text(root), /Subscription Payments.*Paid.*\$11\.00/)
+    const [download] = buttons(root, 'Download Invoice')
+    assert.equal(download?.props.href, pdf)
+    assert.equal(download.props.rel, 'noopener noreferrer')
     assert.doesNotMatch(
       text(root),
       /Cancel Plan|Update Plan|Upgrade Plan|Lemon Squeezy|Continue to Stripe/,

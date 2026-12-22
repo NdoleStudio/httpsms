@@ -174,6 +174,26 @@ func (s *StripeService) Checkout(ctx context.Context, userID entities.UserID, pl
 	return "", ErrStripePending
 }
 
+func (s *StripeService) Invoices(ctx context.Context, userID entities.UserID) ([]StripeInvoice, error) {
+	if s.checkout == nil {
+		return nil, ErrStripeUnavailable
+	}
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+	var customerID string
+	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+		if !stripeOwner(user, b) || b.CustomerID == "" {
+			return ErrStripeUnavailable
+		}
+		customerID = b.CustomerID
+		return nil
+	})
+	if err != nil {
+		return nil, stacktrace.Propagatef(err, "cannot resolve Stripe invoice owner")
+	}
+	return s.subscriptions.ledger.invoices(ctx, customerID)
+}
+
 func (s *StripeService) Portal(ctx context.Context, userID entities.UserID) (string, error) {
 	if s.checkout == nil {
 		return "", ErrStripeUnavailable
