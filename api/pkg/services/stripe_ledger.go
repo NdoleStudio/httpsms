@@ -57,14 +57,23 @@ func (s *stripeLedger) subscription(ctx context.Context, b *entities.StripeBilli
 	if err != nil {
 		return nil, stripeFailure(err, "retrieve Stripe subscription")
 	}
-	if sub == nil || sub.Livemode != s.live || sub.ID != b.SubscriptionID || sub.Customer == nil || sub.Customer.ID != b.CustomerID || sub.Metadata["user_id"] != b.UserID.String() {
+	if sub == nil || sub.Livemode != s.live || sub.ID != b.SubscriptionID || sub.Customer == nil || sub.Customer.ID != b.CustomerID || !stripeSubscriptionOwned(sub, b) {
 		return nil, stacktrace.NewErrorf("cannot verify Stripe subscription ownership")
 	}
 	invoice := sub.LatestInvoice
+	if invoice == nil && b.Migrated() {
+		return sub, nil // Stripe sends the first invoice at the next renewal.
+	}
 	if !stripeInvoiceOwned(invoice, b, s.live) {
 		return nil, stacktrace.NewErrorf("cannot verify latest Stripe subscription invoice")
 	}
 	return sub, nil
+}
+
+// Lemon Squeezy does not add our metadata to the subscriptions it migrates.
+func stripeSubscriptionOwned(sub *stripe.Subscription, b *entities.StripeBilling) bool {
+	owner := sub.Metadata["user_id"]
+	return owner == b.UserID.String() || (owner == "" && b.Migrated())
 }
 
 func (s *stripeLedger) paidItem(ctx context.Context, invoice *stripe.Invoice, preferredPrice string) (paidSubscriptionItem, error) {
@@ -150,10 +159,12 @@ func (s *stripeLedger) lastPaidItem(ctx context.Context, b *entities.StripeBilli
 
 // Stopping automatic collection does not prevent manual finalization or payment.
 func (s *stripeLedger) settled(ctx context.Context, b *entities.StripeBilling, latest *stripe.Invoice) (bool, error) {
-	switch latest.Status {
-	case "paid", "void", "uncollectible":
-	default:
-		return false, nil
+	if latest != nil {
+		switch latest.Status {
+		case "paid", "void", "uncollectible":
+		default:
+			return false, nil
+		}
 	}
 	// A draft can become open between reads, never the reverse.
 	for _, status := range []string{"draft", "open"} {

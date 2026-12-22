@@ -16,6 +16,16 @@ type StripeBilling struct {
 	BillingAnchorDay       int
 	BillingAnchorInvoiceID string
 	Pending                bool
+
+	// Lemon Squeezy migrations have no checkout, paid Stripe invoice or catalog
+	// price. Remember what was migrated until the subscription ends.
+	LemonSubscriptionID string
+	MigratedPriceID     string
+	MigratedPeriodEnd   int64
+}
+
+func (b *StripeBilling) Migrated() bool {
+	return b.LemonSubscriptionID != ""
 }
 
 // An unchanged invoice cannot establish a different tier just because the

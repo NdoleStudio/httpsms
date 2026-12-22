@@ -25,6 +25,24 @@ type LemonsqueezyService struct {
 	users           *UserService
 }
 
+// LemonsqueezyMigrationRequest is the subscription_migrated webhook. The
+// lemonsqueezy-go client does not expose its Stripe IDs.
+type LemonsqueezyMigrationRequest struct {
+	Meta struct {
+		TestMode  bool `json:"test_mode"`
+		Migration struct {
+			StripeSubscriptionID string `json:"stripe_subscription_id"`
+			StripeCustomerID     string `json:"stripe_customer_id"`
+		} `json:"migration"`
+	} `json:"meta"`
+	Data struct {
+		ID         string `json:"id"`
+		Attributes struct {
+			TestMode bool `json:"test_mode"`
+		} `json:"attributes"`
+	} `json:"data"`
+}
+
 // NewLemonsqueezyService creates a new LemonsqueezyService
 func NewLemonsqueezyService(
 	logger telemetry.Logger,
@@ -240,6 +258,49 @@ func (service *LemonsqueezyService) HandleSubscriptionExpiredEvent(ctx context.C
 		return stacktrace.Propagatef(err, "cannot dispatch [%s] event for user [%s]", event.Type(), payload.UserID)
 	}
 	ctxLogger.Info(fmt.Sprintf("[%s] subscription [%s] expired for user [%s]", payload.SubscriptionName, payload.SubscriptionID, payload.UserID))
+	return nil
+}
+
+// HandleSubscriptionMigratedEvent links a subscription which Lemon Squeezy moved to Stripe.
+// Lemon marks its copy as expired, but the customer keeps paying through Stripe.
+func (service *LemonsqueezyService) HandleSubscriptionMigratedEvent(ctx context.Context, request *LemonsqueezyMigrationRequest) error {
+	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
+	defer span.End()
+
+	customerID, subscriptionID := request.Meta.Migration.StripeCustomerID, request.Meta.Migration.StripeSubscriptionID
+	if customerID == "" || subscriptionID == "" {
+		if request.Meta.TestMode || request.Data.Attributes.TestMode {
+			ctxLogger.Info(fmt.Sprintf("skipping simulated migration of subscription [%s]", request.Data.ID))
+			return nil
+		}
+		return service.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("missing Stripe IDs for migrated Lemon subscription [%s]", request.Data.ID))
+	}
+
+	stripe := service.users.stripe
+	if stripe == nil || stripe.checkout == nil || stripe.repo == nil {
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(ErrStripeUnavailable, "cannot link migrated Lemon subscription [%s]", request.Data.ID))
+	}
+
+	user, err := service.userRepository.LoadBySubscriptionID(ctx, request.Data.ID)
+	if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
+		// Linking replaces the Lemon ID, so a redelivery only matches the customer.
+		linked, lookupErr := stripe.repo.UserID(ctx, customerID)
+		if lookupErr != nil {
+			return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(lookupErr, "cannot look up Stripe customer [%s]", customerID))
+		}
+		if linked != "" {
+			ctxLogger.Warn(stacktrace.NewErrorf("skipping migrated Lemon subscription [%s]; Stripe customer [%s] is already linked to user [%s]", request.Data.ID, customerID, linked))
+			return nil
+		}
+	}
+	if err != nil {
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load user with migrated subscription ID [%s]", request.Data.ID))
+	}
+
+	if err = stripe.linkMigratedSubscription(ctx, user.ID, request.Data.ID, customerID, subscriptionID); err != nil {
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot link Lemon subscription [%s] to Stripe subscription [%s]", request.Data.ID, subscriptionID))
+	}
+	ctxLogger.Info(fmt.Sprintf("Lemon subscription [%s] migrated to Stripe subscription [%s] for user [%s]", request.Data.ID, subscriptionID, user.ID))
 	return nil
 }
 

@@ -66,6 +66,7 @@ type stripeFixture struct {
 	latestInvoice                                                       string
 	checkouts, expirations, customers                                   int
 	keys                                                                []string
+	migrated                                                            bool
 }
 
 func newStripeFixture(t *testing.T) *stripeFixture {
@@ -117,6 +118,10 @@ func (f *stripeFixture) handler(t *testing.T) http.HandlerFunc {
 			f.listCustomers(t, w, r)
 		case "GET /v1/customers/cus_1", "DELETE /v1/customers/cus_1":
 			f.handleCustomerDeletion(t, w, r)
+		case "POST /v1/customers/cus_1":
+			assert.NotEmpty(t, r.Form.Get("metadata[attempt_id]"))
+			f.owner = r.Form.Get("metadata[user_id]")
+			_, _ = fmt.Fprintf(w, `{"id":"cus_1","livemode":%t,"metadata":{"user_id":%q}}`, f.live, f.owner)
 		case "POST /v1/checkout/sessions":
 			f.createSession(t, w, r)
 		case "GET /v1/checkout/sessions":
@@ -272,6 +277,13 @@ func (f *stripeFixture) getSubscription(t *testing.T, w http.ResponseWriter, r *
 		return
 	}
 	assert.Contains(t, r.URL.RawQuery, "latest_invoice")
+	if f.migrated {
+		// Migrated subscriptions have their own price and no httpSMS metadata.
+		_, _ = fmt.Fprintf(w, `{"id":"sub_1","livemode":%t,"customer":"cus_1","metadata":{},"status":%q,"cancel_at_period_end":%t,"billing_cycle_anchor":%d,
+			"items":{"data":[{"quantity":1,"price":{"id":%q,"livemode":%t},"current_period_start":1990000000,"current_period_end":2000000000}]},
+			"latest_invoice":%s}`, f.live, f.subscription, f.cancel, f.anchor, f.price, f.live, f.latestInvoice)
+		return
+	}
 	if f.latestInvoice != "" {
 		_, _ = fmt.Fprintf(w, `{"id":"sub_1","customer":"cus_1","metadata":{"user_id":"owner"},"status":%q,"billing_cycle_anchor":%d,
 			"items":{"data":[{"quantity":1,"price":{"id":%q},"current_period_end":2000000000}]},

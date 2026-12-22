@@ -94,6 +94,13 @@ func (h *LemonsqueezyHandler) handleRequest(ctx context.Context, c fiber.Ctx) er
 			return stacktrace.Propagatef(err, "cannot marshall [%s] to [%T]", c.Body(), request)
 		}
 		return h.service.HandleSubscriptionUpdatedEvent(ctx, c.OriginalURL(), &request)
+	case "subscription_migrated":
+		var request services.LemonsqueezyMigrationRequest
+		err := json.Unmarshal(c.Body(), &request)
+		if err != nil {
+			return stacktrace.Propagatef(err, "cannot marshall [%s] to [%T]", c.Body(), request)
+		}
+		return h.service.HandleSubscriptionMigratedEvent(ctx, &request)
 	default:
 		return stacktrace.NewErrorf("invalid event [%s] received with request [%s]", eventName, c.Body())
 	}

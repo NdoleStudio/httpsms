@@ -319,6 +319,35 @@ func (s *StripeService) reconcileEvent(ctx context.Context, user *entities.User,
 	return s.subscriptions.reconcile(ctx, user, b)
 }
 
+// linkMigratedSubscription moves an account from its Lemon subscription to the
+// Stripe subscription which replaced it, keeping the plan the customer pays for.
+func (s *StripeService) linkMigratedSubscription(ctx context.Context, userID entities.UserID, lemonID, customerID, subscriptionID string) error {
+	ctx, span, ctxLogger := s.tracer.StartWithLogger(ctx, s.logger)
+	defer span.End()
+	linked := entities.StripeBilling{
+		UserID: userID, CustomerID: customerID, SubscriptionID: subscriptionID, LemonSubscriptionID: lemonID,
+		AttemptID: uuid.NewString(), AttemptAt: time.Now().UTC(),
+	}
+	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+		if user.SubscriptionID == nil || *user.SubscriptionID != lemonID || user.IsOnFreePlan() {
+			return stacktrace.NewErrorf("Lemon subscription [%s] no longer pays for user [%s]", lemonID, userID)
+		}
+		if b.AttemptID != "" {
+			return ErrStripePending
+		}
+		if b.CustomerID != "" && b.CustomerID != customerID {
+			ctxLogger.Warn(stacktrace.NewErrorf("replacing Stripe customer [%s] with migrated customer [%s] for user [%s]", b.CustomerID, customerID, userID))
+		}
+		*b = linked // The transaction can be retried.
+		b.Plan = user.SubscriptionName
+		if err := s.subscriptions.adoptMigrated(ctx, user, b); err != nil {
+			return err
+		}
+		return s.checkout.customers.claim(ctx, b)
+	})
+	return stacktrace.Propagatef(err, "cannot link migrated Stripe subscription")
+}
+
 func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) error {
 	return s.repo.Delete(ctx, userID, func(user *entities.User, b *entities.StripeBilling) error {
 		if !stripeOwner(user, b) && hasDeletionConflict(user) {

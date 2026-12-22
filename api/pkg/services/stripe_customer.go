@@ -68,6 +68,35 @@ func (s stripeCustomers) owns(customer *stripe.Customer, userID entities.UserID)
 		customer.Livemode == s.live && customer.Metadata["user_id"] == userID.String()
 }
 
+// claim records the owner of a migrated customer in Stripe, so the account can
+// still be verified and deleted after its subscription ends.
+func (s stripeCustomers) claim(ctx context.Context, b *entities.StripeBilling) error {
+	customer, err := s.client.V1Customers.Retrieve(ctx, b.CustomerID, nil)
+	if err != nil {
+		return stripeFailure(err, "retrieve migrated Stripe customer")
+	}
+	if customer == nil || customer.ID != b.CustomerID || customer.Deleted || customer.Livemode != s.live {
+		return stacktrace.NewErrorf("cannot verify migrated Stripe customer [%s]", b.CustomerID)
+	}
+	if owner := customer.Metadata["user_id"]; owner != "" && owner != b.UserID.String() {
+		return stacktrace.NewErrorf("migrated Stripe customer [%s] already belongs to user [%s]", b.CustomerID, owner)
+	}
+	attemptID := b.AttemptID
+	if attemptID == "" {
+		attemptID = "migrated:" + b.CustomerID
+	}
+	customer, err = s.client.V1Customers.Update(ctx, b.CustomerID, &stripe.CustomerUpdateParams{
+		Metadata: map[string]string{"user_id": b.UserID.String(), "attempt_id": attemptID},
+	})
+	if err != nil {
+		return stripeFailure(err, "claim migrated Stripe customer")
+	}
+	if !s.owns(customer, b.UserID) {
+		return stacktrace.NewErrorf("Stripe did not confirm the owner of migrated customer [%s]", b.CustomerID)
+	}
+	return nil
+}
+
 // Checkout cannot start until the customer binding commits. Resolve the
 // customer first, then release only the reservation, retaining the binding.
 func (s stripeCustomers) reconcile(ctx context.Context, b *entities.StripeBilling) error {

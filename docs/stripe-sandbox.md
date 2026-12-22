@@ -1,6 +1,6 @@
 # Test Stripe Managed Payments locally
 
-Use the **claimed Lemon Squeezy migration sandbox**, not live mode, a different sandbox or imported Payment Links. Start with a working local httpSMS installation, an isolated database and disposable signed-in users. Existing Lemon Squeezy subscriptions and lifetime plans stay with their current provider. This exercise does not migrate customers.
+Use the **claimed Lemon Squeezy migration sandbox**, not live mode, a different sandbox or imported Payment Links. Start with a working local httpSMS installation, an isolated database and disposable signed-in users. Existing Lemon Squeezy subscriptions and lifetime plans stay with their current provider. This exercise does not migrate customers. See [Migrate existing subscriptions](#migrate-existing-subscriptions) for that step.
 
 New Stripe checkouts use quota names such as `5k-monthly` and `10k-yearly`. Existing Pro and Ultra subscriptions keep their original names. Use the mapped prices below, not the older $6/month or $60/year Pro prices. No duplicate products are required.
 
@@ -104,9 +104,9 @@ If a previously opened Lemon Squeezy checkout completes during a Stripe reservat
 
 Deploy the API and web app with Stripe disabled before enabling live purchases. Use separate databases for local testing and production. Do not import sandbox billing rows into production.
 
-1. Follow the [Lemon Squeezy go-live guide](https://docs.lemonsqueezy.com/migration/guide/go-live). Activate Managed Payments, copy the nine prices to live mode, verify tax codes, discounts and currencies, and configure the live portal and retries as above. Keep the customer mapping report. This integration creates Checkout Sessions, not Payment Links, and does not automatically link imported customers or migrate existing subscriptions.
+1. Follow the [Lemon Squeezy go-live guide](https://docs.lemonsqueezy.com/migration/guide/go-live). Activate Managed Payments, copy the nine prices to live mode, verify tax codes, discounts and currencies, and configure the live portal and retries as above. Keep the customer mapping report. This integration creates Checkout Sessions, not Payment Links, and does not link imported customers by email. An imported customer is linked only when Lemon Squeezy migrates their subscription.
 2. Register a **live** account snapshot destination at `https://api.httpsms.com/stripe/event` with the API version and 12 events listed above. Use its signing secret, not the local CLI secret.
-3. Set these **API runtime** values together on the `http-sms-api` Cloud Run service, using Secret Manager for credentials. Do not edit the web build or commit secrets. If `DATABASE_MIGRATION_SKIP` is set, apply the API migrations to `stripe_billings` (including `billing_anchor_invoice_id`) and `stripe_events` before directing traffic to the live revision.
+3. Set these **API runtime** values together on the `http-sms-api` Cloud Run service, using Secret Manager for credentials. Do not edit the web build or commit secrets. If `DATABASE_MIGRATION_SKIP` is set, apply the API migrations to `stripe_billings` (including `billing_anchor_invoice_id`, `lemon_subscription_id`, `migrated_price_id` and `migrated_period_end`) and `stripe_events` before directing traffic to the live revision.
 
    | Variable | Production value |
    | --- | --- |
@@ -117,6 +117,27 @@ Deploy the API and web app with Stripe disabled before enabling live purchases. 
    | `STRIPE_WEB_URL` | `https://httpsms.com` |
    | `STRIPE_PRICE_IDS` | Same one-line JSON map as above, replacing every value with a **live** price ID. In Cloud Run, omit the surrounding shell quotes. |
 
-4. For a [restricted key](https://docs.stripe.com/keys), grant customer, Checkout Session and billing portal session writes, and subscription and invoice reads (including invoice lines). Startup checks key type and mode, not Stripe permissions. Verify `/stripe/status` for an eligible free account, then monitor the first real purchase, signed webhook delivery, paid allowance and portal access. Keep existing Lemon Squeezy credentials, webhooks and subscriptions active. Retire old links for **new** purchases only. Migrate existing subscriptions separately after customer and subscription IDs are mapped.
+4. For a [restricted key](https://docs.stripe.com/keys), grant customer, Checkout Session and billing portal session writes, and subscription and invoice reads (including invoice lines). Startup checks key type and mode, not Stripe permissions. Verify `/stripe/status` for an eligible free account, then monitor the first real purchase, signed webhook delivery, paid allowance and portal access. Keep existing Lemon Squeezy credentials, webhooks and subscriptions active. Retire old links for **new** purchases only. Migrate existing subscriptions separately, as described below.
+
+## Migrate existing subscriptions
+
+Copying customers to Stripe changes nothing in httpSMS. Moving their subscriptions does: Lemon Squeezy sends one `subscription_migrated` event for each, marks its own copy as expired and stops sending updates. That event holds the only link between the two subscriptions. The API uses it to replace the Lemon subscription ID with the Stripe one, keeping the current plan and dates. Complete these steps **before** scheduling the first batch in the [migration guide](https://docs.lemonsqueezy.com/migration/guide):
+
+1. Deploy this version of the API with `STRIPE_MODE=live` and confirm the `stripe_billings` columns listed above exist. The restricted key needs customer reads and writes, because linking records the httpSMS `user_id` on the Stripe customer.
+2. In Lemon Squeezy, add `subscription_migrated` to the events of the existing `https://api.httpsms.com/lemonsqueezy/event` webhook. Keep the other events. Subscriptions that have not moved still need them.
+3. Optionally, simulate `subscription_migrated` from a test mode subscription and expect HTTP 204. Simulated events have no Stripe IDs, so nothing is linked, and test mode webhooks are separate, so this does not check the live webhook. Lemon Squeezy cannot migrate test mode subscriptions, so the first real batch is the first full test. Keep it small.
+4. After each batch, compare the subscription mapping report with `stripe_billings`: each `ls_subscription_id` should appear as `lemon_subscription_id` with the matching Stripe customer and subscription. The row clears its subscription fields once the subscription ends.
+
+A failed link returns HTTP 500 and leaves the user on their current plan. Lemon Squeezy retries only briefly, so fix the cause and resend the event from its webhook log. Linking reads the current Stripe state, so resending late is safe, but until it succeeds Stripe renewals and cancellations do not reach that user.
+
+These cases need manual work:
+
+- **Two httpSMS accounts under one Lemon Squeezy customer.** Both subscriptions move to one Stripe customer, which can belong to only one httpSMS account. The second link fails.
+- **Users who already had a Stripe customer.** The migrated customer replaces it. The API logs both IDs. Earlier Stripe invoices no longer appear on the billing page, and deleting the account does not delete the earlier customer.
+- **PayPal and usage-based subscriptions.** Lemon Squeezy cannot migrate them. Those users must subscribe again after their Lemon Squeezy subscription ends.
+
+Past Lemon Squeezy invoices are not shown on the billing page after a subscription moves.
+
+## Turning Stripe off
 
 `STRIPE_MODE=disabled` also disables the Stripe webhook and portal. Do not use it as a checkout-only pause for existing Stripe customers. If rollback is necessary, reconcile in-flight purchases and replay missed events after restoring the same live configuration.
