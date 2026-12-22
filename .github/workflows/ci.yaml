@@ -136,20 +136,22 @@ jobs:
           fi
           sleep 2
 
+      # -count=1 stops Go from reusing cached results. It can't tell that the API image under test has changed.
       - name: Run API Integration Tests
         working-directory: ./api
         env:
           USER_API_KEY: test-user-api-key
           TEST_HEARTBEAT_SQL_DSN: postgresql://root@localhost:26257/httpsms?sslmode=disable
           TEST_HEARTBEAT_MONGODB_URI: mongodb://httpsms:testpassword@localhost:27017/?authSource=admin&appName=heartbeat_monitor_test
-        run: go test -tags integration -v -timeout 60s ./pkg/handlers ./pkg/repositories
+        run: go test -tags integration -v -count=1 -timeout 60s ./pkg/handlers ./pkg/repositories
 
       - name: Run End-to-End Integration Tests
         working-directory: ./tests
-        run: go test -v -timeout 300s ./...
+        run: go test -v -count=1 -timeout 300s ./...
 
       - name: Export API Image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash # Enables pipefail, so a failed docker save fails the step.
         run: docker save http-sms-api:test | zstd -T0 -o "$RUNNER_TEMP/api-image.tar.zst"
 
       - name: Upload API Image
