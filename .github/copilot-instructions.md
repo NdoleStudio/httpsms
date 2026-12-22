@@ -31,6 +31,13 @@ swag init --requiredByDefault --parseDependency --parseInternal
 # Pre-commit hooks run: go-fumpt, go-imports, go-lint, go-mod-tidy
 ```
 
+### API Deployment
+
+`.github/workflows/ci.yaml` builds the API once, runs the integration tests against that image, and deploys the same image to Cloud Run on pushes to `main`. It compiles the binary on the runner with a Go build cache, then passes it to `api/Dockerfile` in place of the `builder` stage. So:
+
+- Keep `api/Dockerfile` working as a complete build for self-hosters. When its `builder` stage or build flags change, update the `Build API` step to match.
+- Only `main` may save the Go cache or deploy. Keep actions pinned to full commit SHAs, because anything that runs in this workflow on `main` can influence the deployed binary.
+
 ### Web (Nuxt/Vue)
 
 ```bash

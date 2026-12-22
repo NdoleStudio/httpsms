@@ -94,6 +94,7 @@ services:
       retries: 10
 
   api:
+    image: http-sms-api:test
     build:
       context: ../api
     ports:

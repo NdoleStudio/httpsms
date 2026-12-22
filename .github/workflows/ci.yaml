@@ -21,15 +21,55 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set Up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
-          cache-dependency-path: |
-            api/go.sum
-            tests/go.sum
+          cache: false
+
+      - name: Get Go Cache Key
+        id: go-cache-key
+        run: |
+          prefix="go-api-${RUNNER_OS}-$(go env GOVERSION)"
+          echo "prefix=${prefix}-" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}-${GO_SUM_HASH}-$(date +%G-W%V)" >> "$GITHUB_OUTPUT"
+        env:
+          GO_SUM_HASH: ${{ hashFiles('api/go.sum', 'tests/go.sum') }}
+
+      - name: Restore Go Cache
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ steps.go-cache-key.outputs.key }}
+          restore-keys: ${{ steps.go-cache-key.outputs.prefix }}
+
+      - name: Build API
+        working-directory: ./api
+        env:
+          CGO_ENABLED: "0"
+          VERSION: ${{ github.run_id }}
+        run: |
+          swag="github.com/swaggo/swag"
+          go run "$swag/cmd/swag@$(go list -m -f '{{.Version}}' $swag)" init \
+            --requiredByDefault --parseDependency --parseInternal
+
+          # This directory mirrors the paths that api/Dockerfile copies from its builder stage.
+          dist="$RUNNER_TEMP/api-builder"
+          mkdir -p "$dist/usr/local/go/lib/time" "$dist/http-sms"
+          go build -ldflags "-X main.Version=$VERSION" -o "$dist/bin/http-sms" .
+          cp "$(go env GOROOT)/lib/time/zoneinfo.zip" "$dist/usr/local/go/lib/time/"
+          cp root.crt "$dist/http-sms/"
+
+      - name: Build API Image
+        run: |
+          docker build --provenance=false \
+            --build-context builder="$RUNNER_TEMP/api-builder" \
+            --tag http-sms-api:test ./api
 
       - name: Run Rate Limit Regression Tests
         working-directory: ./api
@@ -45,7 +85,7 @@ jobs:
 
       - name: Start Services
         working-directory: ./tests
-        run: docker compose up -d --build
+        run: docker compose up -d
 
       - name: Wait for Healthy Services
         working-directory: ./tests
@@ -108,6 +148,30 @@ jobs:
         working-directory: ./tests
         run: go test -v -timeout 300s ./...
 
+      - name: Export API Image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker save http-sms-api:test | zstd -T0 -o "$RUNNER_TEMP/api-image.tar.zst"
+
+      - name: Upload API Image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-image
+          path: ${{ runner.temp }}/api-image.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      # Only main saves the cache. Pull requests can read it but never add to it.
+      - name: Save Go Cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ steps.go-cache-key.outputs.key }}
+
       - name: Collect Service Logs on Failure
         if: failure()
         working-directory: ./tests
@@ -119,46 +183,68 @@ jobs:
         working-directory: ./tests
         run: docker compose down -v
 
+  # Self-hosters build api/Dockerfile on its own, so check that it still works without our prebuilt binary.
+  build-self-hosted-image:
+    name: Build Self-Hosted Image
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build API Image
+        run: docker build ./api
+
   deploy-api:
     name: Deploy API
     runs-on: ubuntu-26.04
     needs: integration-tests
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    timeout-minutes: 60
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
+    env:
+      IMAGE: us.gcr.io/httpsms-86c51/http-sms-api
+      VERSION: ${{ github.run_id }}
     steps:
+      - name: Download API Image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: api-image
+          path: ${{ runner.temp }}
+
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
       - name: Set Up Google Cloud SDK
-        uses: google-github-actions/setup-gcloud@v3
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-      - name: Build and Deploy API
+      - name: Push API Image
+        id: push
         run: |
-          BUILD_ID=$(gcloud builds triggers run api-httpsms-com \
-            --region=global \
-            --project=httpsms-86c51 \
-            --sha=${{ github.sha }} \
-            --substitutions=_VERSION=${{ github.run_id }} \
-            --format="value(metadata.build.id)")
-          echo -e "Cloud Build: \033[34mhttps://console.cloud.google.com/cloud-build/builds/$BUILD_ID?project=httpsms-86c51\033[0m"
-          echo ""
-          echo "Polling Cloud Build Status..."
-          while true; do
-            STATUS=$(gcloud builds describe "$BUILD_ID" --region=global --project=httpsms-86c51 --format="value(status)")
-            LOCAL_TIME=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
-            echo -e "  \033[90m${LOCAL_TIME}\033[0m status=\033[36m${STATUS}\033[0m"
-            case "$STATUS" in
-              SUCCESS) echo -e "\033[32mBuild succeeded!\033[0m"; exit 0 ;;
-              FAILURE|TIMEOUT|CANCELLED|EXPIRED|INTERNAL_ERROR) echo -e "\033[31mBuild failed with status: $STATUS\033[0m"; exit 1 ;;
-            esac
-            sleep 30
+          gcloud auth configure-docker us.gcr.io --quiet
+          docker load --input "$RUNNER_TEMP/api-image.tar.zst"
+          for tag in "$VERSION" latest; do
+            docker tag http-sms-api:test "$IMAGE:$tag"
+            docker push --quiet "$IMAGE:$tag"
           done
+          digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$VERSION" | grep -m 1 "^$IMAGE@")
+          echo "image=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy API to Cloud Run
+        env:
+          DIGEST: ${{ steps.push.outputs.image }}
+        run: |
+          gcloud run deploy http-sms-api \
+            --image="$DIGEST" \
+            --project=httpsms-86c51 \
+            --region=us-east1 \
+            --port=8000 \
+            --quiet
 
   build-web:
     name: Build Web
@@ -169,15 +255,15 @@ jobs:
         working-directory: ./web
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set Up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.18"
 
       - name: Set Up pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.11.0
 
@@ -197,7 +283,7 @@ jobs:
         run: node --test tests/generated-homepage.test.mjs
 
       - name: Upload Web Build
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-build
           path: web/.output/public
@@ -215,21 +301,21 @@ jobs:
       deployments: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set Up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.18"
 
       - name: Download Web Build
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-build
           path: web/.output/public
 
       - name: Deploy Web to Cloudflare
-        uses: cloudflare/wrangler-action@v4
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -246,21 +332,21 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set Up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.18"
 
       - name: Download Web Build
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-build
           path: web/.output/public
 
       - name: Deploy Web to Firebase
-        uses: FirebaseExtended/action-hosting-deploy@500ac625ca2dd40cbd15f7659af953801858032a
+        uses: FirebaseExtended/action-hosting-deploy@500ac625ca2dd40cbd15f7659af953801858032a # v0.11.0
         with:
           repoToken: "${{ secrets.GITHUB_TOKEN }}"
           channelId: live
