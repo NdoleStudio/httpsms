@@ -1,17 +1,108 @@
+# The Go build cache is kept in gs://$PROJECT_ID-go-build-cache so that only changed packages are
+# recompiled. A missing or unreadable cache makes the build slower but never fails it. The bucket
+# must stay private, because whoever can write to it can influence the binary we deploy.
 steps:
-  - name: "gcr.io/kaniko-project/executor:v1.23.2"
-    id: "Build and Push API Image"
-    dir: "api"
+  - id: "Restore Go Cache"
+    name: "gcr.io/cloud-builders/gcloud"
+    waitFor: ["-"]
+    entrypoint: "bash"
     args:
-      - "--destination=us.gcr.io/$PROJECT_ID/$_SERVICE_NAME:$_VERSION"
-      - "--destination=us.gcr.io/$PROJECT_ID/$_SERVICE_NAME:latest"
-      - "--dockerfile=Dockerfile"
-      - "--context=."
-      - "--build-arg=VERSION=$_VERSION"
-      - "--snapshot-mode=time"
+      - "-c"
+      - |
+        if gcloud storage cp "gs://$PROJECT_ID-go-build-cache/go-build.tar.gz" /tmp/go-build.tar.gz \
+          && tar -xzf /tmp/go-build.tar.gz -C /go-cache; then
+          echo "Restored Go build cache: $$(cat /go-cache/cache-key)"
+        else
+          echo "No usable Go build cache, compiling everything"
+          find /go-cache -mindepth 1 -delete
+        fi
+    volumes:
+      - name: "go-cache"
+        path: "/go-cache"
+
+  - id: "Download Modules"
+    name: "golang:$_GO_VERSION-alpine"
+    waitFor: ["-"]
+    dir: "api"
+    args: ["go", "mod", "download"]
+    volumes:
+      - name: "go-modules"
+        path: "/go/pkg/mod"
+
+  - id: "Build API"
+    name: "golang:$_GO_VERSION-alpine"
+    waitFor: ["Restore Go Cache", "Download Modules"]
+    dir: "api"
+    entrypoint: "sh"
+    env:
+      - "CGO_ENABLED=0"
+      - "GOCACHE=/go-cache"
+    args:
+      - "-ec"
+      - |
+        swag="github.com/swaggo/swag"
+        go run "$$swag/cmd/swag@$$(go list -m -f '{{.Version}}' $$swag)" init \
+          --requiredByDefault --parseDependency --parseInternal
+
+        # /workspace/dist mirrors the paths that api/Dockerfile copies from its builder stage.
+        dist=/workspace/dist
+        mkdir -p "$$dist/usr/local/go/lib/time" "$$dist/http-sms"
+        go build -buildvcs=false -ldflags "-X main.Version=$_VERSION" -o "$$dist/bin/http-sms" .
+        cp /usr/local/go/lib/time/zoneinfo.zip "$$dist/usr/local/go/lib/time/"
+        cp root.crt "$$dist/http-sms/"
+
+        # Refresh the cache when Go or a dependency changes, and weekly to pick up our own packages.
+        key="$$(go version) $$(sha256sum go.sum | cut -d ' ' -f 1) $$(date +%G-W%V)"
+        if [ "$$key" != "$$(cat /go-cache/cache-key 2>/dev/null)" ]; then
+          echo "$$key" > /go-cache/cache-key
+          touch /workspace/.save-go-cache
+        fi
+    volumes:
+      - name: "go-cache"
+        path: "/go-cache"
+      - name: "go-modules"
+        path: "/go/pkg/mod"
+
+  - id: "Save Go Cache"
+    name: "gcr.io/cloud-builders/gcloud"
+    waitFor: ["Build API"]
+    allowFailure: true
+    entrypoint: "bash"
+    args:
+      - "-eo"
+      - "pipefail"
+      - "-c"
+      - |
+        if [ ! -f /workspace/.save-go-cache ]; then
+          echo "Go build cache is up to date"
+          exit 0
+        fi
+        tar -C /go-cache -cf - . | gzip -1 > /tmp/go-build.tar.gz
+        gcloud storage cp /tmp/go-build.tar.gz "gs://$PROJECT_ID-go-build-cache/go-build.tar.gz"
+    volumes:
+      - name: "go-cache"
+        path: "/go-cache"
+
+  # --build-context replaces the builder stage of api/Dockerfile with the files compiled above.
+  # It needs a newer Dockerfile frontend than the one built into this Docker version.
+  - id: "Publish Image"
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["Build API"]
+    dir: "api"
+    entrypoint: "bash"
+    args:
+      - "-ec"
+      - |
+        docker buildx build --load \
+          --build-arg=BUILDKIT_SYNTAX=docker/dockerfile:1 \
+          --build-context=builder=/workspace/dist \
+          --tag=us.gcr.io/$PROJECT_ID/$_SERVICE_NAME:$_VERSION \
+          --tag=us.gcr.io/$PROJECT_ID/$_SERVICE_NAME:latest .
+        docker push --all-tags us.gcr.io/$PROJECT_ID/$_SERVICE_NAME
 
   - id: "Deploy API"
     name: "gcr.io/cloud-builders/gcloud"
+    waitFor: ["Publish Image"]
     entrypoint: "bash"
     args:
       - "-c"
@@ -27,3 +118,4 @@ substitutions:
   _SERVICE_NAME: http-sms-api
   _REGION: us-east1
   _VERSION: dev
+  _GO_VERSION: "1.27.5"

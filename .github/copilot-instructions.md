@@ -31,6 +31,13 @@ swag init --requiredByDefault --parseDependency --parseInternal
 # Pre-commit hooks run: go-fumpt, go-imports, go-lint, go-mod-tidy
 ```
 
+### API Deployment
+
+`api/cloudbuild.yaml` compiles the API in a Go step with a build cache from a private Cloud Storage bucket, then passes the binary to `api/Dockerfile` in place of its `builder` stage. Self-hosters and the integration tests build `api/Dockerfile` on its own, so:
+
+- Keep `api/Dockerfile` working as a complete build. When its `builder` stage or build flags change, update the `Build API` step in `api/cloudbuild.yaml` to match.
+- Keep the cache bucket private. Anyone who can write to it can influence the deployed binary.
+
 ### Web (Nuxt/Vue)
 
 ```bash

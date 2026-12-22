@@ -157,7 +157,7 @@ jobs:
               SUCCESS) echo -e "\033[32mBuild succeeded!\033[0m"; exit 0 ;;
               FAILURE|TIMEOUT|CANCELLED|EXPIRED|INTERNAL_ERROR) echo -e "\033[31mBuild failed with status: $STATUS\033[0m"; exit 1 ;;
             esac
-            sleep 30
+            sleep 5
           done
 
   build-web:
