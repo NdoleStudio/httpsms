@@ -90,7 +90,7 @@ func (s *stripeSubscriptions) adoptMigrated(ctx context.Context, user *entities.
 		return stacktrace.Propagatef(err, "cannot identify migrated price")
 	}
 	b.MigratedPriceID, b.MigratedPeriodEnd = item.Price.ID, item.CurrentPeriodEnd
-	if plan := s.prices.planForSubscription(item.Price.ID, b.Plan); plan != "" && plan != b.Plan {
+	if s.prices.planForSubscription(item.Price.ID, b.Plan) != "" {
 		// The price already changed in Stripe. Only a paid invoice can grant its plan.
 		b.MigratedPriceID = "lemon:" + b.LemonSubscriptionID
 		// A renewal paid before the change still uses the original price.

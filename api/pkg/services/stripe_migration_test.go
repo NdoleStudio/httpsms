@@ -152,16 +152,23 @@ func TestStripeMigrationUnpaidUpgradeBeforeLink(t *testing.T) {
 	}
 }
 
-func TestStripeMigrationUnpaidUpgradeAfterPaidRenewal(t *testing.T) {
-	f := newStripeMigrationFixture(t)
-	f.price, f.latestInvoice = "price_3", migratedInvoice("in_2", "open", "price_3")
-	f.paidInvoices = []string{migratedInvoice("in_1", "paid", "price_migrated")}
-	require.NoError(t, f.migrate(t, "158"))
-	f.requirePaid(t, entities.SubscriptionNameProMonthly, 2000000000)
+func TestStripeMigrationUnpaidPriceChangeAfterPaidRenewal(t *testing.T) {
+	for price, plan := range map[string]entities.SubscriptionName{
+		"price_1": entities.SubscriptionNameProMonthly, // Same plan at the catalog price.
+		"price_3": entities.SubscriptionNameUltraMonthly,
+	} {
+		t.Run(string(plan), func(t *testing.T) {
+			f := newStripeMigrationFixture(t)
+			f.price, f.latestInvoice = price, migratedInvoice("in_2", "open", price)
+			f.paidInvoices = []string{migratedInvoice("in_1", "paid", "price_migrated")}
+			require.NoError(t, f.migrate(t, "158"))
+			f.requirePaid(t, entities.SubscriptionNameProMonthly, 2000000000)
 
-	f.latestInvoice = migratedInvoice("in_2", "paid", "price_3")
-	require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
-	f.requirePaid(t, entities.SubscriptionNameUltraMonthly, 2000000000)
+			f.latestInvoice = migratedInvoice("in_2", "paid", price)
+			require.NoError(t, f.event(t, "evt_paid", "invoice.paid", "cus_1", false))
+			f.requirePaid(t, plan, 2000000000)
+		})
+	}
 }
 
 // Stripe events sent before the link commits have no owner and are not resent.
