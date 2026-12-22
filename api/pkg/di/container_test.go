@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,7 +102,20 @@ func TestRateLimitDisabledDoesNotInitializeResources(t *testing.T) {
 	require.Nil(t, container.rateLimitRedisClient)
 }
 
-func redirectedRateLimiter(t *testing.T) (*services.RateLimitService, *miniredis.Miniredis) {
+func TestRateLimitRedisClusterPreservesPoolLimits(t *testing.T) {
+	t.Setenv("ENV", "local")
+	t.Setenv("REDIS_URL", "redis://localhost:6379?max_active_conns=8&max_idle_conns=4&max_concurrent_dials=2")
+	container := NewLiteContainer()
+	container.RateLimitService()
+	t.Cleanup(container.Close)
+
+	options := container.rateLimitRedisCluster.Options()
+	assert.Equal(t, 8, options.MaxActiveConns)
+	assert.Equal(t, 4, options.MaxIdleConns)
+	assert.Equal(t, 2, options.MaxConcurrentDials)
+}
+
+func redirectedRateLimiter(t *testing.T, redirect string) (*services.RateLimitService, *miniredis.Miniredis) {
 	t.Helper()
 	seed, owner := miniredis.RunT(t), miniredis.RunT(t)
 	seed.RequireAuth("test")
@@ -110,7 +124,7 @@ func redirectedRateLimiter(t *testing.T) (*services.RateLimitService, *miniredis
 		if cmd != "EVAL" {
 			return false
 		}
-		peer.WriteError("MOVED 2026 " + owner.Addr())
+		peer.WriteError(redirect + " 2026 " + owner.Addr())
 		return true
 	})
 	t.Setenv("ENV", "local")
@@ -121,22 +135,47 @@ func redirectedRateLimiter(t *testing.T) (*services.RateLimitService, *miniredis
 	return limiter, owner
 }
 
-func TestRateLimitRedisFollowsMovedAndEnforcesBudget(t *testing.T) {
-	limiter, owner := redirectedRateLimiter(t)
-	allowed, _, err := limiter.Allow(t.Context(), "user", entities.SubscriptionNameFree, 600)
-	require.NoError(t, err)
-	require.True(t, allowed)
-	allowed, retryAfter, err := limiter.Allow(t.Context(), "user", entities.SubscriptionNameFree, 401)
-	require.NoError(t, err)
-	require.False(t, allowed)
-	require.Positive(t, retryAfter)
-	count, err := owner.Get("user_rate_limit:hourly:user")
-	require.NoError(t, err)
-	require.Equal(t, "600", count)
+func TestRateLimitRedisFollowsRedirectAndEnforcesBudget(t *testing.T) {
+	for _, redirect := range []string{"MOVED", "ASK"} {
+		t.Run(redirect, func(t *testing.T) {
+			limiter, owner := redirectedRateLimiter(t, redirect)
+			var asking sync.Map
+			var executions atomic.Int32
+			owner.Server().SetPreHook(func(peer *server.Peer, cmd string, _ ...string) bool {
+				switch cmd {
+				case "ASKING":
+					// Redis grants permission for one command on this connection.
+					asking.Store(peer, true)
+					peer.WriteInline("OK")
+					return true
+				case "EVAL":
+					if _, ok := asking.LoadAndDelete(peer); redirect == "ASK" && !ok {
+						peer.WriteError("ERR missing ASKING")
+						return true
+					}
+					executions.Add(1)
+				}
+				return false
+			})
+
+			allowed, _, err := limiter.Allow(t.Context(), "user", entities.SubscriptionNameFree, 600)
+			require.NoError(t, err)
+			require.True(t, allowed)
+			require.Equal(t, int32(1), executions.Load())
+			allowed, retryAfter, err := limiter.Allow(t.Context(), "user", entities.SubscriptionNameFree, 401)
+			require.NoError(t, err)
+			require.False(t, allowed)
+			require.Positive(t, retryAfter)
+			require.Equal(t, int32(2), executions.Load())
+			count, err := owner.Get("user_rate_limit:hourly:user")
+			require.NoError(t, err)
+			require.Equal(t, "600", count)
+		})
+	}
 }
 
 func TestRateLimitRedisDoesNotReplayAfterLostClusterReply(t *testing.T) {
-	limiter, owner := redirectedRateLimiter(t)
+	limiter, owner := redirectedRateLimiter(t, "MOVED")
 	var attempts atomic.Int32
 	owner.Server().SetPreHook(func(peer *server.Peer, cmd string, _ ...string) bool {
 		if cmd != "EVAL" {
