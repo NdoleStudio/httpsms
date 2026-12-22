@@ -16,31 +16,100 @@ import type {
   ResponsesUserSubscriptionPaymentsResponse,
 } from '~~/shared/types/api'
 
+export interface StripeBilling {
+  enabled: boolean
+  portal: boolean
+  pending: boolean
+  checkout: boolean
+}
+
+function stripeURL(url: string, host: 'checkout' | 'billing') {
+  if (new URL(url).origin !== `https://${host}.stripe.com`) {
+    throw new Error('Invalid Stripe session URL')
+  }
+  return url
+}
+
 export const useBillingStore = defineStore('billing', () => {
   const billingUsage = ref<EntitiesBillingUsage | null>(null)
   const billingUsageHistory = ref<EntitiesBillingUsage[]>([])
   const { apiFetch } = useApi()
   const notificationsStore = useNotificationsStore()
 
-  async function loadBillingUsage() {
-    const response = await apiFetch<{ data: EntitiesBillingUsage }>(
-      '/v1/billing/usage',
-    )
-    billingUsage.value = response.data
+  async function loadBillingUsage(signal?: AbortSignal) {
+    try {
+      const response = await apiFetch<{ data: EntitiesBillingUsage }>(
+        '/v1/billing/usage',
+        { signal },
+      )
+      if (!signal?.aborted) billingUsage.value = response.data
+    } catch (error) {
+      if (!signal?.aborted) throw error
+    }
   }
 
-  async function loadBillingUsageHistory() {
-    const response = await apiFetch<{ data: EntitiesBillingUsage[] }>(
-      '/v1/billing/usage-history',
+  async function loadBillingUsageHistory(signal?: AbortSignal) {
+    try {
+      const response = await apiFetch<{ data: EntitiesBillingUsage[] }>(
+        '/v1/billing/usage-history',
+        { signal },
+      )
+      if (!signal?.aborted) billingUsageHistory.value = response.data
+    } catch (error) {
+      if (!signal?.aborted) throw error
+    }
+  }
+
+  async function getStripeBilling(
+    signal?: AbortSignal,
+  ): Promise<StripeBilling> {
+    const { data } = await apiFetch<{ data?: StripeBilling | null }>(
+      '/stripe/status',
+      { signal },
     )
-    billingUsageHistory.value = response.data
+    if (
+      typeof data?.enabled !== 'boolean' ||
+      typeof data.portal !== 'boolean' ||
+      typeof data.pending !== 'boolean' ||
+      typeof data.checkout !== 'boolean' ||
+      (!data.enabled && (data.portal || data.checkout)) ||
+      (data.pending && data.checkout)
+    ) {
+      throw new Error('Invalid Stripe billing status')
+    }
+    return data
+  }
+
+  async function startStripeCheckout(plan: string): Promise<string> {
+    const { data } = await apiFetch<{ data: string }>('/stripe/checkout', {
+      method: 'POST',
+      body: { plan },
+    })
+    return stripeURL(data, 'checkout')
+  }
+
+  async function openStripePortal(): Promise<string> {
+    const { data } = await apiFetch<{ data: string }>('/stripe/portal', {
+      method: 'POST',
+    })
+    return stripeURL(data, 'billing')
   }
 
   async function getSubscriptionUpdateLink(): Promise<string> {
     const response = await apiFetch<{ data: string }>(
       '/v1/users/subscription-update-url',
     )
-    return response.data
+    const url = new URL(response.data)
+    if (
+      url.protocol !== 'https:' ||
+      !(
+        url.host === 'lemonsqueezy.com' ||
+        url.host.endsWith('.lemonsqueezy.com')
+      )
+    ) {
+      throw new Error('Invalid Lemon Squeezy portal URL')
+    }
+    return url.href
   }
 
   async function cancelSubscription(): Promise<void> {
@@ -270,6 +339,9 @@ export const useBillingStore = defineStore('billing', () => {
     billingUsageHistory,
     loadBillingUsage,
     loadBillingUsageHistory,
+    getStripeBilling,
+    startStripeCheckout,
+    openStripePortal,
     getSubscriptionUpdateLink,
     cancelSubscription,
     indexSubscriptionPayments,

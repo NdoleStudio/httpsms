@@ -42,6 +42,18 @@ func TestUser_GetBillingAnchorDay_PaidUserNilRenewsAt(t *testing.T) {
 	assert.Equal(t, 28, user.GetBillingAnchorDay())
 }
 
+func TestUser_GetBillingAnchorDay_ScheduledStripeCancellation(t *testing.T) {
+	id := "sub_annual"
+	end := time.Date(2027, time.August, 20, 0, 0, 0, 0, time.UTC)
+	user := User{
+		CreatedAt:      time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC),
+		SubscriptionID: &id, SubscriptionName: SubscriptionNameProYearly, SubscriptionEndsAt: &end,
+	}
+	assert.Equal(t, 20, user.GetBillingAnchorDay())
+	user.SubscriptionName = SubscriptionNameFree
+	assert.Equal(t, 1, user.GetBillingAnchorDay())
+}
+
 func TestUser_GetBillingAnchorDay_PaidUserDay31(t *testing.T) {
 	renewsAt := time.Date(2026, 1, 31, 0, 0, 0, 0, time.UTC)
 	user := User{

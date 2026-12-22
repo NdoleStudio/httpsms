@@ -1,0 +1,350 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/repositories"
+	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/NdoleStudio/stacktrace"
+	"github.com/google/uuid"
+	"github.com/stripe/stripe-go/v87"
+)
+
+// StripeService coordinates account transactions. Stripe-specific operations
+// run only after the repository has locked the corresponding user.
+type StripeService struct {
+	repo          *repositories.StripeBillingRepository
+	tracer        telemetry.Tracer
+	logger        telemetry.Logger
+	secret        string
+	live          bool
+	checkout      *stripeCheckout
+	subscriptions stripeSubscriptions
+}
+
+type StripeStatus struct {
+	Enabled  bool `json:"enabled"`
+	Portal   bool `json:"portal"`
+	Pending  bool `json:"pending"`
+	Checkout bool `json:"checkout"`
+}
+
+const (
+	StripeModeDisabled = "disabled"
+	StripeModeSandbox  = "sandbox"
+	StripeModeLive     = "live"
+)
+
+type StripeConfig struct {
+	Environment   string
+	Mode          string
+	SecretKey     string
+	WebhookSecret string
+	WebURL        string
+	PriceIDs      string
+}
+
+func (c StripeConfig) Enabled() bool {
+	return (c.Mode == StripeModeSandbox && c.Environment == "local") ||
+		(c.Mode == StripeModeLive && c.Environment == "production")
+}
+
+func (c StripeConfig) validate() error {
+	if !c.Enabled() {
+		return stacktrace.NewErrorf("STRIPE_MODE must be disabled, sandbox (ENV=local), or live (ENV=production)")
+	}
+	prefix := "sk_test_"
+	if c.Mode == StripeModeLive {
+		prefix = "sk_live_"
+	}
+	if !stripePrefixed(c.SecretKey, prefix) || !stripePrefixed(c.WebhookSecret, "whsec_") {
+		return stacktrace.NewErrorf("Stripe %s requires a %s key and webhook signing secret", c.Mode, prefix)
+	}
+	return nil
+}
+
+func NewStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository, config StripeConfig) (*StripeService, error) {
+	return newStripeService(logger, tracer, repo, config, &stripe.BackendConfig{
+		HTTPClient:    &http.Client{Timeout: 15 * time.Second},
+		LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull},
+	})
+}
+
+func newStripeService(logger telemetry.Logger, tracer telemetry.Tracer, repo *repositories.StripeBillingRepository, config StripeConfig, backend *stripe.BackendConfig) (*StripeService, error) {
+	s := &StripeService{repo: repo, tracer: tracer}
+	if config.Mode == "" || config.Mode == StripeModeDisabled {
+		return s, nil
+	}
+	if err := config.validate(); err != nil {
+		return nil, stacktrace.Propagatef(err, "invalid Stripe mode or credentials")
+	}
+	s.live = config.Mode == StripeModeLive
+	billingURL, err := stripeBillingURL(config.WebURL, s.live)
+	if err != nil {
+		return nil, stacktrace.Propagatef(err, "invalid Stripe return URL")
+	}
+	prices, err := stripePricesByPlan(config.PriceIDs)
+	if err != nil {
+		return nil, stacktrace.Propagatef(err, "invalid Stripe price configuration")
+	}
+	s.secret = config.WebhookSecret
+	s.logger = logger.WithService("StripeService")
+	client := stripe.NewClient(config.SecretKey, stripe.WithBackends(stripe.NewBackendsWithConfig(backend)))
+	s.checkout = &stripeCheckout{
+		client: client, live: s.live, logger: s.logger, billingURL: billingURL, prices: prices,
+		customers: stripeCustomers{client: client, live: s.live},
+	}
+	s.subscriptions = stripeSubscriptions{ledger: stripeLedger{client: client, live: s.live}, prices: prices}
+	return s, nil
+}
+
+var (
+	ErrStripeUnavailable   = errors.New("this account is not eligible for Stripe billing")
+	ErrStripePending       = errors.New("billing is in progress; check your subscription before retrying")
+	ErrStripePlan          = errors.New("select a supported recurring plan")
+	ErrStripeConfiguration = errors.New("checkout rejected; verify the configured Stripe price and Managed Payments settings")
+	ErrStripeEvent         = errors.New("invalid Stripe event, mode or signature")
+)
+
+// The SDK's Error() includes full payment objects. Keep the cause for errors.As
+// but log only the diagnostic fields needed to locate the request in Stripe.
+type stripeRequestError struct {
+	cause *stripe.Error
+}
+
+func (e stripeRequestError) Error() string {
+	return fmt.Sprintf("Stripe status=%d type=%s code=%s param=%s request=%s", e.cause.HTTPStatusCode, e.cause.Type, e.cause.Code, e.cause.Param, e.cause.RequestID)
+}
+
+func (e stripeRequestError) Unwrap() error { return e.cause }
+
+func stripeFailure(err error, operation string) error {
+	var sdkErr *stripe.Error
+	if errors.As(err, &sdkErr) {
+		err = stripeRequestError{cause: sdkErr}
+	}
+	return stacktrace.Propagatef(err, "cannot %s", operation)
+}
+
+func stripeOwner(user *entities.User, b *entities.StripeBilling) bool {
+	if user.SubscriptionID == nil {
+		return user.IsOnFreePlan()
+	}
+	return *user.SubscriptionID == b.SubscriptionID && strings.HasPrefix(b.SubscriptionID, "sub_")
+}
+
+func (s *StripeService) Checkout(ctx context.Context, userID entities.UserID, plan entities.SubscriptionName) (string, error) {
+	if s.checkout == nil {
+		return "", ErrStripeUnavailable
+	}
+	plan = stripePlanID(plan)
+	if s.checkout.prices[plan] == "" {
+		return "", ErrStripePlan
+	}
+	ctx, span, _ := s.tracer.StartWithLogger(ctx, s.logger)
+	defer span.End()
+	var reserved string
+	// Commit the attempt before contacting Stripe. After a lost response even a
+	// different selection must recover the original request before replacing it.
+	// At most: reserve, bind customer, replace old choice, obtain open session.
+	for range 4 {
+		var result checkoutStep
+		err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+			var err error
+			result, err = s.checkout.advanceCheckout(ctx, user, b, plan, reserved)
+			return err
+		})
+		if err != nil {
+			return "", stacktrace.Propagatef(err, "cannot start Stripe checkout")
+		}
+		if result.nextAttempt == "" {
+			return result.url, result.afterCommit
+		}
+		reserved = result.nextAttempt
+	}
+	return "", ErrStripePending
+}
+
+func (s *StripeService) Portal(ctx context.Context, userID entities.UserID) (string, error) {
+	if s.checkout == nil {
+		return "", ErrStripeUnavailable
+	}
+	var result string
+	requestID := uuid.NewString()
+	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+		if !stripeOwner(user, b) || b.CustomerID == "" {
+			return ErrStripeUnavailable
+		}
+		var err error
+		result, err = s.checkout.createPortalSession(ctx, b.CustomerID, requestID)
+		return err
+	})
+	if err != nil {
+		return "", stacktrace.Propagatef(err, "cannot open portal")
+	}
+	return result, nil
+}
+
+func (s *StripeService) Status(ctx context.Context, userID entities.UserID) (StripeStatus, error) {
+	var status StripeStatus
+	if s.repo == nil {
+		return status, nil
+	}
+	err := s.repo.Update(ctx, userID, "", func(user *entities.User, b *entities.StripeBilling) error {
+		var err error
+		status, err = s.accountStatus(ctx, user, b)
+		return err
+	})
+	if err != nil {
+		return status, stacktrace.Propagatef(err, "cannot check Stripe availability")
+	}
+	return status, nil
+}
+
+func (s *StripeService) accountStatus(ctx context.Context, user *entities.User, b *entities.StripeBilling) (StripeStatus, error) {
+	if !stripeOwner(user, b) {
+		return StripeStatus{}, nil
+	}
+	if err := s.refreshReservation(ctx, user, b); err != nil {
+		return StripeStatus{}, stacktrace.Propagatef(err, "cannot confirm checkout status")
+	}
+	if s.checkout == nil {
+		// Without Stripe we cannot confirm expiration or settlement.
+		return StripeStatus{Pending: user.IsOnFreePlan() && b.AttemptID != ""}, nil
+	}
+	return StripeStatus{
+		Enabled:  true,
+		Portal:   b.CustomerID != "",
+		Pending:  b.Pending,
+		Checkout: stripeCheckoutEligible(user) && stripeCheckoutAvailable(b),
+	}, nil
+}
+
+// Called under the account lock. Confirm expiration or final settlement
+// before releasing a reservation. Only signed events may grant access.
+func (s *StripeService) refreshReservation(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	if s.checkout == nil || b.AttemptID == "" {
+		return nil
+	}
+	if unboundStripeAttempt(b) {
+		// A status read must not discard a customer request's replay key.
+		if time.Since(b.AttemptAt) < stripeCheckoutReplayWindow {
+			return nil
+		}
+		return s.checkout.customers.reconcile(ctx, b)
+	}
+	if b.SubscriptionID != "" {
+		return s.subscriptions.refreshPendingSubscription(ctx, user, b)
+	}
+	if b.Pending {
+		return nil
+	}
+	return s.checkout.refreshSession(ctx, user, b)
+}
+
+func unboundStripeAttempt(b *entities.StripeBilling) bool {
+	return b.AttemptID != "" && b.CustomerID == "" && b.SessionID == "" && b.SubscriptionID == "" && !b.Pending
+}
+
+func (s *StripeService) Event(ctx context.Context, body []byte, signature string) error {
+	if s.checkout == nil {
+		return ErrStripeUnavailable
+	}
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+	target, err := verifiedStripeTarget(body, signature, s.secret, s.live)
+	if err != nil || target == nil {
+		return err
+	}
+	userID, err := s.repo.UserID(ctx, target.customerID)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot resolve Stripe event owner")
+	}
+	if userID == "" {
+		return nil
+	}
+	err = s.repo.Update(ctx, userID, target.eventID, func(user *entities.User, b *entities.StripeBilling) error {
+		return s.reconcileEvent(ctx, user, b, target)
+	})
+	return stacktrace.Propagatef(err, "cannot reconcile Stripe event [%s]", target.eventID)
+}
+
+func (s *StripeService) reconcileEvent(ctx context.Context, user *entities.User, b *entities.StripeBilling, target *stripeTarget) error {
+	if b.CustomerID != target.customerID {
+		return stacktrace.NewErrorf("Stripe billing ownership mismatch")
+	}
+	if !target.matches(b) {
+		return nil
+	}
+	if !stripeOwner(user, b) {
+		return stacktrace.NewErrorf("another provider owns this subscription")
+	}
+	if b.SubscriptionID == "" {
+		if err := s.checkout.bindCheckout(ctx, user, b, target); err != nil || b.SubscriptionID == "" {
+			return err
+		}
+	}
+	return s.subscriptions.reconcile(ctx, user, b)
+}
+
+func (s *StripeService) deleteUser(ctx context.Context, userID entities.UserID) error {
+	return s.repo.Delete(ctx, userID, func(user *entities.User, b *entities.StripeBilling) error {
+		if !stripeOwner(user, b) && hasDeletionConflict(user) {
+			return ErrStripePending
+		}
+		missingBinding := b.CustomerID == "" || b.AttemptID == ""
+		if missingBinding && (b.SubscriptionID != "" || b.SessionID != "" || b.Pending) {
+			return ErrStripePending
+		}
+		return s.deleteStripeCustomer(ctx, user, b)
+	})
+}
+
+func hasDeletionConflict(user *entities.User) bool {
+	if user.SubscriptionID != nil && !hasLemonSubscription(user) {
+		return true
+	}
+	return user.SubscriptionRenewsAt != nil && user.SubscriptionRenewsAt.After(time.Now())
+}
+
+func (s *StripeService) deleteStripeCustomer(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	if b.CustomerID == "" && b.AttemptID == "" {
+		return nil
+	}
+	if s.checkout == nil {
+		return ErrStripePending
+	}
+	customer, err := s.checkout.customers.forDeletion(ctx, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot verify Stripe customer for account deletion")
+	}
+	if customer == nil || customer.Deleted {
+		return nil
+	}
+	if err := s.checkBillingDeletion(ctx, user, b); err != nil {
+		return err
+	}
+	// Deleting the customer ends any remaining paid period permanently, even
+	// if a portal session is still open. Keep the mapping until Stripe confirms.
+	return s.checkout.customers.delete(ctx, customer.ID)
+}
+
+func (s *StripeService) checkBillingDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	if b.AttemptID == "" {
+		return nil
+	}
+	if b.SubscriptionID != "" {
+		if err := s.subscriptions.checkDeletion(ctx, b); err != nil {
+			s.logger.Warn(err)
+			return ErrStripePending
+		}
+		return nil
+	}
+	return s.checkout.closeCheckoutBeforeDeletion(ctx, user, b)
+}

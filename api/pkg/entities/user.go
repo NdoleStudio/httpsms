@@ -1,6 +1,7 @@
 package entities
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,9 +21,9 @@ type SubscriptionName string
 // Limit returns the limit of a subscription
 func (subscription SubscriptionName) Limit() uint {
 	switch subscription {
-	case SubscriptionNameProMonthly, SubscriptionNameProYearly, SubscriptionNameProLifetime:
+	case SubscriptionName5KMonthly, SubscriptionName5KYearly, SubscriptionNameProMonthly, SubscriptionNameProYearly, SubscriptionNameProLifetime:
 		return 5000
-	case SubscriptionNameUltraMonthly, SubscriptionNameUltraYearly:
+	case SubscriptionName10KMonthly, SubscriptionName10KYearly, SubscriptionNameUltraMonthly, SubscriptionNameUltraYearly:
 		return 10_000
 	case SubscriptionName20KMonthly, SubscriptionName20KYearly:
 		return 20_000
@@ -39,6 +40,14 @@ func (subscription SubscriptionName) Limit() uint {
 
 // SubscriptionNameFree represents a free subscription
 const SubscriptionNameFree = SubscriptionName("free")
+
+// New Stripe subscriptions use the SMS allowance as the plan name.
+const (
+	SubscriptionName5KMonthly  = SubscriptionName("5k-monthly")
+	SubscriptionName5KYearly   = SubscriptionName("5k-yearly")
+	SubscriptionName10KMonthly = SubscriptionName("10k-monthly")
+	SubscriptionName10KYearly  = SubscriptionName("10k-yearly")
+)
 
 // SubscriptionNameProMonthly represents a monthly pro subscription
 const SubscriptionNameProMonthly = SubscriptionName("pro-monthly")
@@ -90,9 +99,9 @@ type User struct {
 	UpdatedAt                        time.Time        `json:"updated_at" example:"2022-06-05T14:26:10.303278+03:00"`
 }
 
-// IsOnProPlan checks if a user is on the pro plan
+// IsOnProPlan includes all plans with the original Pro allowance.
 func (user User) IsOnProPlan() bool {
-	return user.SubscriptionName == SubscriptionNameProLifetime || user.SubscriptionName == SubscriptionNameProMonthly || user.SubscriptionName == SubscriptionNameProYearly
+	return user.SubscriptionName.Limit() == SubscriptionNameProMonthly.Limit()
 }
 
 // IsOnFreePlan checks if a user is on the free plan
@@ -100,9 +109,9 @@ func (user User) IsOnFreePlan() bool {
 	return user.SubscriptionName == SubscriptionNameFree || user.SubscriptionName == ""
 }
 
-// IsOnUltraPlan checks if a user is on the ultra plan
+// IsOnUltraPlan includes all plans with the original Ultra allowance.
 func (user User) IsOnUltraPlan() bool {
-	return user.SubscriptionName == SubscriptionNameUltraMonthly || user.SubscriptionName == SubscriptionNameUltraYearly
+	return user.SubscriptionName.Limit() == SubscriptionNameUltraMonthly.Limit()
 }
 
 // IsOn20kPlan checks if a user is on the 20k plan
@@ -129,11 +138,15 @@ func (user User) Location() *time.Location {
 }
 
 // GetBillingAnchorDay returns the day-of-month that anchors this user's billing cycle.
-// For paid users with an active subscription, it uses the renewal date.
-// For free users or when SubscriptionRenewsAt is nil, it falls back to the account creation date.
+// Scheduled Stripe cancellations keep the paid period's anchor until expiration.
 func (user User) GetBillingAnchorDay() int {
-	if user.SubscriptionRenewsAt != nil && !user.IsOnFreePlan() {
-		return user.SubscriptionRenewsAt.Day()
+	if !user.IsOnFreePlan() {
+		if user.SubscriptionRenewsAt != nil {
+			return user.SubscriptionRenewsAt.Day()
+		}
+		if user.SubscriptionEndsAt != nil && user.SubscriptionID != nil && strings.HasPrefix(*user.SubscriptionID, "sub_") {
+			return user.SubscriptionEndsAt.Day()
+		}
 	}
 	return user.CreatedAt.Day()
 }

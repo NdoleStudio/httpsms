@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { mdiChevronRight, mdiClose } from '@mdi/js'
+import { computed, ref, watch } from 'vue'
+import { useBillingStore } from '~/stores/billing'
 import { isBlackFridayEligible } from '~/utils/black-friday'
 
 const route = useRoute()
 const authStore = useAuthStore()
+const billingStore = useBillingStore()
 const promotion = useBlackFridayStore()
 const dismissed = useCookie<boolean>(promotion.dismissalKey, {
   default: () => false,
@@ -13,7 +16,7 @@ const dismissed = useCookie<boolean>(promotion.dismissalKey, {
   sameSite: 'lax',
   path: '/',
 })
-const visible = computed(
+const eligible = computed(
   () =>
     !dismissed.value &&
     promotion.active &&
@@ -23,6 +26,34 @@ const visible = computed(
       authStore.authUser !== null,
       authStore.user?.subscription_name,
     ),
+)
+const legacyCheckout = ref(false)
+watch(
+  () =>
+    eligible.value && authStore.user?.id === authStore.authUser?.id
+      ? authStore.authUser?.id
+      : undefined,
+  async (id, _, onCleanup) => {
+    legacyCheckout.value = false
+    if (!id) return
+    const request = new AbortController()
+    onCleanup(() => {
+      request.abort()
+    })
+    try {
+      const status = await billingStore.getStripeBilling(request.signal)
+      if (request.signal.aborted) return
+      legacyCheckout.value = !status.enabled && !status.pending
+    } catch (error) {
+      if (!request.signal.aborted) {
+        console.warn('Could not verify promotion eligibility', error)
+      }
+    }
+  },
+  { immediate: true },
+)
+const visible = computed(
+  () => eligible.value && (!authStore.authUser || legacyCheckout.value),
 )
 const bannerElement = useTemplateRef<HTMLElement>('bannerElement')
 const bannerHeight = ref(0)
