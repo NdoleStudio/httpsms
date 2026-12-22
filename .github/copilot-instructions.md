@@ -131,6 +131,7 @@ The API uses a **DI container** (`pkg/di/container.go`) that lazily initializes 
 - **Route registration**: Each handler defines `RegisterRoutes()` called from the DI container. Routes follow REST conventions under `/v1/`.
 - **Middleware chain**: HTTP Logger → OpenTelemetry → CORS → Request Logger → Bearer Auth → API Key Auth.
 - **Observability**: All layers are instrumented with OpenTelemetry (Fiber, GORM, Redis). Pass `logger` and `tracer` to constructors.
+- **Container logging**: Use `container.logger` for diagnostics, including startup failures. Never use `log.Printf` or duplicate a fatal log through a second logger.
 - **Code formatting**: `go-fumpt` (not `gofmt`), enforced via pre-commit hooks.
 
 ### Web (Vue/TypeScript)

@@ -3,6 +3,7 @@ package di
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/middlewares"
 	"github.com/NdoleStudio/httpsms/pkg/services"
+	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/gofiber/fiber/v3"
 	"github.com/klauspost/compress/zstd"
 	"github.com/rs/zerolog"
@@ -22,8 +24,8 @@ import (
 
 func TestAxiomFatalFlushesBeforeExit(t *testing.T) {
 	type record struct {
-		Level   string `json:"level"`
-		Message string `json:"message"`
+		Level string `json:"level"`
+		Error string `json:"error"`
 	}
 	delivered := make(chan record, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,12 +53,13 @@ func TestAxiomFatalFlushesBeforeExit(t *testing.T) {
 		exited = true
 		select {
 		case event := <-delivered:
-			assert.Equal(t, record{Level: "fatal", Message: "startup failed"}, event)
+			assert.Equal(t, record{Level: "fatal", Error: "startup failed"}, event)
 		default:
 			t.Error("process exited before Axiom received the fatal event")
 		}
 	}
-	axiomLogger(0).Fatal().Msg("startup failed")
+	container := &Container{logger: telemetry.NewZerologLogger("", nil, axiomLogger(0), nil)}
+	container.logger.Fatal(errors.New("startup failed"))
 	require.True(t, exited)
 }
 
