@@ -421,14 +421,18 @@ func (container *Container) DB() (db *gorm.DB) {
 
 	container.logger.Debug(fmt.Sprintf("Running migrations for %T", db))
 
-	// This prevents a bug in the Gorm AutoMigrate where it tries to delete this no existent constraints
-	// This is only applicable to PROD on cockroachDB
+	// CockroachDB needs these constraints before GORM attempts to drop them.
 	if os.Getenv("DATABASE_MIGRATION_CONSTRAINT_FIX") == "1" {
-		db.Exec(`
-ALTER TABLE users ADD CONSTRAINT IF NOT EXISTS uni_users_api_key CHECK (api_key IS NOT NULL);
-ALTER TABLE phone_api_keys ADD CONSTRAINT IF NOT EXISTS uni_phone_api_keys_api_key CHECK (api_key IS NOT NULL);
-ALTER TABLE discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (server_id IS NOT NULL);
-ALTER TABLE stripe_billings ADD CONSTRAINT IF NOT EXISTS uni_stripe_billings_customer_id CHECK (customer_id IS NOT NULL);`)
+		for _, repair := range []string{
+			"ALTER TABLE IF EXISTS users ADD CONSTRAINT IF NOT EXISTS uni_users_api_key CHECK (api_key IS NOT NULL)",
+			"ALTER TABLE IF EXISTS phone_api_keys ADD CONSTRAINT IF NOT EXISTS uni_phone_api_keys_api_key CHECK (api_key IS NOT NULL)",
+			"ALTER TABLE IF EXISTS discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (server_id IS NOT NULL)",
+			"ALTER TABLE IF EXISTS stripe_billings ADD CONSTRAINT IF NOT EXISTS uni_stripe_billings_customer_id CHECK (customer_id IS NOT NULL)",
+		} {
+			if err = db.Exec(repair).Error; err != nil {
+				container.logger.Fatal(stacktrace.Propagatef(err, "cannot repair migration constraint: %s", repair))
+			}
+		}
 	}
 
 	if err = db.AutoMigrate(&entities.Message{}); err != nil {

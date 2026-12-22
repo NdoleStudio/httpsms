@@ -163,6 +163,118 @@ func TestStripeLostCompletedSession(t *testing.T) {
 	}
 }
 
+func lostStripeCheckout(t *testing.T, stale bool) (*stripeFixture, string) {
+	t.Helper()
+	f := newStripeFixture(t)
+	f.failCheckout = true
+	_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
+	require.Error(t, err)
+	f.checkoutLines = `{"data":[{"quantity":1,"price":{"id":"price_1"}}]}`
+	var state entities.StripeBilling
+	require.NoError(t, f.db.First(&state).Error)
+	require.NotEmpty(t, state.AttemptID)
+	require.Empty(t, state.SessionID)
+	if stale {
+		require.NoError(t, f.db.Model(&state).Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
+	}
+	return f, state.AttemptID
+}
+
+const listedCheckout = `{"id":"cs_1","mode":"subscription","customer":"cus_1","metadata":{"user_id":"owner"},"client_reference_id":%q}`
+
+func TestStripeRecoverMissingCheckout(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(fmt.Sprint("stale=", stale), func(t *testing.T) {
+			f, attempt := lostStripeCheckout(t, stale)
+			require.Equal(t, attempt, f.checkoutReference)
+			f.checkouts = 1
+			f.checkoutPages = []string{
+				`{"id":"cs_other","customer":"cus_1","client_reference_id":"unrelated"}`,
+				fmt.Sprintf(listedCheckout, attempt),
+			}
+			url, err := f.Checkout(t.Context(), "owner", "5k-monthly")
+			require.NoError(t, err)
+			require.Equal(t, "https://checkout.stripe.com/1", url)
+			var state entities.StripeBilling
+			require.NoError(t, f.db.First(&state).Error)
+			require.Equal(t, "cs_1", state.SessionID)
+			if stale {
+				require.Len(t, f.keys, 1, "a stale attempt must not retry the create request")
+			}
+		})
+	}
+}
+
+func TestStripeRecoverCompletedCheckout(t *testing.T) {
+	f, attempt := lostStripeCheckout(t, true)
+	f.checkouts, f.session, f.payment, f.invoice = 1, "complete", "paid", "paid"
+	f.checkoutPages = []string{fmt.Sprintf(listedCheckout, attempt)}
+	status, err := f.Status(t.Context(), "owner")
+	require.NoError(t, err)
+	require.True(t, status.Pending)
+	require.False(t, status.Checkout)
+	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
+	require.NoError(t, f.event(t, "evt_recovered", "invoice.paid", "cus_1", false))
+	require.Equal(t, entities.SubscriptionName5KMonthly, f.user(t).SubscriptionName)
+	require.Len(t, f.keys, 1)
+}
+
+func TestStripeReplaceStaleCheckout(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprint("expired=", expired), func(t *testing.T) {
+			f, attempt := lostStripeCheckout(t, true)
+			if expired {
+				f.checkouts, f.session = 1, "expired"
+				f.checkoutPages = []string{fmt.Sprintf(listedCheckout, attempt)}
+			}
+			f.failCheckout = false
+			f.checkout5KMonthly(t)
+			require.Len(t, f.keys, 2)
+			require.NotEqual(t, f.keys[0], f.keys[1])
+			require.NotEqual(t, attempt, f.checkoutReference)
+			require.Equal(t, 1, f.customers)
+		})
+	}
+}
+
+func TestStripeIncompleteCheckoutLookupKeepsReservation(t *testing.T) {
+	f, attempt := lostStripeCheckout(t, true)
+	matching := fmt.Sprintf(listedCheckout, attempt)
+	for _, pages := range [][]string{
+		{`{"id":"cs_other","customer":"cus_1","client_reference_id":"other"}`, "error"},
+		{`{"id":"cs_legacy","customer":"cus_1","mode":"subscription","status":"complete","metadata":{"user_id":"owner"}}`},
+		{strings.Replace(matching, "cus_1", "cus_other", 1)},
+		{strings.Replace(matching, "owner", "other", 1)},
+		{matching + "," + strings.Replace(matching, "cs_1", "cs_2", 1)},
+	} {
+		f.checkoutPages = pages
+		_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
+		require.Error(t, err)
+		var state entities.StripeBilling
+		require.NoError(t, f.db.First(&state).Error)
+		require.Equal(t, attempt, state.AttemptID)
+		require.Empty(t, state.SessionID)
+		require.Len(t, f.keys, 1)
+	}
+}
+
+func TestStripeStatusOnlyReleasesStaleMissingCheckout(t *testing.T) {
+	f, attempt := lostStripeCheckout(t, false)
+	_, err := f.Status(t.Context(), "owner")
+	require.NoError(t, err)
+	var state entities.StripeBilling
+	require.NoError(t, f.db.First(&state).Error)
+	require.Equal(t, attempt, state.AttemptID)
+	require.NoError(t, f.db.Model(&state).Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
+	status, err := f.Status(t.Context(), "owner")
+	require.NoError(t, err)
+	require.True(t, status.Checkout)
+	require.NoError(t, f.db.First(&state).Error)
+	require.Empty(t, state.AttemptID)
+	require.Equal(t, "cus_1", state.CustomerID)
+	require.Len(t, f.keys, 1, "a status read must never create checkout")
+}
+
 func TestStripeCheckout(t *testing.T) {
 	f := newStripeFixture(t)
 	ctx := t.Context()
@@ -183,6 +295,7 @@ func TestStripeCheckout(t *testing.T) {
 		require.Equal(t, i, f.expirations)
 	}
 	require.Equal(t, 1, f.customers)
+	require.Zero(t, f.checkoutLookups, "successful checkouts must not list sessions")
 	require.NotEqual(t, f.keys[0], f.keys[1])
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 }

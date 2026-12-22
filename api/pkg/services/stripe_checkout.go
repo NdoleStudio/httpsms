@@ -30,6 +30,10 @@ type checkoutStep struct {
 	afterCommit error
 }
 
+const stripeCheckoutReplayWindow = 24 * time.Hour
+
+var errStripeCheckoutAbsent = errors.New("no Stripe session found for expired checkout attempt")
+
 func (s *stripeCheckout) advanceCheckout(ctx context.Context, user *entities.User, b *entities.StripeBilling, plan entities.SubscriptionName, reserved string) (checkoutStep, error) {
 	if !stripeCheckoutEligible(user) {
 		return checkoutStep{}, ErrStripeUnavailable
@@ -44,11 +48,13 @@ func (s *stripeCheckout) advanceCheckout(ctx context.Context, user *entities.Use
 		return checkoutStep{nextAttempt: b.AttemptID}, s.createCustomer(ctx, user, b)
 	}
 	session, err := s.checkoutSession(ctx, user, b)
-	if errors.Is(err, ErrStripeConfiguration) {
+	switch {
+	case errors.Is(err, ErrStripeConfiguration):
 		b.ReleaseAttempt()
 		return checkoutStep{afterCommit: ErrStripeConfiguration}, nil
-	}
-	if err != nil {
+	case errors.Is(err, errStripeCheckoutAbsent):
+		return reserveCheckout(b, plan), nil
+	case err != nil:
 		return checkoutStep{}, stacktrace.Propagatef(err, "cannot check existing checkout")
 	}
 	return s.resumeCheckout(ctx, b, plan, session)
@@ -136,15 +142,11 @@ func (s *stripeCheckout) deleteCustomer(ctx context.Context, customerID string) 
 }
 
 func (s *stripeCheckout) createCheckoutSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
-	// Stripe can prune idempotency keys after 24 hours. Never blindly
-	// recreate a session whose original outcome can no longer be replayed.
-	if time.Since(b.AttemptAt) >= 24*time.Hour {
-		return stacktrace.NewErrorf("unconfirmed checkout needs Stripe reconciliation")
-	}
 	metadata := map[string]string{"user_id": user.ID.String()}
 	params := &stripe.CheckoutSessionCreateParams{
 		Mode:                stripe.String("subscription"),
 		Customer:            stripe.String(b.CustomerID),
+		ClientReferenceID:   stripe.String(b.AttemptID),
 		Metadata:            metadata,
 		SubscriptionData:    &stripe.CheckoutSessionCreateSubscriptionDataParams{Metadata: metadata},
 		ManagedPayments:     &stripe.CheckoutSessionCreateManagedPaymentsParams{Enabled: stripe.Bool(true)},
@@ -176,9 +178,80 @@ func stripeCheckoutRejected(err error) bool {
 }
 
 func (s *stripeCheckout) checkoutSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) (*stripe.CheckoutSession, error) {
+	// Replaying a pruned idempotency key could create a second subscription.
+	var createErr error
+	if b.SessionID == "" && time.Since(b.AttemptAt) < stripeCheckoutReplayWindow {
+		createErr = s.createCheckoutSession(ctx, user, b)
+		if errors.Is(createErr, ErrStripeConfiguration) {
+			return nil, createErr
+		}
+	}
+	// Stripe can cache a 500 even when the session was created.
+	session, err := s.existingSession(ctx, user, b)
+	if createErr != nil && (errors.Is(err, ErrStripePending) || errors.Is(err, errStripeCheckoutAbsent)) {
+		return nil, stacktrace.Propagatef(createErr, "cannot initialize checkout session")
+	}
+	return session, err
+}
+
+func (s *stripeCheckout) recoverSession(ctx context.Context, b *entities.StripeBilling) error {
+	if b.CustomerID == "" || b.AttemptID == "" {
+		return ErrStripePending
+	}
+	id, err := s.findSessionID(ctx, b)
+	if err != nil {
+		return stacktrace.Propagatef(err, "cannot recover Stripe checkout")
+	}
+	if id == "" {
+		if time.Since(b.AttemptAt) >= stripeCheckoutReplayWindow {
+			return errStripeCheckoutAbsent
+		}
+		return ErrStripePending
+	}
+	b.SessionID = id
+	return nil
+}
+
+func (s *stripeCheckout) findSessionID(ctx context.Context, b *entities.StripeBilling) (string, error) {
+	params := &stripe.CheckoutSessionListParams{Customer: stripe.String(b.CustomerID)}
+	params.Limit = stripe.Int64(100)
+	var match string
+	for session, err := range s.client.V1CheckoutSessions.List(ctx, params).All(ctx) {
+		if err != nil {
+			return "", stripeFailure(err, "list Stripe checkout sessions")
+		}
+		if !s.validSessionCandidate(session, b) {
+			return "", stacktrace.NewErrorf("cannot verify Stripe checkout session list")
+		}
+		if session.ClientReferenceID != b.AttemptID {
+			continue
+		}
+		if match != "" || !stripeSessionOwner(session, b.UserID) {
+			return "", stacktrace.NewErrorf("cannot uniquely identify Stripe checkout attempt")
+		}
+		match = session.ID
+	}
+	return match, nil
+}
+
+func (s *stripeCheckout) validSessionCandidate(session *stripe.CheckoutSession, b *entities.StripeBilling) bool {
+	if session == nil || session.ID == "" || session.Livemode != s.live || session.Customer == nil || session.Customer.ID != b.CustomerID {
+		return false
+	}
+	// Pre-rollout sessions have no attempt reference. Never treat a possible
+	// open or paid checkout from that period as proof that no session exists.
+	return session.ClientReferenceID != "" || session.Status == "expired" ||
+		(session.Created > 0 && session.Created < b.AttemptAt.Unix())
+}
+
+func stripeSessionOwner(session *stripe.CheckoutSession, id entities.UserID) bool {
+	return session.Mode == "subscription" && session.Metadata["user_id"] == id.String()
+}
+
+func (s *stripeCheckout) existingSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) (*stripe.CheckoutSession, error) {
 	if b.SessionID == "" {
-		if err := s.createCheckoutSession(ctx, user, b); err != nil {
-			return nil, stacktrace.Propagatef(err, "cannot initialize checkout session")
+		if err := s.recoverSession(ctx, b); err != nil {
+			return nil, err
 		}
 	}
 	// A replayed create response may still say open after the buyer paid.
@@ -195,8 +268,26 @@ func (s *stripeCheckout) checkoutSession(ctx context.Context, user *entities.Use
 }
 
 func (s *stripeCheckout) ownsSession(session *stripe.CheckoutSession, id entities.UserID, b *entities.StripeBilling) bool {
-	return session != nil && session.ID == b.SessionID && session.Livemode == s.live && session.Mode == "subscription" &&
-		session.Customer != nil && session.Customer.ID == b.CustomerID && session.Metadata["user_id"] == id.String()
+	return session != nil && session.ID == b.SessionID && session.Livemode == s.live && stripeSessionOwner(session, id) &&
+		(session.ClientReferenceID == "" || session.ClientReferenceID == b.AttemptID) &&
+		session.Customer != nil && session.Customer.ID == b.CustomerID
+}
+
+func (s *stripeCheckout) refreshSession(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
+	session, err := s.existingSession(ctx, user, b)
+	switch {
+	case errors.Is(err, ErrStripePending):
+		return nil // Keep the original key available for a retry.
+	case errors.Is(err, errStripeCheckoutAbsent):
+		b.ReleaseAttempt()
+	case err != nil:
+		return stacktrace.Propagatef(err, "cannot check Stripe reservation")
+	case session.Status == "expired":
+		b.ReleaseAttempt()
+	case session.Status == "complete":
+		b.Pending = true
+	}
+	return nil
 }
 
 func (s *stripeCheckout) expire(ctx context.Context, b *entities.StripeBilling) error {
@@ -271,7 +362,10 @@ func (s *stripeCheckout) verifyCheckoutPrice(lines *stripe.LineItemList, price s
 }
 
 func (s *stripeCheckout) closeCheckoutBeforeDeletion(ctx context.Context, user *entities.User, b *entities.StripeBilling) error {
-	session, err := s.checkoutSession(ctx, user, b)
+	session, err := s.existingSession(ctx, user, b)
+	if errors.Is(err, errStripeCheckoutAbsent) {
+		return nil
+	}
 	if err != nil {
 		s.logger.Warn(stacktrace.Propagatef(err, "cannot verify Stripe checkout before deletion"))
 		return ErrStripePending

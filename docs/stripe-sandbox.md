@@ -84,7 +84,9 @@ stripe events resend "evt_<event-id>"
 
 For the registered ngrok destination instead, use Workbench **Resend** or `stripe events resend "evt_<event-id>" --webhook-endpoint="we_<destination-id>"`. Expect HTTP 204. Repeat an `invoice.paid` event, then resend an older paid event after cancellation or replacement. Verify no duplicate allowance, date changes, usage reset or revival of an old plan.
 
-For HTTP 400 check the signing secret, body, version and sandbox mode. For a processing failure, check price mapping, customer association and Stripe availability, fix the cause and resend. Never grant access from a redirect or edit entitlements to unblock a test. If a Checkout creation response was lost, retry the same choice; after 24 hours an unresolved attempt requires manual reconciliation against sandbox sessions and subscriptions before proceeding.
+For HTTP 400 check the signing secret, body, version and sandbox mode. For a processing failure, check price mapping, customer association and Stripe availability, fix the cause and resend. Never grant access from a redirect or edit entitlements to unblock a test.
+
+If a Checkout response was lost, retry the same choice. The API uses the original idempotency key for up to 24 hours. On an ambiguous error or after that window, it looks up the customer's sessions by `client_reference_id`. An open session can be resumed; completed sessions still require a signed webhook. An expired session, or a successful lookup confirming no session after 24 hours, allows a fresh attempt. Failed or ambiguous lookups keep the reservation. Check Stripe before manually resolving conflicting or untagged legacy sessions.
 
 Record passed, failed and unavailable cases separately. Mock tests are not proof of a real payment. Finish outstanding payments and cancellations, remove any temporary destination and tunnel, stop the listener, then set `STRIPE_MODE=disabled` and restart the API. Stripe is off by default. For compatibility, `STRIPE_SANDBOX=true` selects sandbox only when `STRIPE_MODE` is absent.
 

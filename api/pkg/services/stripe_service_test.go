@@ -104,7 +104,12 @@ func TestStripeAmbiguousDeletionConflict(t *testing.T) {
 	_, err := f.Checkout(t.Context(), "owner", "5k-monthly")
 	require.Error(t, err)
 	require.NoError(t, f.db.Model(&entities.StripeBilling{}).Where("user_id = ?", "owner").Update("attempt_at", time.Now().Add(-25*time.Hour)).Error)
+	f.checkoutPages = []string{"error"}
 	require.Equal(t, ErrStripePending, stacktrace.RootCause(f.deleteUser(t.Context(), "owner")))
+	require.False(t, f.customerDeleted)
+	f.checkoutPages = nil
+	require.NoError(t, f.deleteUser(t.Context(), "owner"))
+	require.True(t, f.customerDeleted)
 }
 
 func TestStripeTransactionRetriesSerializationFailure(t *testing.T) {

@@ -50,6 +50,9 @@ type stripeFixture struct {
 	discountedSubtotal                                                  int
 	anchor                                                              int64
 	checkoutLines                                                       string
+	checkoutReference                                                   string
+	checkoutPages                                                       []string
+	checkoutLookups                                                     int
 	paidHistory                                                         []string
 	paidInvoices                                                        []string
 	paidStart, paidEnd                                                  int64
@@ -108,6 +111,8 @@ func (f *stripeFixture) handler(t *testing.T) http.HandlerFunc {
 			f.handleCustomerDeletion(t, w, r)
 		case "POST /v1/checkout/sessions":
 			f.createSession(t, w, r)
+		case "GET /v1/checkout/sessions":
+			f.listSessions(t, w, r)
 		case fmt.Sprintf("GET /v1/checkout/sessions/cs_%d", f.checkouts):
 			f.getSession(t, w, r)
 		case fmt.Sprintf("POST /v1/checkout/sessions/cs_%d/expire", f.checkouts):
@@ -159,6 +164,7 @@ func (f *stripeFixture) createSession(t *testing.T, w http.ResponseWriter, r *ht
 	key := r.Header.Get("Idempotency-Key")
 	assert.NotEmpty(t, key)
 	f.keys = append(f.keys, key)
+	f.checkoutReference = r.Form.Get("client_reference_id")
 	assert.Equal(t, "cus_1", r.Form.Get("customer"))
 	assert.Equal(t, "subscription", r.Form.Get("mode"))
 	assert.Equal(t, "true", r.Form.Get("managed_payments[enabled]"))
@@ -171,7 +177,7 @@ func (f *stripeFixture) createSession(t *testing.T, w http.ResponseWriter, r *ht
 	assert.Equal(t, f.webURL+"/billing?stripe=cancel", r.Form.Get("cancel_url"))
 
 	if f.failCheckout {
-		http.Error(w, `{"error":{"message":"lost response"}}`, http.StatusServiceUnavailable)
+		http.Error(w, `{"error":{"message":"lost response"}}`, http.StatusInternalServerError)
 		return
 	}
 	if f.rejectedParam != "" {
@@ -186,6 +192,25 @@ func (f *stripeFixture) createSession(t *testing.T, w http.ResponseWriter, r *ht
 		f.session = "open"
 	}
 	f.writeSession(w)
+}
+
+func (f *stripeFixture) listSessions(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	f.checkoutLookups++
+	assert.Equal(t, "cus_1", r.Form.Get("customer"))
+	page := 0
+	if cursor := r.Form.Get("starting_after"); cursor != "" {
+		assert.Equal(t, "cs_other", cursor)
+		page = 1
+	}
+	if len(f.checkoutPages) == 0 {
+		_, _ = fmt.Fprint(w, `{"object":"list","data":[],"has_more":false}`)
+		return
+	}
+	if page >= len(f.checkoutPages) || f.checkoutPages[page] == "error" {
+		http.Error(w, `{"error":{"message":"lookup failed"}}`, http.StatusServiceUnavailable)
+		return
+	}
+	_, _ = fmt.Fprintf(w, `{"object":"list","data":[%s],"has_more":%t}`, f.checkoutPages[page], page+1 < len(f.checkoutPages))
 }
 
 func (f *stripeFixture) getSession(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -207,7 +232,7 @@ func (f *stripeFixture) writeSession(w http.ResponseWriter) {
 	if f.session == "complete" {
 		sub = `"sub_1"`
 	}
-	_, _ = fmt.Fprintf(w, `{"id":"cs_%d","livemode":%t,"mode":"subscription","customer":"cus_1","status":%q,"payment_status":%q,"subscription":%s,"metadata":{"user_id":"owner"},"url":"https://checkout.stripe.com/%d","line_items":%s}`, f.checkouts, f.live, f.session, f.payment, sub, f.checkouts, f.checkoutLines)
+	_, _ = fmt.Fprintf(w, `{"id":"cs_%d","livemode":%t,"client_reference_id":%q,"mode":"subscription","customer":"cus_1","status":%q,"payment_status":%q,"subscription":%s,"metadata":{"user_id":"owner"},"url":"https://checkout.stripe.com/%d","line_items":%s}`, f.checkouts, f.live, f.checkoutReference, f.session, f.payment, sub, f.checkouts, f.checkoutLines)
 }
 
 func (f *stripeFixture) createPortalSession(t *testing.T, w http.ResponseWriter, r *http.Request) {

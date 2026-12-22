@@ -232,7 +232,7 @@ func (s *StripeService) refreshReservation(ctx context.Context, user *entities.U
 		b.ReleaseAttempt()
 		return nil
 	}
-	if s.checkout == nil || b.SessionID == "" {
+	if s.checkout == nil || b.AttemptID == "" {
 		return nil
 	}
 	if b.SubscriptionID != "" {
@@ -241,17 +241,7 @@ func (s *StripeService) refreshReservation(ctx context.Context, user *entities.U
 	if b.Pending {
 		return nil
 	}
-	session, err := s.checkout.checkoutSession(ctx, user, b)
-	if err != nil {
-		return stacktrace.Propagatef(err, "cannot check Stripe reservation")
-	}
-	switch session.Status {
-	case "expired":
-		b.ReleaseAttempt()
-	case "complete":
-		b.Pending = true
-	}
-	return nil
+	return s.checkout.refreshSession(ctx, user, b)
 }
 
 func unboundStripeAttempt(b *entities.StripeBilling) bool {
