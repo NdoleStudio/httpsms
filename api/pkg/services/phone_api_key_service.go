@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/lib/pq"
@@ -157,6 +158,22 @@ func (service *PhoneAPIKeyService) DeleteAllForUser(ctx context.Context, userID 
 
 	ctxLogger.Info(fmt.Sprintf("deleted all [%T] for user ID [%s]", &entities.PhoneAPIKey{}, userID))
 	return nil
+}
+
+// CanRegisterPhone checks that a phone number is not already bound to a different phone API key.
+func (service *PhoneAPIKeyService) CanRegisterPhone(ctx context.Context, authUser entities.AuthContext, phoneNumber string) (bool, error) {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	if authUser.PhoneAPIKeyID == nil || slices.Contains(authUser.PhoneNumbers, phoneNumber) {
+		return true, nil
+	}
+
+	bound, err := service.repository.IsPhoneBoundToOtherKey(ctx, authUser.ID, *authUser.PhoneAPIKeyID, phoneNumber)
+	if err != nil {
+		return false, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot check if phone API key [%s] can register phone number [%s]", authUser.PhoneAPIKeyID, phoneNumber))
+	}
+	return !bound, nil
 }
 
 // AddPhone adds a phone to the phone API key

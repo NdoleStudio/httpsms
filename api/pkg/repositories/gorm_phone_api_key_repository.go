@@ -13,6 +13,7 @@ import (
 	"github.com/NdoleStudio/stacktrace"
 	"github.com/dgraph-io/ristretto/v2"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"gorm.io/gorm"
 )
 
@@ -75,6 +76,25 @@ func (repository *gormPhoneAPIKeyRepository) CountByUser(ctx context.Context, us
 	}
 
 	return int(count), nil
+}
+
+// IsPhoneBoundToOtherKey checks if a phone number is bound to an entities.PhoneAPIKey of the user other than phoneAPIKeyID
+func (repository *gormPhoneAPIKeyRepository) IsPhoneBoundToOtherKey(ctx context.Context, userID entities.UserID, phoneAPIKeyID uuid.UUID, phoneNumber string) (bool, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	var count int64
+	err := repository.db.WithContext(ctx).
+		Model(&entities.PhoneAPIKey{}).
+		Where("user_id = ?", userID).
+		Where("id <> ?", phoneAPIKeyID).
+		Where("phone_numbers @> ?", pq.StringArray{phoneNumber}).
+		Count(&count).Error
+	if err != nil {
+		return false, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot check if phone number [%s] is bound to a key other than [%s] for user [%s]", phoneNumber, phoneAPIKeyID, userID))
+	}
+
+	return count > 0, nil
 }
 
 // Load an entities.PhoneAPIKey based on the entities.UserID
@@ -226,6 +246,7 @@ WHERE id = ?;
 		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot remove phone with ID [%s] from phone API key with ID [%s]", phone.ID, phoneAPIKey.ID))
 	}
 
+	repository.cache.Clear()
 	return nil
 }
 

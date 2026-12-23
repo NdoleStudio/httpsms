@@ -31,6 +31,9 @@ type PhoneAPIKeyRepository interface {
 	// RemovePhone removes an entities.Phone to an entities.PhoneAPIKey
 	RemovePhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) error
 
+	// IsPhoneBoundToOtherKey checks if a phone number is bound to an entities.PhoneAPIKey of the user other than phoneAPIKeyID
+	IsPhoneBoundToOtherKey(ctx context.Context, userID entities.UserID, phoneAPIKeyID uuid.UUID, phoneNumber string) (bool, error)
+
 	// CountByUser returns the number of phone API keys owned by a user
 	CountByUser(ctx context.Context, userID entities.UserID) (int, error)
 

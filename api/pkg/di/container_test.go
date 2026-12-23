@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/httpclient"
 	"github.com/NdoleStudio/httpsms/pkg/middlewares"
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
@@ -224,13 +226,76 @@ func TestRateLimitRedisClientBoundsStalledConnections(t *testing.T) {
 	require.Less(t, time.Since(start), 1500*time.Millisecond)
 }
 
-func TestNotificationHTTPClientUsesOTelRoundTripperWithoutRetries(t *testing.T) {
+func TestUserURLClientsOnlyReachPrivateNetworksWhenAllowed(t *testing.T) {
 	t.Setenv("ENV", "local")
-	client := NewLiteContainer().NotificationHTTPClient()
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	defer server.Close()
 
-	assert.Zero(t, client.Timeout)
-	assert.Equal(t, "*otelroundtripper.otelRoundTripper", reflect.TypeOf(client.Transport).String())
-	assert.Nil(t, client.CheckRedirect)
+	for _, test := range []struct {
+		setting  string
+		requests int
+	}{
+		{setting: "", requests: 0},
+		{setting: "true", requests: 2},
+	} {
+		t.Run("setting="+test.setting, func(t *testing.T) {
+			t.Setenv("OUTBOUND_HTTP_ALLOW_PRIVATE_NETWORKS", test.setting)
+			requests = 0
+			container := NewLiteContainer()
+
+			for _, client := range []*http.Client{
+				container.SSRFSafeHTTPClient("test"),
+				container.SSRFSafeRetryHTTPClient("test_retry"),
+			} {
+				ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+				defer cancel()
+				request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+				require.NoError(t, err)
+				response, err := client.Do(request)
+				if err == nil {
+					require.NoError(t, response.Body.Close())
+				}
+			}
+
+			assert.Equal(t, test.requests, requests)
+		})
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+func TestSSRFSafeHTTPClientChecksRedirectDestination(t *testing.T) {
+	t.Setenv("ENV", "local")
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	defer server.Close()
+
+	client := NewLiteContainer().SSRFSafeHTTPClient("test")
+	transport := client.Transport
+	client.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host == "public.example.com" {
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": {server.URL}},
+				Body:       http.NoBody,
+				Request:    request,
+			}, nil
+		}
+		return transport.RoundTrip(request)
+	})
+
+	response, err := client.Post("https://public.example.com", "application/json", strings.NewReader("{}"))
+	if err == nil {
+		_ = response.Body.Close()
+	}
+
+	require.ErrorIs(t, err, httpclient.ErrNonPublicAddress)
+	assert.Zero(t, requests)
 }
 
 func TestPhoneNotificationClientsMapsConfiguredTransports(t *testing.T) {
