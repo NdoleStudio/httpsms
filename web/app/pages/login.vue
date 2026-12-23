@@ -66,7 +66,10 @@ const { details, error, pending, decide } = useOAuthConsent(isConsent)
         <div class="text-center mt-4">
           <template v-if="details">
             <p class="text-body-medium text-medium-emphasis mb-2 text-break">
-              Return to <bdi dir="ltr">{{ details.redirect_uri }}</bdi>
+              Return to
+              <bdi dir="ltr">
+                <code>{{ details.redirect_uri }}</code>
+              </bdi>
             </p>
             <VBtn
               color="error"

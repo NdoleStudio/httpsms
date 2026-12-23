@@ -50,9 +50,9 @@ const { account, details, selected, pending, error, decide } = useOAuthConsent()
           <p class="text-body-medium text-medium-emphasis mt-4">
             Only allow access if you recognize this app and its return address:
           </p>
-          <bdi class="d-block text-body-medium mt-1" dir="ltr">{{
-            details.redirect_uri
-          }}</bdi>
+          <bdi class="d-block text-body-medium mt-1" dir="ltr">
+            <code>{{ details.redirect_uri }}</code>
+          </bdi>
         </template>
         <VProgressLinear
           v-else-if="!error"
