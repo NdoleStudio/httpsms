@@ -28,8 +28,7 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("REDIS_URL", "redis://localhost:6379")
 	t.Setenv("REDIS_CLUSTER", "false")
 	t.Setenv("FIREBASE_PROJECT_ID", "httpsms")
-	t.Setenv("FIREBASE_API_KEY", "test-firebase-api-key")
-	t.Setenv("FIREBASE_AUTH_DOMAIN", "httpsms.firebaseapp.com")
+	t.Setenv("HTTPSMS_WEB_URL", "https://HTTPsms.com:443/")
 	t.Setenv("MCP_SIGNING_PRIVATE_KEY", privateKeyPEM)
 	t.Setenv("MCP_SIGNING_PRIVATE_KEY_FILE", "")
 	t.Setenv("MCP_SIGNING_KEY_ID", "test-key-1")
@@ -46,6 +45,7 @@ func TestLoadSucceedsWithAValidEnvironment(t *testing.T) {
 	assert.Equal(t, "8080", cfg.Port)
 	assert.Equal(t, "https://mcp.httpsms.com", cfg.BaseURL.String())
 	assert.Equal(t, "https://api.httpsms.com", cfg.APIURL.String())
+	assert.Equal(t, "https://httpsms.com", cfg.WebOrigin)
 	assert.Equal(t, "redis://localhost:6379", cfg.RedisURL)
 	assert.Equal(t, "httpsms", cfg.FirebaseProjectID)
 	assert.Equal(t, "test-key-1", cfg.SigningKeyID)
@@ -146,22 +146,14 @@ func TestLoadRejectsMissingFirebaseProjectID(t *testing.T) {
 	require.ErrorContains(t, err, "FIREBASE_PROJECT_ID")
 }
 
-func TestLoadRejectsMissingFirebaseAPIKey(t *testing.T) {
-	setValidEnv(t)
-	t.Setenv("FIREBASE_API_KEY", "")
-
-	_, err := config.Load()
-
-	require.ErrorContains(t, err, "FIREBASE_API_KEY")
-}
-
-func TestLoadRejectsMissingFirebaseAuthDomain(t *testing.T) {
-	setValidEnv(t)
-	t.Setenv("FIREBASE_AUTH_DOMAIN", "")
-
-	_, err := config.Load()
-
-	require.ErrorContains(t, err, "FIREBASE_AUTH_DOMAIN")
+func TestLoadRequiresWebOriginInProduction(t *testing.T) {
+	for _, origin := range []string{"", "http://example.com", "https://user@example.com", "https://example.com/path", "https://example.com?x=1", "https://example.com#fragment"} {
+		setValidEnv(t)
+		t.Setenv("ENV", "production")
+		t.Setenv("HTTPSMS_WEB_URL", origin)
+		_, err := config.Load()
+		require.ErrorContains(t, err, "HTTPSMS_WEB_URL")
+	}
 }
 
 func TestLoadRejectsMissingSigningKeyID(t *testing.T) {

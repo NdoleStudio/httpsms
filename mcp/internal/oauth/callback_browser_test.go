@@ -33,25 +33,40 @@ func TestBrowserFollowsCrossOriginConsentCallback(t *testing.T) {
 	redirect := client.URL + "/callback"
 	registerTestClient(t, store, testClientID, []string{redirect})
 	s := newTestOAuthServer(t, store, approvingVerifier())
-	page := httptest.NewRecorder()
-	s.HandleAuthorize(page, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(url.Values{"redirect_uri": {redirect}}), nil))
-	require.Equal(t, http.StatusOK, page.Code)
-	tx := extractTransactionID(t, page.Body.String())
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /oauth/authorize", s.HandleAuthorize)
+	mux.HandleFunc("POST /oauth/consent", s.HandleConsent)
 	mux.HandleFunc("POST /oauth/firebase/complete", s.HandleFirebaseComplete)
-	mux.HandleFunc("GET /consent", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Security-Policy", s.consentPageCSP("browser-test"))
-		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(w, `<form method="post" action="/oauth/firebase/complete"><input name="transaction_id" value="%s"><input name="browser_completion" value="1"><input name="denied" value="1"></form><script nonce="browser-test">document.forms[0].submit()</script>`, tx)
-	})
 	issuer := httptest.NewServer(mux)
 	defer issuer.Close()
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/consent" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-browser-test'; connect-src "+issuer.URL+"; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<script type="module" nonce="browser-test">
+			const body = new URLSearchParams({transaction_id: location.hash.slice(1)})
+			const post = async path => (await fetch("%s/oauth/" + path, {method:"POST", body, credentials:"omit", redirect:"error"})).json()
+			const details = await post("consent")
+			if (details.client_name === "Test Client") {
+				body.set("denied","1")
+				body.set("browser_completion","1")
+				location.replace((await post("firebase/complete")).redirect_uri)
+			}
+		</script>`, issuer.URL)
+	}))
+	defer web.Close()
+	s.config.WebOrigin = web.URL
+	start := issuer.URL + "/oauth/authorize?" + validAuthorizeQuery(url.Values{"redirect_uri": {redirect}})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	// Opt-in local test: the developer selects the browser binary, no shell
 	// is involved, and all arguments originate from this test (not HTTP input).
-	cmd := exec.CommandContext(ctx, browser, "--headless", "--no-first-run", "--disable-background-networking", "--disable-extensions", "--user-data-dir="+t.TempDir(), "--dump-dom", issuer.URL+"/consent") // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command, go_subproc_rule-subproc
-	require.NoError(t, cmd.Run())
+	cmd := exec.CommandContext(ctx, browser, "--headless", "--no-first-run", "--disable-background-networking", "--disable-extensions", "--user-data-dir="+t.TempDir(), start) // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command, go_subproc_rule-subproc
+	require.NoError(t, cmd.Start())
+	defer func() { cancel(); _ = cmd.Wait() }()
 	select {
 	case query := <-callback:
 		require.Equal(t, "access_denied", query.Get("error"))

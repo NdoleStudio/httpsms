@@ -79,6 +79,7 @@ type AuthorizationTransaction struct {
 	// in the stored JSON value.
 	ID                  string    `json:"-"`
 	ClientID            string    `json:"client_id"`
+	ClientName          string    `json:"client_name"`
 	RedirectURI         string    `json:"redirect_uri"`
 	Scopes              []string  `json:"scopes"`
 	State               string    `json:"state"`

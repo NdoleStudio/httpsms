@@ -20,7 +20,7 @@ import (
 
 	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
-	"github.com/rs/zerolog/log"
+	"github.com/rs/zerolog"
 
 	"github.com/NdoleStudio/httpsms/mcp/internal/auth"
 	"github.com/NdoleStudio/httpsms/mcp/internal/config"
@@ -48,7 +48,6 @@ func main() {
 	defer stop()
 
 	if err := run(ctx, Version); err != nil {
-		log.Error().Err(err).Msg("httpSMS MCP server exited with an error")
 		stop()
 		os.Exit(1)
 	}
@@ -62,7 +61,20 @@ func main() {
 // use, an invalid PORT value, a missing bind permission), which must be a
 // non-zero process exit rather than a log line followed by a "clean"
 // shutdown -- is reachable from a test.
-func run(ctx context.Context, version string) error {
+func run(ctx context.Context, version string) (runErr error) {
+	// Only local configuration and logger initialization failures need the fallback.
+	logger := zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr}).With().Timestamp().Caller().Logger()
+	var shutdownTelemetry func(context.Context) error
+	defer func() {
+		if runErr != nil {
+			logger.Error().Err(runErr).Msg("httpSMS MCP server exited with an error")
+		}
+		if shutdownTelemetry != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			runErr = errors.Join(runErr, shutdownTelemetry(shutdownCtx))
+		}
+	}()
 	if env := os.Getenv("ENV"); (env == "" || env == "local") && os.Getenv("K_SERVICE") == "" {
 		dir, err := os.Getwd()
 		if err != nil {
@@ -76,17 +88,22 @@ func run(ctx context.Context, version string) error {
 			return fmt.Errorf("cannot load local configuration from %s", path)
 		}
 	}
+	configuredLogger, shutdown, err := observability.New(ctx, serviceName, version)
+	if err != nil {
+		return fmt.Errorf("build observability: %w", err)
+	}
+	logger, shutdownTelemetry = configuredLogger, shutdown
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
 
-	handler, shutdown, err := build(ctx, cfg, version)
+	handler, closeDependencies, err := build(logger, cfg, version)
 	if err != nil {
 		return fmt.Errorf("build MCP server: %w", err)
 	}
 
-	return serve(ctx, ":"+cfg.Port, handler, shutdown)
+	return serve(logger.WithContext(ctx), ":"+cfg.Port, handler, closeDependencies)
 }
 
 // serve runs handler on addr until ctx is cancelled or ListenAndServe
@@ -118,7 +135,7 @@ func serve(ctx context.Context, addr string, handler http.Handler, shutdown func
 	var errs []error
 	select {
 	case <-ctx.Done():
-		log.Info().Msg("received shutdown signal")
+		zerolog.Ctx(ctx).Info().Msg("received shutdown signal")
 	case err := <-serveErr:
 		if err != nil {
 			errs = append(errs, fmt.Errorf("serve HTTP on %q: %w", addr, err))
@@ -164,8 +181,7 @@ func newRedisClient(cfg config.Config) (redis.UniversalClient, error) {
 
 // build loads and wires every dependency the httpSMS MCP service needs and
 // returns the assembled HTTP handler, a shutdown function that releases
-// every resource build itself opened (the Redis client and the
-// observability tracer provider), and any assembly error.
+// every resource build itself opened, and any assembly error.
 //
 // build never partially starts serving traffic: it either returns a fully
 // wired handler and a working shutdown func, or a non-nil error and a nil
@@ -173,15 +189,9 @@ func newRedisClient(cfg config.Config) (redis.UniversalClient, error) {
 // build itself returns a non-nil error only if shutdown is non-nil; on
 // error, build closes anything it already opened itself and returns a nil
 // shutdown func.
-func build(ctx context.Context, cfg config.Config, version string) (http.Handler, func(context.Context) error, error) {
-	logger, shutdownObservability, err := observability.New(ctx, serviceName, version)
-	if err != nil {
-		return nil, nil, fmt.Errorf("build observability: %w", err)
-	}
-
+func build(logger zerolog.Logger, cfg config.Config, version string) (http.Handler, func(context.Context) error, error) {
 	redisClient, err := newRedisClient(cfg)
 	if err != nil {
-		_ = shutdownObservability(ctx)
 		return nil, nil, err
 	}
 
@@ -190,19 +200,16 @@ func build(ctx context.Context, cfg config.Config, version string) (http.Handler
 	keys, err := auth.NewKeySet(cfg.SigningPrivateKeyPEM, cfg.SigningKeyID)
 	if err != nil {
 		_ = redisClient.Close()
-		_ = shutdownObservability(ctx)
 		return nil, nil, fmt.Errorf("build signing key set: %w", err)
 	}
 	if err := keys.Configure(issuer, cfg.MCPAudience, cfg.APIAudience); err != nil {
 		_ = redisClient.Close()
-		_ = shutdownObservability(ctx)
 		return nil, nil, fmt.Errorf("configure signing key set: %w", err)
 	}
 
 	firebaseVerifier, err := auth.NewFirebaseVerifier(cfg.FirebaseProjectID, cfg.FirebaseCertsURL.String(), nil, 0, 0)
 	if err != nil {
 		_ = redisClient.Close()
-		_ = shutdownObservability(ctx)
 		return nil, nil, fmt.Errorf("build Firebase verifier: %w", err)
 	}
 
@@ -222,8 +229,7 @@ func build(ctx context.Context, cfg config.Config, version string) (http.Handler
 		CloudRunIngress:      os.Getenv("K_SERVICE") != "",
 		Issuer:               issuer,
 		Resource:             cfg.MCPAudience,
-		FirebaseAPIKey:       cfg.FirebaseAPIKey,
-		FirebaseAuthDomain:   cfg.FirebaseAuthDomain,
+		WebOrigin:            cfg.WebOrigin,
 		AuthorizationCodeTTL: cfg.AuthorizationCodeTTL,
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
@@ -232,7 +238,6 @@ func build(ctx context.Context, cfg config.Config, version string) (http.Handler
 	oauthServer, err := oauth.NewServer(store, resolver, keys, firebaseVerifier, oauthServerConfig)
 	if err != nil {
 		_ = redisClient.Close()
-		_ = shutdownObservability(ctx)
 		return nil, nil, fmt.Errorf("build OAuth server: %w", err)
 	}
 
@@ -262,20 +267,8 @@ func build(ctx context.Context, cfg config.Config, version string) (http.Handler
 	})
 	if err != nil {
 		_ = redisClient.Close()
-		_ = shutdownObservability(ctx)
 		return nil, nil, fmt.Errorf("assemble HTTP server: %w", err)
 	}
 
-	shutdown := func(shutdownCtx context.Context) error {
-		var errs []error
-		if err := redisClient.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close Redis client: %w", err))
-		}
-		if err := shutdownObservability(shutdownCtx); err != nil {
-			errs = append(errs, fmt.Errorf("shut down observability: %w", err))
-		}
-		return errors.Join(errs...)
-	}
-
-	return handler, shutdown, nil
+	return handler, func(context.Context) error { return redisClient.Close() }, nil
 }

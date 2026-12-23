@@ -1,0 +1,116 @@
+import { getAuth } from 'firebase/auth'
+
+interface Consent {
+  client_name: string
+  redirect_uri: string
+  scopes: { value: string; description: string }[]
+}
+
+export function useOAuthConsent(enabled = true) {
+  const account = useAuthStore().authUser
+  const transaction = useRoute().hash.slice(1)
+  const baseUrl = useRuntimeConfig().public.mcpBaseUrl
+  const details = ref<Consent>()
+  const selected = ref<string[]>([])
+  const pending = ref<'allow' | 'deny'>()
+  const error = ref('')
+  const expired =
+    'This request is invalid or has expired. Start again from your MCP client.'
+  const controller = new AbortController()
+  onBeforeUnmount(() => controller.abort())
+
+  async function post<T>(path: string, body: URLSearchParams): Promise<T> {
+    body.set('transaction_id', transaction)
+    const response = await fetch(new URL(`/oauth/${path}`, baseUrl), {
+      method: 'POST',
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      signal: controller.signal,
+      body,
+    })
+    if (!response.ok) {
+      if (response.status === 400) {
+        details.value = undefined
+        error.value = expired
+      } else if (response.status === 401) {
+        error.value = 'Your session has expired. Sign in again to continue.'
+      }
+      throw new Error('Consent request failed')
+    }
+    return response.json()
+  }
+
+  onMounted(async () => {
+    if (!enabled) return
+    if (window.self !== window.top || !/^[\w-]{43}$/.test(transaction)) {
+      error.value = expired
+      return
+    }
+    try {
+      if (
+        location.protocol === 'https:' &&
+        new URL(baseUrl).protocol !== 'https:'
+      ) {
+        error.value =
+          'The MCP server needs an HTTPS address. Contact your administrator.'
+        return
+      }
+      details.value = await post<Consent>('consent', new URLSearchParams())
+      selected.value = details.value.scopes.map((scope) => scope.value)
+    } catch {
+      error.value ||=
+        'Could not load this request. Reload the page to try again.'
+    }
+  })
+
+  async function decide(decision: 'allow' | 'deny') {
+    if (!details.value || pending.value) return
+    pending.value = decision
+    error.value = ''
+    try {
+      const body = new URLSearchParams({ browser_completion: '1' })
+      if (decision === 'deny') {
+        body.set('denied', '1')
+      } else {
+        const user = getAuth().currentUser
+        const token = await user?.getIdToken()
+        if (
+          !user ||
+          !token ||
+          user.uid !== account?.id ||
+          getAuth().currentUser !== user
+        ) {
+          error.value =
+            'Your account changed. Reload the page to review access.'
+          return
+        }
+        body.set('id_token', token)
+        for (const scope of selected.value)
+          body.append('approved_scopes', scope)
+      }
+      const result = await post<{ redirect_uri: string }>(
+        'firebase/complete',
+        body,
+      )
+      const target = new URL(result.redirect_uri)
+      const callback = new URL(details.value.redirect_uri)
+      if (
+        target.origin !== callback.origin ||
+        target.pathname !== callback.pathname ||
+        !['https:', 'http:'].includes(target.protocol)
+      ) {
+        error.value =
+          'The return address changed. Start again from your MCP client.'
+        return
+      }
+      if (!controller.signal.aborted) window.location.replace(target.href)
+    } catch {
+      error.value ||= 'Could not complete this request. Please try again.'
+    } finally {
+      pending.value = undefined
+    }
+  }
+
+  return { account, details, selected, pending, error, decide }
+}

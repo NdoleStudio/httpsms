@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/NdoleStudio/httpsms/mcp/internal/config"
@@ -45,8 +46,7 @@ func setTestEnv(t *testing.T, mr *miniredis.Miniredis) {
 		"REDIS_URL":               "redis://" + mr.Addr(),
 		"REDIS_CLUSTER":           "false",
 		"FIREBASE_PROJECT_ID":     "httpsms-test",
-		"FIREBASE_API_KEY":        "test-firebase-api-key",
-		"FIREBASE_AUTH_DOMAIN":    "httpsms-test.firebaseapp.com",
+		"HTTPSMS_WEB_URL":         "https://httpsms.test",
 		"MCP_SIGNING_PRIVATE_KEY": generateTestSigningKeyPEM(t),
 		"MCP_SIGNING_KEY_ID":      "test-key-1",
 	}
@@ -72,10 +72,7 @@ func TestBuildAssemblesAWorkingHandler(t *testing.T) {
 	cfg, err := config.Load()
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	handler, shutdown, err := build(ctx, cfg, "test")
+	handler, shutdown, err := build(zerolog.Nop(), cfg, "test")
 	require.NoError(t, err)
 	require.NotNil(t, handler)
 	require.NotNil(t, shutdown)
@@ -127,7 +124,7 @@ func TestBuildFailsFastOnInvalidConfiguration(t *testing.T) {
 	cfg, err := config.Load()
 	require.NoError(t, err)
 
-	handler, shutdown, err := build(context.Background(), cfg, "test")
+	handler, shutdown, err := build(zerolog.Nop(), cfg, "test")
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "must-not-log")
 	require.Nil(t, handler)

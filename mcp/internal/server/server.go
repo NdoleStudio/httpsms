@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"os"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -56,6 +55,7 @@ const (
 	mcpPath                          = "/mcp"
 	registerPath                     = "/oauth/register"
 	authorizePath                    = "/oauth/authorize"
+	consentPath                      = "/oauth/consent"
 	firebaseCompletePath             = "/oauth/firebase/complete"
 	tokenPath                        = "/oauth/token"
 	healthzPath                      = "/healthz"
@@ -92,7 +92,7 @@ type Dependencies struct {
 	Keys *auth.KeySet
 
 	// OAuthServer implements the interactive OAuth endpoints: GET
-	// /oauth/authorize, POST /oauth/firebase/complete, and POST
+	// /oauth/authorize, POST /oauth/consent, POST /oauth/firebase/complete, and POST
 	// /oauth/token.
 	OAuthServer *oauth.Server
 
@@ -231,6 +231,7 @@ func New(cfg config.Config, deps Dependencies) (http.Handler, error) {
 	registrationLimiter := oauth.NewRedisRegistrationLimiter(deps.RedisClient, oauth.DefaultRegistrationsPerMinute)
 	mux.Handle(registerPath, withBrowserPOST(oauth.NewRegistrationHandler(deps.OAuthStore, registrationLimiter)))
 	mux.HandleFunc("GET "+authorizePath, deps.OAuthServer.HandleAuthorize)
+	mux.HandleFunc("POST "+consentPath, deps.OAuthServer.HandleConsent)
 	mux.HandleFunc("POST "+firebaseCompletePath, deps.OAuthServer.HandleFirebaseComplete)
 	mux.Handle(tokenPath, withBrowserPOST(http.HandlerFunc(deps.OAuthServer.HandleToken)))
 
@@ -263,7 +264,8 @@ func withBaseMiddleware(logger zerolog.Logger, production bool, next http.Handle
 // never consumes rate-limit budget, and a caller's identity for rate
 // limiting always comes from a token this service has already verified.
 func protectedMCPHandler(deps Dependencies) http.Handler {
-	mcpServer := mcp.NewServer(&mcp.Implementation{Name: implementationName, Version: deps.Version}, &mcp.ServerOptions{})
+	diagnostics := mcpTransportLogger(deps.Logger)
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: implementationName, Version: deps.Version}, &mcp.ServerOptions{Logger: diagnostics})
 	tools.Register(mcpServer, deps.Keys, deps.APIClient, deps.APIDelegationTokenTTL, deps.OAuthStore, deps.ConfirmationTTL)
 
 	limiter := NewToolRateLimiter(deps.RedisClient, deps.RateLimits)
@@ -289,7 +291,7 @@ func protectedMCPHandler(deps Dependencies) http.Handler {
 			JSONResponse:                 true,
 			PropagateRequestCancellation: true,
 			MaxRequestBodyBytes:          maxMCPRequestBodyBytes,
-			Logger:                       mcpTransportLogger(),
+			Logger:                       diagnostics,
 		},
 	)
 
@@ -303,14 +305,32 @@ func protectedMCPHandler(deps Dependencies) http.Handler {
 	return bearer(mcpHandler)
 }
 
-// mcpTransportLogger returns the *slog.Logger passed to the Streamable HTTP
-// handler for its own internal transport diagnostics (connection setup
-// failures, and similar). It is deliberately independent of this service's
-// zerolog request logger and is bounded to level Warn, since the SDK's
-// transport logger is not designed to redact request content the way this
-// service's own request logging middleware is.
-func mcpTransportLogger() *slog.Logger {
-	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelWarn}))
+// SDK messages and attributes can include request data. Forward only severity
+// through the service logger; the request middleware records safe context.
+type sdkDiagnostics struct{ logger zerolog.Logger }
+
+func mcpTransportLogger(logger zerolog.Logger) *slog.Logger {
+	return slog.New(sdkDiagnostics{logger})
+}
+
+func (h sdkDiagnostics) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelWarn
+}
+
+func (h sdkDiagnostics) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h sdkDiagnostics) WithGroup(string) slog.Handler      { return h }
+
+func (h sdkDiagnostics) Handle(ctx context.Context, record slog.Record) error {
+	level := zerolog.WarnLevel
+	if record.Level >= slog.LevelError {
+		level = zerolog.ErrorLevel
+	}
+	event := h.logger.WithLevel(level)
+	if span := trace.SpanContextFromContext(ctx); span.IsValid() {
+		event.Str("trace_id", span.TraceID().String()).Str("span_id", span.SpanID().String())
+	}
+	event.Msg("MCP SDK diagnostic")
+	return nil
 }
 
 // rateLimitMiddleware returns an mcp.Middleware enforcing limiter's

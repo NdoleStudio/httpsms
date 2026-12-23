@@ -344,8 +344,8 @@ jobs:
             --allow-unauthenticated \
             --service-account=http-sms-mcp-runtime@httpsms-86c51.iam.gserviceaccount.com \
             --port=8080 \
-            --update-env-vars="ENV=production,MCP_BASE_URL=https://mcp.httpsms.com,HTTPSMS_API_URL=https://api.httpsms.com,FIREBASE_PROJECT_ID=httpsms-86c51,FIREBASE_AUTH_DOMAIN=auth.httpsms.com" \
-            --update-secrets="MCP_SIGNING_PRIVATE_KEY=mcp-signing-private-key:$KEY_VERSION,MCP_SIGNING_KEY_ID=mcp-signing-key-id:$KID_VERSION,REDIS_URL=mcp-redis-url:latest,FIREBASE_API_KEY=mcp-firebase-api-key:latest,AXIOM_TOKEN=axiom-token:latest" \
+            --update-env-vars="ENV=production,MCP_BASE_URL=https://mcp.httpsms.com,HTTPSMS_API_URL=https://api.httpsms.com,FIREBASE_PROJECT_ID=httpsms-86c51,HTTPSMS_WEB_URL=https://httpsms.com" \
+            --update-secrets="MCP_SIGNING_PRIVATE_KEY=mcp-signing-private-key:$KEY_VERSION,MCP_SIGNING_KEY_ID=mcp-signing-key-id:$KID_VERSION,REDIS_URL=mcp-redis-url:latest,AXIOM_TOKEN=axiom-token:latest" \
             --quiet
 
   build-web:

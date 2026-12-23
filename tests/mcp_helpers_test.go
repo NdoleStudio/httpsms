@@ -132,10 +132,7 @@ var mcpAllScopes = []string{
 	"user-api-key:rotate",
 }
 
-// transactionIDPattern extracts the authorization transaction ID from the
-// rendered consent page. The tests drive the consent form exactly as the
-// browser would: they never reach into the MCP service's Redis state.
-var transactionIDPattern = regexp.MustCompile(`name="transaction_id" value="([^"]+)"`)
+const consentOrigin = "http://localhost:3000"
 
 // secretFieldPattern matches every JSON field an httpSMS or OAuth response
 // carries a live secret in. redactSecrets replaces their values so a failing
@@ -509,7 +506,7 @@ func TestMCPAuthorizationCallback(t *testing.T) {
 }
 
 // startAuthorization performs GET /oauth/authorize and returns the
-// authorization transaction ID embedded in the rendered consent page.
+// authorization transaction ID after checking the web app's consent lookup.
 func startAuthorization(t *testing.T, clientID, redirectURI, state, challenge string, scopes []string) string {
 	t.Helper()
 
@@ -523,12 +520,28 @@ func startAuthorization(t *testing.T, clientID, redirectURI, state, challenge st
 		"resource":              {mcpResource},
 		"scope":                 {strings.Join(scopes, " ")},
 	})
-	require.Equal(t, http.StatusOK, response.StatusCode, "authorize: %s", body)
-
-	match := transactionIDPattern.FindStringSubmatch(body)
-	require.Len(t, match, 2, "no transaction_id in the consent page")
-
-	return match[1]
+	require.Equal(t, http.StatusFound, response.StatusCode, "authorize: %s", body)
+	page, err := response.Location()
+	require.NoError(t, err)
+	require.Equal(t, consentOrigin+"/oauth/consent#"+page.Fragment, page.String())
+	require.Len(t, page.Fragment, 43)
+	form := url.Values{"transaction_id": {page.Fragment}}
+	response, body = doMCPRequest(t, http.MethodPost, mcpBaseURL+"/oauth/consent", "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	require.Equal(t, consentOrigin, response.Header.Get("Access-Control-Allow-Origin"))
+	var details struct {
+		RedirectURI string `json:"redirect_uri"`
+		Scopes      []struct {
+			Value string `json:"value"`
+		} `json:"scopes"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &details))
+	require.Equal(t, redirectURI, details.RedirectURI)
+	require.Len(t, details.Scopes, len(scopes))
+	for i, scope := range scopes {
+		require.Equal(t, scope, details.Scopes[i].Value)
+	}
+	return page.Fragment
 }
 
 // getAuthorizePage performs GET /oauth/authorize with query and returns the
@@ -791,6 +804,9 @@ func doMCPRequest(t *testing.T, method, requestURL, contentType string, body io.
 
 	request, err := http.NewRequestWithContext(t.Context(), method, requestURL, body)
 	require.NoError(t, err)
+	if request.URL.Path == "/oauth/consent" || request.URL.Path == "/oauth/firebase/complete" {
+		request.Header.Set("Origin", consentOrigin)
+	}
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}

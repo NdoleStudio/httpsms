@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   compatibilityDate: '2025-01-01',
@@ -34,6 +36,7 @@ export default defineNuxtConfig({
   // sitemap. The marketing/blog/legal pages remain public and indexable.
   robots: {
     disallow: [
+      '/oauth/consent',
       '/messages',
       '/threads',
       '/settings',
@@ -47,6 +50,7 @@ export default defineNuxtConfig({
 
   sitemap: {
     exclude: [
+      '/oauth/consent',
       '/messages',
       '/threads',
       '/threads/**',
@@ -121,6 +125,7 @@ export default defineNuxtConfig({
         discountPercent: 40,
       },
       apiBaseUrl: process.env.API_BASE_URL || 'http://localhost:8000',
+      mcpBaseUrl: process.env.MCP_BASE_URL || 'http://localhost:8082',
       clientVersion: process.env.GITHUB_RUN_ID || 'dev',
       appUrl: process.env.APP_URL || 'https://httpsms.com',
       appName: process.env.APP_NAME || 'HTTP SMS',
@@ -147,6 +152,24 @@ export default defineNuxtConfig({
   },
 
   nitro: {
+    hooks: {
+      'prerender:generate'(page) {
+        if (page.route !== '/oauth/consent' || !page.contents) return
+        // Keep third-party analytics off the consent document. Only Nuxt's
+        // build-specific inline bootstrap and Firebase popup scripts may run.
+        const html = page.contents
+        const hashes = Array.from(
+          html.matchAll(/<script\b[^>]*>([^<]+)<\/script>/g),
+          ([, source]) =>
+            `'sha256-${createHash('sha256').update(source!).digest('base64')}'`,
+        )
+        const policy = `script-src 'self' https://apis.google.com ${hashes.join(' ')}; object-src 'none'; base-uri 'none'; form-action 'none'`
+        page.contents = html.replace(
+          '<head>',
+          `<head><meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="referrer" content="no-referrer">`,
+        )
+      },
+    },
     prerender: {
       // Both routes write index.html. Generate it from the homepage, not the SPA fallback.
       routes: ['/'],
@@ -156,6 +179,7 @@ export default defineNuxtConfig({
   },
 
   routeRules: {
+    '/oauth/consent': { robots: false },
     '/messages': { robots: false },
     '/threads': { robots: false },
     '/threads/**': { robots: false },
@@ -172,17 +196,6 @@ export default defineNuxtConfig({
       titleTemplate: '%s',
       title: 'Convert your android phone into an SMS gateway - httpSMS',
       htmlAttrs: { lang: 'en' },
-      script: [
-        { src: '/integrations.js', async: true, defer: true },
-        {
-          src: 'https://lmsqueezy.com/affiliate.js',
-          async: true,
-          defer: true,
-        },
-        {
-          src: 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
-        },
-      ],
       meta: [
         { charset: 'utf-8' },
         { name: 'viewport', content: 'width=device-width, initial-scale=1' },

@@ -1,6 +1,6 @@
 // Package observability bootstraps the httpSMS MCP service's structured
 // logging and distributed tracing, following the same conventions as the
-// httpSMS API: JSON logs enriched with service/version fields, W3C trace
+// httpSMS API: local console logs, Axiom in production, W3C trace
 // context propagation, and an OpenTelemetry tracer provider that exports to
 // whichever backend is configured through the environment (or exports
 // nowhere, in local development, when none is configured).
@@ -8,8 +8,11 @@ package observability
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
 
 	axiomzerolog "github.com/axiomhq/axiom-go/adapters/zerolog"
 	"github.com/rs/zerolog"
@@ -19,6 +22,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+
+	"github.com/NdoleStudio/httpsms/mcp/internal/config"
 )
 
 // Environment variables that select an OTLP exporter destination for traces.
@@ -36,7 +41,7 @@ const (
 	defaultAxiomEndpoint  = "us-east-1.aws.edge.axiom.co"
 )
 
-// New configures JSON logging and OpenTelemetry tracing for serviceName at
+// New configures zerolog and OpenTelemetry tracing for serviceName at
 // version. It registers a global W3C (tracecontext + baggage) propagator and
 // a global TracerProvider, then returns a logger, a shutdown function that
 // flushes and stops the tracer provider, and any setup error.
@@ -51,10 +56,6 @@ func New(ctx context.Context, serviceName string, version string) (zerolog.Logge
 	if err != nil {
 		return zerolog.Nop(), noopShutdown, err
 	}
-	if hasPartialAxiomConfig() {
-		logger.Warn().Msg("Axiom telemetry disabled because AXIOM_TOKEN and AXIOM_DATASET_EVENTS are not both configured")
-	}
-
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
@@ -104,6 +105,9 @@ func traceExporterOptions() ([]otlptracehttp.Option, bool) {
 	if os.Getenv(otlpEndpointEnv) != "" || os.Getenv(otlpTracesEndpointEnv) != "" {
 		return nil, true
 	}
+	if !useAxiom() {
+		return nil, false
+	}
 
 	token := os.Getenv(axiomTokenEnv)
 	dataset := os.Getenv(axiomEventsDatasetEnv)
@@ -125,42 +129,59 @@ func traceExporterOptions() ([]otlptracehttp.Option, bool) {
 	}, true
 }
 
-func hasPartialAxiomConfig() bool {
-	tokenConfigured := os.Getenv(axiomTokenEnv) != ""
-	datasetConfigured := os.Getenv(axiomEventsDatasetEnv) != ""
-	return tokenConfigured != datasetConfigured
+func useAxiom() bool {
+	return os.Getenv("ENV") == config.EnvironmentProduction || os.Getenv("K_SERVICE") != ""
 }
 
-// newLogger builds a JSON logger enriched with service/version fields. It
-// always writes to stdout for Cloud Run logging and, when Axiom is configured,
-// also sends the same redacted structured events directly to Axiom.
-func newLogger(serviceName string, version string) (zerolog.Logger, func(), error) {
-	output := zerolog.LevelWriter(zerolog.MultiLevelWriter(os.Stdout))
-	closeLogger := func() {}
+// Adapt Axiom's Close so zerolog.SyncWriter serializes it with pending writes.
+type axiomLogWriter struct{ *axiomzerolog.Writer }
 
-	token := os.Getenv(axiomTokenEnv)
-	dataset := os.Getenv(axiomEventsDatasetEnv)
-	if token != "" && dataset != "" {
+func (w axiomLogWriter) Close() error {
+	w.Writer.Close()
+	return nil
+}
+
+func newLogger(serviceName string, version string) (zerolog.Logger, func(), error) {
+	var output io.Writer = zerolog.ConsoleWriter{Out: os.Stderr}
+	closeLogger := func() {}
+	environment := os.Getenv("ENV")
+	if useAxiom() {
+		environment = config.EnvironmentProduction
+		dataset := os.Getenv(axiomEventsDatasetEnv)
+		if dataset == "" || os.Getenv(axiomTokenEnv) == "" {
+			return zerolog.Nop(), closeLogger, errors.New("observability: AXIOM_TOKEN and AXIOM_DATASET_EVENTS are required in production and on Cloud Run")
+		}
 		writer, err := axiomzerolog.New(
 			axiomzerolog.SetDataset(dataset),
 			axiomzerolog.SetLevels([]zerolog.Level{
+				zerolog.TraceLevel,
 				zerolog.DebugLevel,
 				zerolog.InfoLevel,
 				zerolog.WarnLevel,
 				zerolog.ErrorLevel,
 				zerolog.FatalLevel,
 				zerolog.PanicLevel,
+				zerolog.NoLevel,
 			}),
 		)
 		if err != nil {
 			return zerolog.Nop(), closeLogger, fmt.Errorf("observability: cannot create Axiom log writer: %w", err)
 		}
-		output = zerolog.MultiLevelWriter(os.Stdout, writer)
-		closeLogger = writer.Close
+		output = zerolog.SyncWriter(axiomLogWriter{writer})
+		closeLogger = func() { _ = output.(io.Closer).Close() }
+	} else if environment == "" {
+		environment = "local"
 	}
 
+	instance, err := os.Hostname()
+	if err != nil {
+		instance = strconv.Itoa(os.Getpid())
+	}
 	logger := zerolog.New(output).With().
 		Timestamp().
+		Caller().
+		Str(string(semconv.ServiceInstanceIDKey), instance).
+		Str(string(semconv.DeploymentEnvironmentKey), environment).
 		Str("service", serviceName).
 		Str("version", version).
 		Logger()

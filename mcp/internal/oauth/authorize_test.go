@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -124,8 +123,7 @@ func newTestServerConfig() ServerConfig {
 	return ServerConfig{
 		Issuer:               testIssuer,
 		Resource:             testResource,
-		FirebaseAPIKey:       "test-firebase-api-key",
-		FirebaseAuthDomain:   "httpsms-test.firebaseapp.com",
+		WebOrigin:            "https://httpsms.com",
 		AuthorizationCodeTTL: time.Minute,
 		AccessTokenTTL:       15 * time.Minute,
 		RefreshTokenTTL:      time.Hour,
@@ -204,19 +202,6 @@ func validAuthorizeQuery(extra url.Values) string {
 	return query.Encode()
 }
 
-var transactionIDPattern = regexp.MustCompile(`name="transaction_id" value="([^"]+)"`)
-
-// extractTransactionID pulls the transaction_id hidden field out of a
-// rendered authorize.html response body.
-func extractTransactionID(t *testing.T, body string) string {
-	t.Helper()
-
-	matches := transactionIDPattern.FindStringSubmatch(body)
-	require.Len(t, matches, 2, "response body must contain a transaction_id hidden field: %s", body)
-
-	return matches[1]
-}
-
 func TestNewServerRequiresStore(t *testing.T) {
 	store := newClientsTestStore(t)
 	resolver := NewClientResolver(http.DefaultClient, store)
@@ -259,8 +244,7 @@ func TestNewServerRejectsIncompleteConfig(t *testing.T) {
 	testCases := map[string]func(*ServerConfig){
 		"missing issuer":                 func(c *ServerConfig) { c.Issuer = "" },
 		"missing resource":               func(c *ServerConfig) { c.Resource = "" },
-		"missing firebase api key":       func(c *ServerConfig) { c.FirebaseAPIKey = "" },
-		"missing firebase auth domain":   func(c *ServerConfig) { c.FirebaseAuthDomain = "" },
+		"missing web origin":             func(c *ServerConfig) { c.WebOrigin = "" },
 		"non-positive authz code ttl":    func(c *ServerConfig) { c.AuthorizationCodeTTL = 0 },
 		"non-positive access token ttl":  func(c *ServerConfig) { c.AccessTokenTTL = 0 },
 		"non-positive refresh token ttl": func(c *ServerConfig) { c.RefreshTokenTTL = 0 },
@@ -318,7 +302,7 @@ func TestAuthorizationBudgetIsSharedAndRequestsAreSizeBounded(t *testing.T) {
 	one.HandleAuthorize(invalid, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(url.Values{"redirect_uri": {"https://other.example/callback"}}), nil))
 	require.Equal(t, http.StatusBadRequest, invalid.Code)
 	for range 120 {
-		require.Equal(t, http.StatusOK, request(one, "normal-state").Code)
+		require.Equal(t, http.StatusFound, request(one, "normal-state").Code)
 	}
 	throttled := request(two, "normal-state")
 	require.Equal(t, http.StatusTooManyRequests, throttled.Code)
@@ -335,33 +319,41 @@ func TestAuthorizationBudgetIsSharedAndRequestsAreSizeBounded(t *testing.T) {
 	registerTestClient(t, store, "another-client", []string{testRedirect})
 	other := httptest.NewRecorder()
 	two.HandleAuthorize(other, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(url.Values{"client_id": {"another-client"}}), nil))
-	require.Equal(t, http.StatusOK, other.Code)
+	require.Equal(t, http.StatusFound, other.Code)
 	redisServer.FastForward(time.Minute + time.Second)
-	require.Equal(t, http.StatusOK, request(two, "normal-state").Code)
+	require.Equal(t, http.StatusFound, request(two, "normal-state").Code)
 }
 
-func TestBrowserCompletionNavigatesWithoutRedirectingTheForm(t *testing.T) {
+func TestBrowserConsentShowsValidatedDetailsAndReturnsOnlyTheCallback(t *testing.T) {
 	store := newClientsTestStore(t)
 	registerTestClient(t, store, testClientID, []string{testRedirect})
 	server := newTestOAuthServer(t, store, approvingVerifier())
 	for _, decision := range []string{"allow", "deny"} {
-		page := httptest.NewRecorder()
-		server.HandleAuthorize(page, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(nil), nil))
-		require.Equal(t, 2, strings.Count(page.Body.String(), `name="browser_completion" value="1"`))
+		id := startAuthorization(t, server, nil)
+		lookup := url.Values{"transaction_id": {id}, "redirect_uri": {"https://other.example"}}
+		details := postForm(t, server.HandleConsent, lookup)
+		require.Equal(t, http.StatusOK, details.Code)
+		assert.Equal(t, "no-store", details.Header().Get("Cache-Control"))
+		assert.JSONEq(t, `{"client_name":"Test Client","redirect_uri":"`+testRedirect+`","scopes":[
+			{"value":"phones:read","description":"View your registered phones and sending numbers"},
+			{"value":"messages:send","description":"Send SMS messages on your behalf"}]}`, details.Body.String())
 		values := url.Values{
-			"transaction_id": {extractTransactionID(t, page.Body.String())}, "id_token": {"good-token"},
+			"transaction_id": {id}, "id_token": {"good-token"},
 			"approved_scopes": {"phones:read"}, "browser_completion": {"1"},
 		}
 		if decision == "deny" {
 			values.Set("denied", "1")
+			values.Del("id_token")
 		}
 		response := postForm(t, server.HandleFirebaseComplete, values)
 		require.Equal(t, http.StatusOK, response.Code)
 		assert.Empty(t, response.Header().Get("Location"))
 		assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
 		assert.Equal(t, "no-referrer", response.Header().Get("Referrer-Policy"))
-		assert.Contains(t, response.Body.String(), testRedirect+"?")
+		assert.Contains(t, response.Header().Get("Content-Type"), "application/json")
+		assert.Contains(t, response.Body.String(), `"redirect_uri":"`+testRedirect+"?")
 		assert.NotContains(t, response.Body.String(), "good-token")
+		assert.Equal(t, http.StatusBadRequest, postForm(t, server.HandleConsent, lookup).Code)
 		if decision == "allow" {
 			assert.Contains(t, response.Body.String(), "code=")
 		} else {
@@ -499,13 +491,7 @@ func TestHandleAuthorizeRedirectsInvalidScopeOnUnknownScope(t *testing.T) {
 	assert.Equal(t, "invalid_scope", parseLocation(t, rec).Query().Get("error"))
 }
 
-// TestHandleAuthorizeCreatesTransactionAndRendersFirebaseLoginPage covers
-// the happy path: a fully valid request creates a persisted
-// AuthorizationTransaction and renders the Firebase login page with the
-// client name, requested scopes, and Firebase configuration -- and never
-// puts anything sensitive in the page except the (non-secret) Firebase Web
-// API key.
-func TestHandleAuthorizeCreatesTransactionAndRendersFirebaseLoginPage(t *testing.T) {
+func TestHandleAuthorizeRedirectsToWebWithOnlyAnOpaqueFragment(t *testing.T) {
 	store := newClientsTestStore(t)
 	registerTestClient(t, store, testClientID, []string{testRedirect})
 	server := newTestOAuthServer(t, store, approvingVerifier())
@@ -515,17 +501,11 @@ func TestHandleAuthorizeCreatesTransactionAndRendersFirebaseLoginPage(t *testing
 
 	server.HandleAuthorize(rec, req)
 
-	require.Equal(t, http.StatusOK, rec.Code)
-	assert.Contains(t, rec.Header().Get("Content-Type"), "text/html")
-
-	body := rec.Body.String()
-	assert.Contains(t, body, "Test Client")
-	assert.Contains(t, body, testRedirect)
-	assert.Contains(t, body, "test-firebase-api-key")
-	assert.Contains(t, body, "httpsms-test.firebaseapp.com")
-	assert.Contains(t, body, "Send SMS messages on your behalf")
-
-	transactionID := extractTransactionID(t, body)
+	require.Equal(t, http.StatusFound, rec.Code)
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	assert.Equal(t, "no-referrer", rec.Header().Get("Referrer-Policy"))
+	require.Regexp(t, `^https://httpsms\.com/oauth/consent#[A-Za-z0-9_-]{43}$`, rec.Header().Get("Location"))
+	transactionID := parseLocation(t, rec).Fragment
 	transaction, err := store.GetAuthorizationTransaction(context.Background(), transactionID)
 	require.NoError(t, err)
 	assert.Equal(t, testClientID, transaction.ClientID)
@@ -557,9 +537,9 @@ func startAuthorization(t *testing.T, server *Server, extra url.Values) string {
 	rec := httptest.NewRecorder()
 
 	server.HandleAuthorize(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, http.StatusFound, rec.Code)
 
-	return extractTransactionID(t, rec.Body.String())
+	return parseLocation(t, rec).Fragment
 }
 
 func TestHandleFirebaseCompleteRejectsMissingTransactionID(t *testing.T) {
@@ -568,6 +548,7 @@ func TestHandleFirebaseCompleteRejectsMissingTransactionID(t *testing.T) {
 	server := newTestOAuthServer(t, store, approvingVerifier())
 
 	req := httptest.NewRequest(http.MethodPost, "/oauth/firebase/complete", nil)
+	req.Header.Set("Origin", "https://httpsms.com")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
 
@@ -781,142 +762,11 @@ func TestHandleAuthorizeDeduplicatesRequestedScopes(t *testing.T) {
 	rec := httptest.NewRecorder()
 
 	server.HandleAuthorize(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, http.StatusFound, rec.Code)
 
-	transaction, err := store.GetAuthorizationTransaction(context.Background(), extractTransactionID(t, rec.Body.String()))
+	transaction, err := store.GetAuthorizationTransaction(context.Background(), parseLocation(t, rec).Fragment)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"messages:send", "phones:read"}, transaction.Scopes)
-}
-
-// TestHandleAuthorizeSetsConsentPageProtections asserts the rendered
-// consent page cannot be cached, framed, or leak its URL through a Referer
-// header.
-func TestHandleAuthorizeSetsConsentPageProtections(t *testing.T) {
-	store := newClientsTestStore(t)
-	registerTestClient(t, store, testClientID, []string{testRedirect})
-	server := newTestOAuthServer(t, store, approvingVerifier())
-
-	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(nil), nil)
-	rec := httptest.NewRecorder()
-
-	server.HandleAuthorize(rec, req)
-
-	require.Equal(t, http.StatusOK, rec.Code)
-	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
-	assert.Equal(t, "no-cache", rec.Header().Get("Pragma"))
-	assert.Equal(t, "DENY", rec.Header().Get("X-Frame-Options"))
-	assert.Equal(t, "no-referrer", rec.Header().Get("Referrer-Policy"))
-
-	csp := rec.Header().Get("Content-Security-Policy")
-	assert.Contains(t, csp, "frame-ancestors 'none'")
-	assert.Contains(t, csp, "default-src 'none'")
-	assert.Contains(t, csp, "form-action 'self'")
-	assert.Contains(t, csp, "base-uri 'none'")
-	assert.NotContains(t, csp, "'unsafe-eval'")
-
-	// Injected markup must never be able to execute: the page's own
-	// scripts are admitted by nonce, never by 'unsafe-inline'.
-	scriptSrc := cspDirective(t, csp, "script-src")
-	assert.Contains(t, scriptSrc, "'nonce-")
-	assert.NotContains(t, scriptSrc, "'unsafe-inline'")
-}
-
-// cspDirective returns the source list of the named directive in policy.
-func cspDirective(t *testing.T, policy string, name string) string {
-	t.Helper()
-
-	for _, directive := range strings.Split(policy, ";") {
-		directive = strings.TrimSpace(directive)
-		if after, found := strings.CutPrefix(directive, name+" "); found {
-			return after
-		}
-	}
-
-	t.Fatalf("policy %q has no %q directive", policy, name)
-	return ""
-}
-
-// TestHandleAuthorizeConsentPageCSPAdmitsEveryFirebaseDependency asserts
-// the consent page's CSP still allows every origin the Firebase Web SDK
-// needs (its bundles, its identity endpoints, and its sign-in popup
-// origins) and admits this render's own inline script by the exact nonce
-// the rendered markup carries -- a policy that blocked any of these would
-// break sign-in entirely.
-func TestHandleAuthorizeConsentPageCSPAdmitsEveryFirebaseDependency(t *testing.T) {
-	store := newClientsTestStore(t)
-	registerTestClient(t, store, testClientID, []string{testRedirect})
-	server := newTestOAuthServer(t, store, approvingVerifier())
-
-	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(nil), nil)
-	rec := httptest.NewRecorder()
-
-	server.HandleAuthorize(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
-
-	csp := rec.Header().Get("Content-Security-Policy")
-	for _, source := range []string{
-		"https://www.gstatic.com",
-		"https://identitytoolkit.googleapis.com",
-		"https://securetoken.googleapis.com",
-		"https://apis.google.com",
-		"https://accounts.google.com",
-		"https://httpsms-test.firebaseapp.com",
-	} {
-		assert.Containsf(t, csp, source, "CSP must admit %s", source)
-	}
-
-	nonceMatch := regexp.MustCompile(`'nonce-([A-Za-z0-9_-]+)'`).FindStringSubmatch(csp)
-	require.Lenf(t, nonceMatch, 2, "CSP must carry a script nonce: %s", csp)
-
-	body := rec.Body.String()
-	assert.Contains(t, body, `<script nonce="`+nonceMatch[1]+`">`)
-	assert.Contains(t, body, `<script nonce="`+nonceMatch[1]+`" src="https://www.gstatic.com/firebasejs/`)
-
-	// A second render must never reuse the first render's nonce, or the
-	// nonce would be as guessable as 'unsafe-inline'.
-	rec2 := httptest.NewRecorder()
-	server.HandleAuthorize(rec2, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(nil), nil))
-	require.Equal(t, http.StatusOK, rec2.Code)
-	assert.NotContains(t, rec2.Header().Get("Content-Security-Policy"), nonceMatch[1])
-}
-
-// TestHandleAuthorizeRendersEveryFirebaseProvider asserts the consent page
-// offers all three identity providers the httpSMS web app supports --
-// Google, GitHub, and email/password -- and that every path posts the ID
-// token through the hidden form body, never a URL.
-func TestHandleAuthorizeRendersEveryFirebaseProvider(t *testing.T) {
-	store := newClientsTestStore(t)
-	registerTestClient(t, store, testClientID, []string{testRedirect})
-	server := newTestOAuthServer(t, store, approvingVerifier())
-
-	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeQuery(nil), nil)
-	rec := httptest.NewRecorder()
-
-	server.HandleAuthorize(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
-
-	body := rec.Body.String()
-	assert.Contains(t, body, "GoogleAuthProvider")
-	assert.Contains(t, body, "GithubAuthProvider")
-	assert.Contains(t, body, "signInWithEmailAndPassword")
-
-	// Every provider funnels into the same hidden-field completion path.
-	assert.Contains(t, body, `<input type="hidden" name="id_token" id="httpsms-id-token" value="">`)
-	assert.Contains(t, body, `method="POST" action="/oauth/firebase/complete"`)
-	assert.Contains(t, body, "completeWithUser")
-
-	// The email/password credentials must not live inside the form that is
-	// posted to this service.
-	formStart := strings.Index(body, `<form id="httpsms-authorize-form"`)
-	require.GreaterOrEqual(t, formStart, 0)
-	formEnd := strings.Index(body[formStart:], "</form>")
-	require.Greater(t, formEnd, 0)
-	authorizeForm := body[formStart : formStart+formEnd]
-	assert.NotContains(t, authorizeForm, `type="password"`)
-	assert.NotContains(t, authorizeForm, `id="httpsms-email"`)
-
-	// The consent page never carries a token in a URL.
-	assert.NotContains(t, body, "id_token=")
 }
 
 // TestHandleAuthorizeRedirectsAreNotCacheable asserts an authorization
@@ -1100,6 +950,7 @@ func TestHandleFirebaseCompleteIsAtomicUnderConcurrentCompletions(t *testing.T) 
 			defer wg.Done()
 
 			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(values.Encode()))
+			req.Header.Set("Origin", "https://httpsms.com")
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			rec := httptest.NewRecorder()
 
@@ -1214,6 +1065,7 @@ func postBody(t *testing.T, handler http.HandlerFunc, contentType, body string) 
 	t.Helper()
 
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Origin", "https://httpsms.com")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	} else {

@@ -1,11 +1,9 @@
 package oauth
 
 import (
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -74,9 +72,6 @@ var firebaseCompleteParams = []string{"transaction_id", "id_token", "denied", "b
 // rejected at the authorization endpoint rather than failing later.
 var codeChallengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
-//go:embed templates/authorize.html
-var authorizeTemplateFS embed.FS
-
 // scopeDescriptions maps every OAuth scope this service issues (see
 // Scopes) to the human-readable sentence shown on the consent page.
 var scopeDescriptions = map[string]string{
@@ -84,7 +79,7 @@ var scopeDescriptions = map[string]string{
 	"messages:read":        "View your message threads and history",
 	"messages:send":        "Send SMS messages on your behalf",
 	"phone-api-keys:write": "Create a phone API key",
-	"user-api-key:rotate":  "Rotate your primary httpSMS API key",
+	"user-api-key:rotate":  "Replace your primary API key and disable the current key",
 }
 
 // oauthError is the RFC 6749 Section 5.2 / RFC 8414 JSON error response
@@ -113,12 +108,7 @@ type ServerConfig struct {
 	// Requests naming any other resource, or omitting it, are rejected.
 	Resource string
 
-	// FirebaseAPIKey and FirebaseAuthDomain configure the client-side
-	// Firebase Authentication SDK embedded in the rendered login/consent
-	// page. Neither value is a secret: both are ordinarily public in a
-	// browser-side Firebase Web SDK configuration.
-	FirebaseAPIKey     string
-	FirebaseAuthDomain string
+	WebOrigin string
 
 	// AuthorizationCodeTTL, AccessTokenTTL, and RefreshTokenTTL bound the
 	// lifetime of, respectively, an issued authorization code, a minted
@@ -135,10 +125,8 @@ func (c ServerConfig) validate() error {
 		return errors.New("oauth: ServerConfig.Issuer must not be empty")
 	case c.Resource == "":
 		return errors.New("oauth: ServerConfig.Resource must not be empty")
-	case c.FirebaseAPIKey == "":
-		return errors.New("oauth: ServerConfig.FirebaseAPIKey must not be empty")
-	case c.FirebaseAuthDomain == "":
-		return errors.New("oauth: ServerConfig.FirebaseAuthDomain must not be empty")
+	case c.WebOrigin == "":
+		return errors.New("oauth: ServerConfig.WebOrigin must not be empty")
 	case c.AuthorizationCodeTTL <= 0:
 		return errors.New("oauth: ServerConfig.AuthorizationCodeTTL must be positive")
 	case c.AccessTokenTTL <= 0:
@@ -151,25 +139,22 @@ func (c ServerConfig) validate() error {
 }
 
 // Server implements the httpSMS MCP OAuth 2.1 authorization server's
-// interactive endpoints: GET /oauth/authorize, POST
+// interactive endpoints: GET /oauth/authorize, POST /oauth/consent, POST
 // /oauth/firebase/complete, and POST /oauth/token. It never logs or
 // returns, outside the exact responses each endpoint's contract requires,
 // any bearer token, authorization code, refresh token, PKCE verifier, or
 // Firebase ID token it handles.
 type Server struct {
-	store     Store
-	resolver  *ClientResolver
-	keys      *auth.KeySet
-	verifier  auth.IdentityVerifier
-	config    ServerConfig
-	templates *template.Template
+	store    Store
+	resolver *ClientResolver
+	keys     *auth.KeySet
+	verifier auth.IdentityVerifier
+	config   ServerConfig
 }
 
 // NewServer returns a Server backed by store, resolver, keys, and verifier,
 // configured by config. It returns an error if any argument is nil or
-// config is incomplete, or if the embedded consent-page template fails to
-// parse (a build-time invariant, not a runtime condition callers need to
-// handle beyond checking the error once at startup).
+// config is incomplete.
 func NewServer(store Store, resolver *ClientResolver, keys *auth.KeySet, verifier auth.IdentityVerifier, config ServerConfig) (*Server, error) {
 	if store == nil {
 		return nil, errors.New("oauth: Server requires a Store")
@@ -187,25 +172,18 @@ func NewServer(store Store, resolver *ClientResolver, keys *auth.KeySet, verifie
 		return nil, err
 	}
 
-	templates, err := template.ParseFS(authorizeTemplateFS, "templates/authorize.html")
-	if err != nil {
-		return nil, fmt.Errorf("oauth: cannot parse authorization templates: %w", err)
-	}
-
 	return &Server{
-		store:     store,
-		resolver:  resolver,
-		keys:      keys,
-		verifier:  verifier,
-		config:    config,
-		templates: templates,
+		store:    store,
+		resolver: resolver,
+		keys:     keys,
+		verifier: verifier,
+		config:   config,
 	}, nil
 }
 
 // HandleAuthorize implements GET /oauth/authorize. It validates the
 // client, redirect URI, requested scopes, state, PKCE challenge, and
-// resource, then stores a short-lived AuthorizationTransaction and renders
-// the Firebase login/consent page.
+// resource, then hands a short-lived transaction to the web app.
 //
 // client_id and redirect_uri are validated first, and only against each
 // other (an unresolved client_id, or a redirect_uri not registered for the
@@ -306,6 +284,7 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	transaction := AuthorizationTransaction{
 		ID:                  transactionID,
 		ClientID:            clientID,
+		ClientName:          client.Name,
 		RedirectURI:         redirectURI,
 		Scopes:              scopes,
 		State:               state,
@@ -321,7 +300,53 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.renderAuthorizePage(w, transaction, client)
+	// Fragments stay out of web server logs and Referer headers.
+	s.redirect(w, r, s.config.WebOrigin+"/oauth/consent#"+transactionID)
+}
+
+func (s *Server) parseConsentForm(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return false
+	}
+	w.Header().Add("Vary", "Origin")
+	if origins := r.Header.Values("Origin"); len(origins) != 1 || origins[0] != s.config.WebOrigin {
+		writeOAuthError(w, http.StatusForbidden, "access_denied", "invalid consent origin")
+		return false
+	}
+	w.Header().Set("Access-Control-Allow-Origin", s.config.WebOrigin)
+	if !parseFormRequest(w, r) {
+		return false
+	}
+	if len(r.PostForm["transaction_id"]) != 1 || r.PostForm.Get("transaction_id") == "" {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "one transaction_id is required")
+		return false
+	}
+	return true
+}
+
+// HandleConsent returns only the client and permissions validated at authorization.
+func (s *Server) HandleConsent(w http.ResponseWriter, r *http.Request) {
+	if !s.parseConsentForm(w, r) {
+		return
+	}
+	tx, err := s.store.GetAuthorizationTransaction(r.Context(), r.PostForm.Get("transaction_id"))
+	if err != nil {
+		writeStoreError(w, err, "invalid_request", "authorization transaction not found or expired")
+		return
+	}
+	type permission struct {
+		Value       string `json:"value"`
+		Description string `json:"description"`
+	}
+	permissions := make([]permission, 0, len(tx.Scopes))
+	for _, scope := range tx.Scopes {
+		permissions = append(permissions, permission{Value: scope, Description: scopeDescriptions[scope]})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"client_name": tx.ClientName, "redirect_uri": tx.RedirectURI, "scopes": permissions,
+	})
 }
 
 // HandleFirebaseComplete implements POST /oauth/firebase/complete. It
@@ -342,13 +367,7 @@ func (s *Server) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 // verification deliberately leaves the transaction intact so the user can
 // simply sign in again in the same browser tab.
 func (s *Server) HandleFirebaseComplete(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-
-	if !parseFormRequest(w, r) {
+	if !s.parseConsentForm(w, r) {
 		return
 	}
 
@@ -358,10 +377,6 @@ func (s *Server) HandleFirebaseComplete(w http.ResponseWriter, r *http.Request) 
 	}
 
 	transactionID := r.PostFormValue("transaction_id")
-	if transactionID == "" {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "transaction_id is required")
-		return
-	}
 
 	transaction, err := s.store.GetAuthorizationTransaction(r.Context(), transactionID)
 	if err != nil {
@@ -439,139 +454,16 @@ func (s *Server) HandleFirebaseComplete(w http.ResponseWriter, r *http.Request) 
 	s.redirect(w, r, target)
 }
 
-// renderAuthorizePage writes the Firebase login/consent page for
-// transaction and client.
-func (s *Server) renderAuthorizePage(w http.ResponseWriter, transaction AuthorizationTransaction, client Client) {
-	nonce, err := newRandomToken(scriptNonceBytes)
-	if err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "cannot render the consent page")
-		return
-	}
-
-	data := struct {
-		FirebaseAPIKey     string
-		FirebaseAuthDomain string
-		TransactionID      string
-		ClientName         string
-		RedirectURI        string
-		ScriptNonce        string
-		Scopes             []struct{ Value, Description string }
-	}{
-		FirebaseAPIKey:     s.config.FirebaseAPIKey,
-		FirebaseAuthDomain: s.config.FirebaseAuthDomain,
-		TransactionID:      transaction.ID,
-		ClientName:         client.Name,
-		RedirectURI:        transaction.RedirectURI,
-		ScriptNonce:        nonce,
-	}
-	for _, scope := range transaction.Scopes {
-		description := scopeDescriptions[scope]
-		if description == "" {
-			description = scope
-		}
-		data.Scopes = append(data.Scopes, struct{ Value, Description string }{Value: scope, Description: description})
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	// The consent page carries an in-flight authorization transaction and
-	// is about to hold a Firebase ID token in the DOM: it must never be
-	// cached, framed (clickjacked into an invisible "Allow"), or leak its
-	// URL -- which carries the client's redirect URI and state -- through a
-	// Referer header.
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", s.consentPageCSP(nonce))
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.WriteHeader(http.StatusOK)
-	_ = s.templates.ExecuteTemplate(w, "authorize.html", data)
-}
-
-// scriptNonceBytes is the amount of crypto/rand entropy encoded into the
-// per-render CSP script nonce.
-const scriptNonceBytes = 16
-
-// firebaseScriptOrigin is where the consent page loads the Firebase Web SDK
-// from, and firebaseAPIOrigins are the endpoints that SDK calls to sign a
-// user in and mint an ID token. They are listed explicitly in the consent
-// page's CSP so no other origin can be scripted from, or exfiltrated to, if
-// the page's markup were ever influenced by attacker-controlled data.
-const firebaseScriptOrigin = "https://www.gstatic.com"
-
-var firebaseAPIOrigins = []string{
-	"https://identitytoolkit.googleapis.com",
-	"https://securetoken.googleapis.com",
-	"https://www.googleapis.com",
-}
-
-// firebaseProviderOrigins are the origins Firebase's signInWithPopup flow
-// loads its provider handoff UI from (Google's and GitHub's sign-in pages
-// are reached through the project's own auth domain, which is added
-// separately).
-var firebaseProviderOrigins = []string{
-	"https://apis.google.com",
-	"https://accounts.google.com",
-}
-
-// safeAuthDomain matches the only shape of FirebaseAuthDomain that may be
-// interpolated into a CSP source list: a bare hostname. Anything else
-// (a scheme, a path, a space, a semicolon) could terminate one directive
-// and inject another, turning a misconfigured environment variable into a
-// CSP bypass.
-var safeAuthDomain = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
-
-// consentPageCSP returns the consent page's Content-Security-Policy.
-//
-// The page is the one place in this service that runs script in a browser
-// and holds a Firebase ID token in its DOM, so its policy denies everything
-// by default and then re-admits exactly what the Firebase Web SDK needs:
-// the SDK bundles from gstatic, this render's own inline script (by nonce,
-// never 'unsafe-inline', so injected markup cannot execute), the Firebase
-// identity endpoints it calls, and the provider frames its sign-in popup
-// uses. form-action 'self' keeps the ID-token form from being retargeted at
-// another origin, and frame-ancestors 'none' preserves the previous
-// policy's clickjacking protection.
-func (s *Server) consentPageCSP(nonce string) string {
-	scriptSrc := []string{"'nonce-" + nonce + "'", firebaseScriptOrigin}
-	scriptSrc = append(scriptSrc, firebaseProviderOrigins...)
-
-	connectSrc := append([]string{"'self'"}, firebaseAPIOrigins...)
-	frameSrc := append([]string{}, firebaseProviderOrigins...)
-
-	if domain := s.config.FirebaseAuthDomain; safeAuthDomain.MatchString(domain) {
-		connectSrc = append(connectSrc, "https://"+domain)
-		frameSrc = append(frameSrc, "https://"+domain)
-	}
-
-	directives := []string{
-		"default-src 'none'",
-		"base-uri 'none'",
-		"object-src 'none'",
-		"frame-ancestors 'none'",
-		"form-action 'self'",
-		"img-src 'self' data:",
-		"style-src 'unsafe-inline'",
-		"script-src " + strings.Join(scriptSrc, " "),
-		"connect-src " + strings.Join(connectSrc, " "),
-		"frame-src " + strings.Join(frameSrc, " "),
-	}
-
-	return strings.Join(directives, "; ")
-}
-
 // redirect sends an authorization response (success or error) back to the
 // client's redirect URI. Authorization responses carry a one-time code or
 // an error plus the client's state, so they must never be cached.
 func (s *Server) redirect(w http.ResponseWriter, r *http.Request, target string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	if r.Method == http.MethodPost && r.PostForm.Get("browser_completion") == "1" {
-		// Form redirects can inherit the consent page's form-action 'self'.
-		// Finish the same-origin POST, then navigate using only the code/error.
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		_ = s.templates.ExecuteTemplate(w, "callback", target)
+		// The app navigates separately; fetch must never follow a callback with the token.
+		writeJSON(w, http.StatusOK, map[string]string{"redirect_uri": target})
 		return
 	}
 	// target comes from a registered callback matched in HandleAuthorize,

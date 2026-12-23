@@ -160,8 +160,7 @@ services:
       HTTPSMS_API_URL: http://api:8000
       API_AUDIENCE: http://api:8000
       FIREBASE_PROJECT_ID: httpsms-test
-      FIREBASE_API_KEY: test-firebase-api-key
-      FIREBASE_AUTH_DOMAIN: httpsms-test.firebaseapp.com
+      HTTPSMS_WEB_URL: http://localhost:3000
       # Deterministic, offline Firebase certificate endpoint: WireMock serves
       # the self-signed certificate generated alongside the signing key, so
       # the integration tests can mint Firebase ID tokens the MCP service

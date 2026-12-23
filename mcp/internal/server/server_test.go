@@ -168,8 +168,7 @@ func newTestHarnessWithAPIClient(t *testing.T, apiClient httpsms.Client, mutate 
 	oauthServerConfig := oauth.ServerConfig{
 		Issuer:               issuer,
 		Resource:             cfg.MCPAudience,
-		FirebaseAPIKey:       "test-firebase-api-key",
-		FirebaseAuthDomain:   "httpsms-test.firebaseapp.com",
+		WebOrigin:            "https://httpsms.com",
 		AuthorizationCodeTTL: cfg.AuthorizationCodeTTL,
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
@@ -311,6 +310,31 @@ func TestAuthorizeTokenAndFirebaseCompleteRoutesAreMounted(t *testing.T) {
 	require.NoError(t, err)
 	defer resp3.Body.Close()
 	require.NotEqual(t, http.StatusNotFound, resp3.StatusCode)
+}
+
+func TestConsentEndpointsRequireWebOrigin(t *testing.T) {
+	h := newTestHarness(t)
+	for _, path := range []string{"/oauth/consent", "/oauth/firebase/complete"} {
+		for _, origin := range []string{"", "null", "https://httpsms.com.example", "https://httpsms.com"} {
+			req, err := http.NewRequest(http.MethodPost, h.httpServer.URL+path, strings.NewReader("transaction_id=expired"))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			response, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			response.Body.Close()
+			if origin == "https://httpsms.com" {
+				require.Equal(t, http.StatusBadRequest, response.StatusCode)
+				require.Equal(t, origin, response.Header.Get("Access-Control-Allow-Origin"))
+				require.Empty(t, response.Header.Get("Access-Control-Allow-Credentials"))
+			} else {
+				require.Equal(t, http.StatusForbidden, response.StatusCode)
+				require.Empty(t, response.Header.Get("Access-Control-Allow-Origin"))
+			}
+		}
+	}
 }
 
 func TestUnauthenticatedMCPReturns401AndProtectedResourceMetadata(t *testing.T) {
@@ -558,8 +582,7 @@ func TestNewRejectsMismatchedOAuthResourceAndConfigAudience(t *testing.T) {
 	mismatchedConfig := oauth.ServerConfig{
 		Issuer:               testIssuer,
 		Resource:             "https://mcp.httpsms.test/wrong-resource",
-		FirebaseAPIKey:       "test-firebase-api-key",
-		FirebaseAuthDomain:   "httpsms-test.firebaseapp.com",
+		WebOrigin:            "https://httpsms.com",
 		AuthorizationCodeTTL: cfg.AuthorizationCodeTTL,
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
@@ -607,8 +630,7 @@ func TestNewRejectsIncompleteDependencies(t *testing.T) {
 	oauthServerConfig := oauth.ServerConfig{
 		Issuer:               testIssuer,
 		Resource:             cfg.MCPAudience,
-		FirebaseAPIKey:       "test-firebase-api-key",
-		FirebaseAuthDomain:   "httpsms-test.firebaseapp.com",
+		WebOrigin:            "https://httpsms.com",
 		AuthorizationCodeTTL: cfg.AuthorizationCodeTTL,
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
@@ -1104,8 +1126,7 @@ func TestNewRejectsMCPAudienceThatIsNotTheCanonicalEndpointURL(t *testing.T) {
 	oauthServerConfig := oauth.ServerConfig{
 		Issuer:               testIssuer,
 		Resource:             cfg.MCPAudience,
-		FirebaseAPIKey:       "test-firebase-api-key",
-		FirebaseAuthDomain:   "httpsms-test.firebaseapp.com",
+		WebOrigin:            "https://httpsms.com",
 		AuthorizationCodeTTL: cfg.AuthorizationCodeTTL,
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
@@ -1156,8 +1177,7 @@ func TestRateLimiterPanicIsRecoveredAsJSONRPCInternalError(t *testing.T) {
 	oauthServerConfig := oauth.ServerConfig{
 		Issuer:               testIssuer,
 		Resource:             cfg.MCPAudience,
-		FirebaseAPIKey:       "test-firebase-api-key",
-		FirebaseAuthDomain:   "httpsms-test.firebaseapp.com",
+		WebOrigin:            "https://httpsms.com",
 		AuthorizationCodeTTL: cfg.AuthorizationCodeTTL,
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
@@ -1230,8 +1250,7 @@ func TestRotateUserAPIKeyConfirmationPromptFailsClosedOnRedisError(t *testing.T)
 	oauthServerConfig := oauth.ServerConfig{
 		Issuer:               testIssuer,
 		Resource:             cfg.MCPAudience,
-		FirebaseAPIKey:       "test-firebase-api-key",
-		FirebaseAuthDomain:   "httpsms-test.firebaseapp.com",
+		WebOrigin:            "https://httpsms.com",
 		AuthorizationCodeTTL: cfg.AuthorizationCodeTTL,
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,

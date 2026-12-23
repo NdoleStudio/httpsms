@@ -73,13 +73,8 @@ type Config struct {
 	// tokens during the browser login step of the authorization flow.
 	FirebaseProjectID string
 
-	// FirebaseAPIKey is the Firebase Web API key used by the hosted login
-	// page's client-side Firebase SDK.
-	FirebaseAPIKey string
-
-	// FirebaseAuthDomain is the Firebase Auth domain used by the hosted
-	// login page's client-side Firebase SDK.
-	FirebaseAuthDomain string
+	// WebOrigin is the only browser origin allowed to display and submit consent.
+	WebOrigin string
 
 	// FirebaseCertsURL is the Google X.509 certificate metadata endpoint
 	// used to verify Firebase ID token signatures. It must serve a flat
@@ -169,8 +164,21 @@ func Load() (Config, error) {
 	cfg.RedisCluster = cluster
 
 	cfg.FirebaseProjectID = requiredString("FIREBASE_PROJECT_ID", add)
-	cfg.FirebaseAPIKey = requiredString("FIREBASE_API_KEY", add)
-	cfg.FirebaseAuthDomain = requiredString("FIREBASE_AUTH_DOMAIN", add)
+	webURL := "http://localhost:3000"
+	if production {
+		webURL = ""
+	}
+	if web := optionalURL("HTTPSMS_WEB_URL", webURL, production, add); web != nil {
+		cfg.WebOrigin = web.Scheme + "://" + web.Host
+		if web.Hostname() == "" || (web.String() != cfg.WebOrigin && web.String() != cfg.WebOrigin+"/") {
+			add("HTTPSMS_WEB_URL must be an origin without credentials, path, query or fragment")
+		}
+		// Match the browser's serialized Origin, including omission of default ports.
+		cfg.WebOrigin = strings.ToLower(cfg.WebOrigin)
+		if (web.Scheme == "https" && web.Port() == "443") || (web.Scheme == "http" && web.Port() == "80") {
+			cfg.WebOrigin = strings.TrimSuffix(cfg.WebOrigin, ":"+web.Port())
+		}
+	}
 	cfg.FirebaseCertsURL = optionalURL("FIREBASE_CERTS_URL", defaultFirebaseCertsURL, production, add)
 
 	cfg.SigningPrivateKeyPEM = loadSigningPrivateKeyPEM(add)

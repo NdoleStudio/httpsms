@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +15,21 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSDKDiagnosticsOmitUntrustedValues(t *testing.T) {
+	var logs bytes.Buffer
+	logger := mcpTransportLogger(zerolog.New(&logs))
+	logger.With("private", slog.LogValuer(privateValue{t})).WithGroup("rpc").Warn("private request data")
+	require.NotContains(t, logs.String(), "private")
+	require.Contains(t, logs.String(), `"level":"warn"`)
+}
+
+type privateValue struct{ t *testing.T }
+
+func (v privateValue) LogValue() slog.Value {
+	v.t.Error("evaluated private SDK diagnostic attributes")
+	return slog.StringValue("")
+}
 
 func TestPanicLogsOmitPanicValue(t *testing.T) {
 	const private = "private request data"

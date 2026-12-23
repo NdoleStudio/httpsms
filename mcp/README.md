@@ -23,8 +23,9 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | `HTTPSMS_API_URL` | The httpSMS API base URL, e.g. `https://api.httpsms.com`. Used to derive `API_AUDIENCE`. |
 | `REDIS_URL` | Connection string for OAuth, rate limits, and confirmations. For Redis Cluster, use a seed node and set `REDIS_CLUSTER=true` (see [Redis](#redis)). |
 | `FIREBASE_PROJECT_ID` | Firebase project used to verify ID tokens during login. |
-| `FIREBASE_API_KEY` | Firebase Web API key used by the hosted login page's client-side SDK. |
-| `FIREBASE_AUTH_DOMAIN` | Firebase Auth domain used by the hosted login page's client-side SDK. |
+| `HTTPSMS_WEB_URL` | Trusted web app origin, e.g. `https://httpsms.com`. Required in production; defaults to `http://localhost:3000` locally. |
+| `AXIOM_TOKEN` | Required on Cloud Run or with `ENV=production`. The deploy job binds the `axiom-token` secret. |
+| `AXIOM_DATASET_EVENTS` | Required on Cloud Run or with `ENV=production`. Set the dataset on the MCP Cloud Run service before deploying; `--update-env-vars` preserves it. |
 | `MCP_SIGNING_KEY_ID` | The `kid` this instance signs with and publishes at `/.well-known/jwks.json`. |
 | `MCP_SIGNING_PRIVATE_KEY` **or** `MCP_SIGNING_PRIVATE_KEY_FILE` | PEM-encoded RSA private key (>=2048 bits, PKCS#1) used to sign MCP access tokens and API delegation tokens. Exactly one of these two must be set. |
 
@@ -48,8 +49,6 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | `SEND_TOOLS_PER_MINUTE` | `30` | Per-user rate limit for `send_sms`. |
 | `KEY_CREATES_PER_HOUR` | `10` | Per-user rate limit for `create_phone_api_key`. |
 | `KEY_ROTATIONS_PER_HOUR` | `3` | Per-user rate limit for `rotate_user_api_key`. |
-| `AXIOM_TOKEN` | unset | With `AXIOM_DATASET_EVENTS`, exports logs and traces to Axiom; logs still go to stdout. The deploy job binds the `axiom-token` secret. |
-| `AXIOM_DATASET_EVENTS` | unset | Axiom dataset for logs and traces. Configure this directly on the MCP Cloud Run service; deploys preserve it with `--update-env-vars`. |
 | `AXIOM_OTLP_ENDPOINT` | `us-east-1.aws.edge.axiom.co` | Override the Axiom OTLP/HTTP endpoint, for example for another Axiom region. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | unset | Standard OpenTelemetry trace-export destination. When either is set it takes precedence over the Axiom trace exporter; all standard OTLP/HTTP headers and TLS variables remain supported. |
 
@@ -66,6 +65,11 @@ go run ./cmd/server
 
 For local runs from `mcp` or `mcp/cmd/server`, the server reads `mcp/.env`
 without overriding exported variables. Cloud Run skips this file.
+For browser authorization, start `pnpm dev` in `web` in a second terminal.
+Use `PORT=8082` and `MCP_BASE_URL=http://localhost:8082` in `mcp/.env`
+to match the web app's default. Connect your client to `http://localhost:8082/mcp`.
+Sign in on `http://localhost:3000` in the same browser to skip the login step.
+
 A quick way to generate a local throwaway signing key:
 
 ```bash
@@ -87,7 +91,7 @@ go build ./cmd/server
 ```
 
 Set `CHROME_BIN` to a local Chromium executable to also exercise the OAuth
-consent callback across two origins with browser CSP enforcement.
+consent callback across the web, MCP, and client origins with browser CSP enforcement.
 
 The unit suite is hermetic: Redis is faked with `miniredis`, and every HTTP
 dependency (the httpSMS API, Firebase certificates, Client ID Metadata
@@ -109,7 +113,7 @@ CI publishes an image.
 | `GET /.well-known/oauth-authorization-server` | OAuth authorization-server metadata. |
 | `GET /.well-known/jwks.json` | This service's public signing key(s), consumed by MCP clients and by the httpSMS API's delegated-auth middleware. |
 | `POST /oauth/register` | Legacy Dynamic Client Registration (compatibility only; Client ID Metadata Documents are preferred). |
-| `GET /oauth/authorize`, `POST /oauth/firebase/complete`, `POST /oauth/token` | OAuth authorization-code + PKCE flow. |
+| `GET /oauth/authorize`, `POST /oauth/consent`, `POST /oauth/firebase/complete`, `POST /oauth/token` | OAuth authorization-code + PKCE flow. |
 
 Authorization starts are limited across instances to 120 per minute per
 validated client, with a 16 KiB query limit. Uncached metadata lookups have a
@@ -119,9 +123,12 @@ network budget. Direct listeners use the TCP peer. On Cloud Run (`K_SERVICE`
 set), the rightmost `X-Forwarded-For` entry must be supplied by the ingress.
 An additional upstream proxy can cause its clients to share that proxy's budget.
 A full budget returns `429` with `Retry-After`; Redis
-unavailability returns `503` without creating a transaction. The browser
-posts consent and the Firebase ID token only to this origin. The completion
-page then navigates to the registered callback with the code or error.
+unavailability returns `503` without creating a transaction. The web app
+receives a ten-minute transaction reference in the URL fragment, looks up
+the validated request, and posts the selected scopes and Firebase ID token
+to MCP only on approval. Denial needs no token. Both POSTs require the
+configured web origin. The browser navigates separately to the registered
+callback with the authorization code or error.
 
 Cloud Run supplies the listen port through `PORT`; the container's `EXPOSE
 8080` documents the default used both locally and by the GitHub Actions
@@ -130,6 +137,10 @@ overridden in Cloud Run, `--port` in `ci.yaml` must change to match,
 or the health check will fail and the revision will never become ready.
 
 ## Observability
+
+Like the API, MCP uses zerolog's console writer on stderr locally and sends
+structured events directly to Axiom in production or on Cloud Run. Startup
+fails if either Axiom setting is missing. The server flushes logs on shutdown.
 
 The server emits nested OpenTelemetry spans for:
 
@@ -171,7 +182,7 @@ service and permission to act as the runtime account. Only the runtime
 account needs access to application secrets.
 
 Non-sensitive configuration (`ENV`, `MCP_BASE_URL`, `HTTPSMS_API_URL`,
-`FIREBASE_PROJECT_ID`, `FIREBASE_AUTH_DOMAIN`) is passed with
+`FIREBASE_PROJECT_ID`, `HTTPSMS_WEB_URL`) is passed with
 `--update-env-vars` so manually configured values such as `AXIOM_DATASET_EVENTS`
 are preserved. Secret values are not supplied to GitHub Actions. They are
 referenced from Google Secret Manager with `--update-secrets`:
@@ -181,7 +192,6 @@ referenced from Google Secret Manager with `--update-secrets`:
 | `MCP_SIGNING_PRIVATE_KEY` | `mcp-signing-private-key` |
 | `MCP_SIGNING_KEY_ID` | `mcp-signing-key-id` |
 | `REDIS_URL` | `mcp-redis-url` |
-| `FIREBASE_API_KEY` | `mcp-firebase-api-key` |
 | `AXIOM_TOKEN` | `axiom-token` |
 
 Create/update these once with, e.g.:
@@ -190,7 +200,6 @@ Create/update these once with, e.g.:
 printf '%s' "$PRIVATE_KEY_PEM" | gcloud secrets create mcp-signing-private-key --data-file=-
 printf '%s' "prod-mcp-key-1"   | gcloud secrets create mcp-signing-key-id --data-file=-
 printf '%s' "$REDIS_URL"       | gcloud secrets create mcp-redis-url --data-file=-
-printf '%s' "$FIREBASE_API_KEY" | gcloud secrets create mcp-firebase-api-key --data-file=-
 printf '%s' "$AXIOM_TOKEN"      | gcloud secrets create axiom-token --data-file=-
 ```
 
@@ -233,24 +242,15 @@ after clients have discovered the old value invalidates every previously
 issued MCP access and refresh token (see rotation notes below) and
 re-triggers client-side discovery.
 
-## Firebase authorized domains and providers
+## Web consent and Firebase
 
-The hosted login page (served from this service, not from `web/`) uses the
-Firebase Web SDK client-side with `FIREBASE_API_KEY` / `FIREBASE_AUTH_DOMAIN`
-/ `FIREBASE_PROJECT_ID`. Firebase only allows sign-in from **authorized
-domains** configured per-project in the Firebase console
-(*Authentication → Settings → Authorized domains*):
-
-- `mcp.httpsms.com` must be added there before the first real login, or every
-  provider sign-in attempt served from `mcp.httpsms.com` will fail
-  client-side with `auth/unauthorized-domain`.
-- This is a **separate, one-time console step**, independent of DNS mapping
-  and independent of `web/`'s own authorized-domain entry (`app.httpsms.com`
-  or equivalent) — adding one does not add the other.
-- Enable the same identity providers already enabled for `web/` (Email/
-  Password, Google, GitHub) for this project; this service reuses the
-  existing Firebase project (`FIREBASE_PROJECT_ID=httpsms-86c51`), it does
-  not create a second one.
+The web app is the only consent UI. Deploy `web/` with its `MCP_BASE_URL`
+set to the MCP origin. Serve `/oauth/consent` from its generated HTML file,
+not the generic SPA fallback, and preserve the no-framing and no-referrer
+headers. Set `HTTPSMS_WEB_URL` on MCP to the exact origin where users sign
+in. Only the web app domain needs Firebase authorization. The web app and
+MCP must use the same `FIREBASE_PROJECT_ID`; the Firebase browser API key
+and auth domain belong only in `web/`.
 
 ## Coordinating with the API
 
