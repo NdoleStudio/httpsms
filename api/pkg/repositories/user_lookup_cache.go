@@ -8,11 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NdoleStudio/httpsms/pkg/cache"
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/stacktrace"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -35,16 +37,16 @@ return 1
 
 // UserLookupCache shares read-only user snapshots between API instances.
 type UserLookupCache struct {
-	client *redis.Client
+	*cache.BaseCache
 	logger telemetry.Logger
 	loads  singleflight.Group
 }
 
 // NewUserLookupCache creates a cache using a dedicated, deadline-aware Redis client.
-func NewUserLookupCache(logger telemetry.Logger, client *redis.Client) *UserLookupCache {
+func NewUserLookupCache(logger telemetry.Logger, client *redis.Client, duration metric.Float64Histogram) *UserLookupCache {
 	return &UserLookupCache{
-		logger: logger.WithService(fmt.Sprintf("%T", &UserLookupCache{})),
-		client: client,
+		BaseCache: cache.NewBaseCache(client, duration, "user_lookup"),
+		logger:    logger.WithService(fmt.Sprintf("%T", &UserLookupCache{})),
 	}
 }
 
@@ -85,13 +87,20 @@ func (c *UserLookupCache) load(ctx context.Context, id entities.UserID, load fun
 	key := userLookupCacheKey(id)
 	cacheCtx, cancelCache := context.WithTimeout(ctx, userLookupRedisBudget)
 	defer cancelCache()
-	cached, err := c.client.Get(cacheCtx, key).Result()
-	if err == nil && !strings.HasPrefix(cached, "loading:") {
-		var user entities.User
-		if err = json.Unmarshal([]byte(cached), &user); err == nil && user.ID == id {
-			return &user, nil
+	var user entities.User
+	_, outcome, err := c.Lookup(cacheCtx, key, func(cached string) cache.LookupResult {
+		if strings.HasPrefix(cached, "loading:") {
+			return cache.LookupMiss
 		}
-	} else if err != nil && !errors.Is(err, redis.Nil) {
+		if err := json.Unmarshal([]byte(cached), &user); err != nil || user.ID != id {
+			return cache.LookupError
+		}
+		return cache.LookupHit
+	})
+	if outcome == cache.LookupHit {
+		return &user, nil
+	}
+	if err != nil && !errors.Is(err, redis.Nil) {
 		c.logger.Error(stacktrace.Propagatef(err, "cannot read user lookup cache for [%s]", id))
 		return load(ctx, id)
 	}
@@ -99,28 +108,28 @@ func (c *UserLookupCache) load(ctx context.Context, id entities.UserID, load fun
 	// Reserve the missing entry before reading SQL. A writer's DEL removes this
 	// token, preventing an older in-flight read from repopulating the cache.
 	token := "loading:" + uuid.NewString()
-	reserved, err := c.client.SetNX(cacheCtx, key, token, userLookupCacheTTL).Result()
+	reserved, err := c.RedisClient().SetNX(cacheCtx, key, token, userLookupCacheTTL).Result()
 	cancelCache()
 	if err != nil {
 		c.logger.Error(stacktrace.Propagatef(err, "cannot reserve user lookup cache for [%s]", id))
 	}
-	user, loadErr := load(ctx, id)
+	loaded, loadErr := load(ctx, id)
 	if !reserved {
-		return user, loadErr
+		return loaded, loadErr
 	}
 	var data []byte
 	if loadErr == nil {
-		data, err = json.Marshal(user)
+		data, err = json.Marshal(loaded)
 		if err != nil {
 			c.logger.Error(stacktrace.Propagatef(err, "cannot encode cached user [%s]", id))
 		}
 	}
 	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), userLookupRedisBudget)
 	defer cancelFinish()
-	if err := finishUserLookup.Run(finishCtx, c.client, []string{key}, token, string(data), userLookupCacheTTL.Milliseconds()).Err(); err != nil {
+	if err := finishUserLookup.Run(finishCtx, c.RedisClient(), []string{key}, token, string(data), userLookupCacheTTL.Milliseconds()).Err(); err != nil {
 		c.logger.Error(stacktrace.Propagatef(err, "cannot finish user lookup cache for [%s]", id))
 	}
-	return user, loadErr
+	return loaded, loadErr
 }
 
 // Invalidate removes the snapshot and cancels any in-flight cache fill.
@@ -132,7 +141,7 @@ func (c *UserLookupCache) Invalidate(ctx context.Context, id entities.UserID) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), userLookupRedisBudget)
 	defer cancel()
 	key := userLookupCacheKey(id)
-	if err := c.client.Del(ctx, key).Err(); err != nil {
+	if err := c.RedisClient().Del(ctx, key).Err(); err != nil {
 		c.logger.Error(stacktrace.Propagatef(err, "cannot invalidate cached user [%s]", id))
 	}
 	c.loads.Forget(key)

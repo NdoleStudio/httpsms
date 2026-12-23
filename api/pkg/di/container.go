@@ -516,15 +516,20 @@ func (container *Container) InMemoryCache() cache.Cache {
 // Cache creates a new instance of cache.Cache
 func (container *Container) Cache(name string) cache.Cache {
 	container.logger.Debug("creating cache.Cache")
-	lookups, err := otel.GetMeterProvider().Meter(container.projectID).Int64Counter(
-		"cache.redis.lookups",
-		otelMetric.WithUnit("{request}"),
-		otelMetric.WithDescription("Redis cache-key lookups by outcome: hit, miss, or error."),
+	return cache.NewRedisCache(container.Tracer(), container.RedisClient(), container.cacheLookupDuration(), name)
+}
+
+func (container *Container) cacheLookupDuration() otelMetric.Float64Histogram {
+	duration, err := otel.GetMeterProvider().Meter(container.projectID).Float64Histogram(
+		"cache.redis.lookup.duration",
+		otelMetric.WithUnit("ms"),
+		otelMetric.WithDescription("Redis cache lookup duration by cache name and outcome."),
+		otelMetric.WithExplicitBucketBoundaries(0.1, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000),
 	)
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create Redis cache lookup counter"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create Redis cache lookup duration histogram"))
 	}
-	return cache.NewRedisCache(container.Tracer(), container.RedisClient(), lookups, name)
+	return duration
 }
 
 func (container *Container) redisOptions() *redis.Options {
@@ -2076,7 +2081,7 @@ func (container *Container) UserLookupCache() *repositories.UserLookupCache {
 		if err := redisotel.InstrumentMetrics(container.userLookupRedisClient); err != nil {
 			container.logger.Error(stacktrace.Propagatef(err, "cannot instrument user lookup Redis metrics"))
 		}
-		container.userLookupCache = repositories.NewUserLookupCache(container.Logger(), container.userLookupRedisClient)
+		container.userLookupCache = repositories.NewUserLookupCache(container.Logger(), container.userLookupRedisClient, container.cacheLookupDuration())
 	}
 	return container.userLookupCache
 }
