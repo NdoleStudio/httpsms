@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { defaultTreeAdapter as tree, html, parse, serialize } from 'parse5'
+import { defaultTreeAdapter as tree, parse, serialize } from 'parse5'
 
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
@@ -179,11 +179,11 @@ export default defineNuxtConfig({
         }
         const policy = `script-src 'self' https://apis.google.com ${hashes.join(' ')}; object-src 'none'; base-uri 'none'; form-action 'none'`
         head.childNodes.unshift(
-          tree.createElement('meta', html.NS.HTML, [
+          tree.createElement('meta', head.namespaceURI, [
             { name: 'http-equiv', value: 'Content-Security-Policy' },
             { name: 'content', value: policy },
           ]),
-          tree.createElement('meta', html.NS.HTML, [
+          tree.createElement('meta', head.namespaceURI, [
             { name: 'name', value: 'referrer' },
             { name: 'content', value: 'no-referrer' },
           ]),

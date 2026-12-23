@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,9 +66,21 @@ func TestBrowserFollowsCrossOriginConsentCallback(t *testing.T) {
 	start := issuer.URL + "/oauth/authorize?" + validAuthorizeQuery(url.Values{"redirect_uri": {redirect}})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	profile := t.TempDir()
+	// Chrome helpers can briefly retain profile files after the parent exits.
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			return os.RemoveAll(profile) == nil
+		}, 10*time.Second, 100*time.Millisecond)
+	})
 	// Opt-in local test: the developer selects the browser binary, no shell
 	// is involved, and all arguments originate from this test (not HTTP input).
-	cmd := exec.CommandContext(ctx, browser, "--headless", "--no-first-run", "--disable-background-networking", "--disable-extensions", "--user-data-dir="+t.TempDir(), start) // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command, go_subproc_rule-subproc
+	cmd := exec.CommandContext(ctx, browser, "--headless", "--no-first-run", "--disable-background-networking", "--disable-extensions", "--user-data-dir="+profile, start) // nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command, go_subproc_rule-subproc
+	// Let Chrome drain its child processes before TempDir removes the profile.
+	if runtime.GOOS != "windows" {
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 5 * time.Second
+	}
 	require.NoError(t, cmd.Start())
 	defer func() { cancel(); _ = cmd.Wait() }()
 	select {
