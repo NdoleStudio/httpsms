@@ -72,8 +72,9 @@ const { account, details, selected, pending, error, decide } = useOAuthConsent()
         </VAlert>
         <div v-if="details" class="d-flex ga-4 mt-6">
           <VBtn
-            class="flex-grow-1"
-            variant="outlined"
+            class="flex-1-1-0"
+            color="error"
+            variant="text"
             :disabled="!!pending"
             :loading="pending === 'deny'"
             @click="decide('deny')"
@@ -81,8 +82,8 @@ const { account, details, selected, pending, error, decide } = useOAuthConsent()
             Deny
           </VBtn>
           <VBtn
-            class="flex-grow-1"
-            color="white"
+            class="flex-1-1-0"
+            color="primary"
             :disabled="!!pending || !selected.length"
             :loading="pending === 'allow'"
             @click="decide('allow')"

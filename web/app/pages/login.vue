@@ -69,11 +69,13 @@ const { details, error, pending, decide } = useOAuthConsent(isConsent)
               Return to <bdi dir="ltr">{{ details.redirect_uri }}</bdi>
             </p>
             <VBtn
-              variant="outlined"
+              color="error"
+              variant="text"
               :loading="!!pending"
               @click="decide('deny')"
-              >Deny</VBtn
             >
+              Deny
+            </VBtn>
           </template>
           <BackButton v-else-if="!isConsent" />
         </div>
