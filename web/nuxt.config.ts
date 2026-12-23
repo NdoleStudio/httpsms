@@ -171,8 +171,9 @@ export default defineNuxtConfig({
       },
     },
     prerender: {
-      // Both routes write index.html. Generate it from the homepage, not the SPA fallback.
-      routes: ['/'],
+      // Consent needs its own document for the per-build script policy.
+      routes: ['/', '/oauth/consent'],
+      // Generate index.html from the homepage, not the SPA fallback.
       ignore: ['/index.html'],
       failOnError: false,
     },
