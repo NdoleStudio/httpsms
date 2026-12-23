@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,7 +91,7 @@ const (
 	cimdCacheMaxEntries = 1024
 )
 
-// supportedGrantTypes are the only grant_types a client may declare.
+// supportedGrantTypes are the grants this server can issue.
 var supportedGrantTypes = map[string]bool{
 	"authorization_code": true,
 	"refresh_token":      true,
@@ -180,11 +181,8 @@ func pinnedIPFromContext(ctx context.Context) (net.IP, bool) {
 // newPinnedTransport returns a RoundTripper that behaves exactly like base
 // (or a fresh clone of http.DefaultTransport when base is nil), except
 // that its dial address's host is replaced with the IP address stashed via
-// withPinnedIP on the request's context, when present. The port and every
-// other transport behavior (TLS config, proxies, timeouts, and -- in
-// tests -- a stubbed DialContext that redirects to a local test server)
-// are left untouched, so the request's Host header and TLS ServerName,
-// both driven by the unmodified request URL, keep the original hostname.
+// withPinnedIP on the request's context, when present. The unmodified URL
+// preserves the original Host header and TLS ServerName.
 //
 // It reports ok=false when base is a RoundTripper this package cannot
 // safely wrap (anything other than *http.Transport or nil); callers must
@@ -204,6 +202,9 @@ func newPinnedTransport(base http.RoundTripper) (transport http.RoundTripper, ok
 		return base, false
 	}
 
+	// Installing a custom DialContext otherwise disables Go's HTTP/2
+	// transport even when the cloned TLS config advertises h2 via ALPN.
+	httpTransport.ForceAttemptHTTP2 = true
 	originalDial := httpTransport.DialContext
 	if originalDial == nil {
 		originalDial = (&net.Dialer{}).DialContext
@@ -457,25 +458,23 @@ func (r *ClientResolver) evictOldestLocked() {
 // fetched from clientID, requiring its own "client_id" field to exactly
 // equal clientID (the CIMD authentication mechanism).
 func parseCIMDDocument(clientID string, body []byte) (Client, error) {
-	client, err := parseClientDocument(body)
-	if err != nil {
-		return Client{}, err
-	}
-	if client.ID != clientID {
-		return Client{}, fmt.Errorf("%w: document client_id %q does not match requested %q", ErrClientIDMismatch, client.ID, clientID)
-	}
-	return client, nil
-}
-
-// parseClientDocument decodes body as a Client and validates every field
-// required of both a CIMD document and a Dynamic Client Registration
-// request, except the CIMD-only client_id/URL equality check.
-func parseClientDocument(body []byte) (Client, error) {
 	var client Client
 	if err := json.Unmarshal(body, &client); err != nil {
 		return Client{}, fmt.Errorf("%w: %v", ErrClientMetadataInvalid, err)
 	}
+	if client.ID != clientID {
+		return Client{}, fmt.Errorf("%w: document client_id %q does not match requested %q", ErrClientIDMismatch, client.ID, clientID)
+	}
 
+	// Published metadata can advertise grants for other servers (e.g.
+	// Copilot's device flow). DCR instead requests specific grants from us.
+	client.GrantTypes = slices.DeleteFunc(client.GrantTypes, func(grant string) bool {
+		return !supportedGrantTypes[grant]
+	})
+	return validateClientDocument(client)
+}
+
+func validateClientDocument(client Client) (Client, error) {
 	if client.Name == "" {
 		return Client{}, fmt.Errorf("%w: client_name is required", ErrClientMetadataInvalid)
 	}
@@ -709,13 +708,11 @@ func NewRegistrationHandler(store Store, limiter RegistrationLimiter) http.Handl
 			TokenEndpointAuthMethod: request.TokenEndpointAuthMethod,
 		}
 
-		validated, err := parseClientDocument(mustMarshal(candidate))
+		validated, err := validateClientDocument(candidate)
 		if err != nil {
 			writeRegistrationError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
 			return
 		}
-		validated.ID = clientID
-
 		if err := store.PutDynamicClient(r.Context(), validated, dynamicClientTTL); err != nil {
 			writeRegistrationError(w, http.StatusInternalServerError, "server_error", "cannot store client registration")
 			return
@@ -733,17 +730,6 @@ func NewRegistrationHandler(store Store, limiter RegistrationLimiter) http.Handl
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(validated)
 	}
-}
-
-// mustMarshal marshals v, panicking on failure. It is used only for values
-// this package itself constructs (never for attacker-controlled input),
-// where a marshal failure would indicate a programmer error.
-func mustMarshal(v any) []byte {
-	data, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	return data
 }
 
 // writeRegistrationRateLimited writes the response for a registration

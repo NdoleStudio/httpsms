@@ -162,7 +162,7 @@ func TestClientResolverDeadlineIncludesDNS(t *testing.T) {
 }
 
 func TestMetadataUsesPublicCodeFlowDefaults(t *testing.T) {
-	client, err := parseClientDocument([]byte(`{"client_name":"Desktop","redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`))
+	client, err := parseCIMDDocument(testMetadataClientID, []byte(`{"client_id":"https://client.example.com/client.json","client_name":"Desktop","redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"authorization_code"}, client.GrantTypes)
 	assert.Equal(t, []string{"code"}, client.ResponseTypes)
@@ -386,6 +386,29 @@ func TestClientResolverRejectsRedirect(t *testing.T) {
 	require.ErrorIs(t, err, ErrClientMetadataRedirected)
 }
 
+func TestClientResolverNegotiatesHTTP2WithPinnedDialer(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			http.Error(w, "HTTP/2 required", http.StatusHTTPVersionNotSupported)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(validTestClient(testMetadataClientID, []string{"http://127.0.0.1/callback"}))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	local := newLocalizedHTTPClient(t, server).Transport.(*http.Transport)
+	transport := &http.Transport{DialContext: local.DialContext, TLSClientConfig: &tls.Config{
+		RootCAs: local.TLSClientConfig.RootCAs, MinVersion: tls.VersionTLS12,
+	}}
+	resolver := NewClientResolver(&http.Client{Transport: transport}, newClientsTestStore(t))
+	resolver.lookupIP = publicLookupIP
+	_, err := resolver.Resolve(t.Context(), testMetadataClientID, testMetadataSource)
+	require.NoError(t, err)
+}
+
 func TestClientResolverRejectsClientIDMismatch(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -398,6 +421,31 @@ func TestClientResolverRejectsClientIDMismatch(t *testing.T) {
 
 	_, err := resolver.Resolve(context.Background(), testMetadataClientID, testMetadataSource)
 	require.ErrorIs(t, err, ErrClientIDMismatch)
+}
+
+func TestCopilotCLIMetadataSupportsAuthorizationCodeAlongsideDeviceFlow(t *testing.T) {
+	const clientID = "https://github.com/copilot/cli/client-metadata.json"
+	document := []byte(`{
+		"client_id":"https://github.com/copilot/cli/client-metadata.json",
+		"client_name":"GitHub Copilot CLI",
+		"redirect_uris":["http://127.0.0.1/","http://127.0.0.1/callback"],
+		"grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:device_code"],
+		"response_types":["code"],
+		"token_endpoint_auth_method":"none"
+	}`)
+	client, err := parseCIMDDocument(clientID, document)
+	require.NoError(t, err)
+	require.Equal(t, []string{"authorization_code", "refresh_token"}, client.GrantTypes)
+	require.True(t, registeredRedirect(client.RedirectURIs, "http://127.0.0.1:53921/callback"))
+	require.False(t, registeredRedirect(client.RedirectURIs, "http://127.0.0.1:53921/other"))
+
+	// Registration requests, unlike published capabilities, must only ask
+	// this server for grants it implements.
+	handler := NewRegistrationHandler(newClientsTestStore(t), newClientsTestLimiter(t))
+	rec := httptest.NewRecorder()
+	handler(rec, httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(document)))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "unsupported client grant_types")
 }
 
 func TestClientResolverRejectsUnsupportedGrantTypes(t *testing.T) {
