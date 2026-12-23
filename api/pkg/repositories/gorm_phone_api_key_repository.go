@@ -217,12 +217,12 @@ func (repository *gormPhoneAPIKeyRepository) AddPhone(ctx context.Context, phone
 
 		query := `
 UPDATE phone_api_keys
-SET phone_ids = array_append(phone_ids, ?),
+SET phone_ids = array_append(array_remove(phone_ids, ?), ?),
     phone_numbers = array_append(array_remove(phone_numbers, ?), ?)
-WHERE array_position(phone_ids, ?) IS NULL AND id = ?;
+WHERE id = ?;
 `
 		return tx.WithContext(ctx).
-			Exec(query, phone.ID, phone.PhoneNumber, phone.PhoneNumber, phone.ID, phoneAPIKey.ID).
+			Exec(query, phone.ID, phone.ID, phone.PhoneNumber, phone.PhoneNumber, phoneAPIKey.ID).
 			Error
 	})
 	if err != nil {

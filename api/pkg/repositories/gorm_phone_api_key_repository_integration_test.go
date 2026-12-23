@@ -4,7 +4,11 @@ package repositories
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
@@ -17,7 +21,8 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestPhoneAPIKeyRepositoryPhoneBinding(t *testing.T) {
+func newPhoneAPIKeyTestRepository(t *testing.T) (PhoneAPIKeyRepository, *ristretto.Cache[string, entities.AuthContext], func() *entities.PhoneAPIKey) {
+	t.Helper()
 	dsn := os.Getenv("TEST_HEARTBEAT_SQL_DSN")
 	require.NotEmpty(t, dsn)
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{TranslateError: true})
@@ -38,11 +43,16 @@ func TestPhoneAPIKeyRepositoryPhoneBinding(t *testing.T) {
 		require.NoError(t, repository.Create(t.Context(), key))
 		return key
 	}
+	return repository, cache, createKey
+}
+
+func TestPhoneAPIKeyRepositoryPhoneBinding(t *testing.T) {
+	repository, cache, createKey := newPhoneAPIKeyTestRepository(t)
 	owner, other := createKey(), createKey()
-	phone := &entities.Phone{ID: uuid.New(), UserID: userID, PhoneNumber: "+18005550199"}
+	phone := &entities.Phone{ID: uuid.New(), UserID: owner.UserID, PhoneNumber: "+18005550199"}
 	requireBoundToOtherKey := func(key *entities.PhoneAPIKey, want bool) {
 		t.Helper()
-		bound, err := repository.IsPhoneBoundToOtherKey(t.Context(), userID, key.ID, phone.PhoneNumber)
+		bound, err := repository.IsPhoneBoundToOtherKey(t.Context(), key.UserID, key.ID, phone.PhoneNumber)
 		require.NoError(t, err)
 		require.Equal(t, want, bound)
 	}
@@ -77,4 +87,56 @@ func TestPhoneAPIKeyRepositoryPhoneBinding(t *testing.T) {
 	authUser, err = repository.LoadAuthContext(t.Context(), owner.APIKey)
 	require.NoError(t, err)
 	require.Empty(t, authUser.PhoneNumbers)
+}
+
+func TestPhoneAPIKeyRepositoryRestoresReplacedPhoneAfterLateDelete(t *testing.T) {
+	repository, _, createKey := newPhoneAPIKeyTestRepository(t)
+	key := createKey()
+	deleted := &entities.Phone{ID: uuid.New(), UserID: key.UserID, PhoneNumber: "+18005550199"}
+	replacement := &entities.Phone{ID: uuid.New(), UserID: key.UserID, PhoneNumber: deleted.PhoneNumber}
+	addPhone := func(phone *entities.Phone) {
+		t.Helper()
+		added, err := repository.AddPhone(t.Context(), key, phone)
+		require.NoError(t, err)
+		require.True(t, added)
+	}
+
+	addPhone(deleted)
+	addPhone(replacement)
+	require.NoError(t, repository.RemovePhoneByID(t.Context(), key.UserID, deleted.ID, deleted.PhoneNumber))
+	addPhone(replacement)
+
+	stored, err := repository.Load(t.Context(), key.UserID, key.ID)
+	require.NoError(t, err)
+	require.Equal(t, pq.StringArray{replacement.ID.String()}, stored.PhoneIDs)
+	require.Equal(t, pq.StringArray{replacement.PhoneNumber}, stored.PhoneNumbers)
+}
+
+func TestPhoneAPIKeyRepositoryBindsPhoneToOneKeyConcurrently(t *testing.T) {
+	repository, _, createKey := newPhoneAPIKeyTestRepository(t)
+	keys := []*entities.PhoneAPIKey{createKey(), createKey()}
+
+	for round := range 20 {
+		phone := &entities.Phone{ID: uuid.New(), UserID: keys[0].UserID, PhoneNumber: fmt.Sprintf("+180055501%02d", round)}
+		added := make([]bool, len(keys))
+		errs := make([]error, len(keys))
+		start := make(chan struct{})
+		var group sync.WaitGroup
+		for i, key := range keys {
+			group.Go(func() {
+				<-start
+				added[i], errs[i] = repository.AddPhone(t.Context(), key, phone)
+			})
+		}
+		close(start)
+		group.Wait()
+
+		require.NoError(t, errors.Join(errs...))
+		require.NotEqual(t, added[0], added[1])
+		for i, key := range keys {
+			stored, err := repository.Load(t.Context(), key.UserID, key.ID)
+			require.NoError(t, err)
+			require.Equal(t, added[i], slices.Contains(stored.PhoneNumbers, phone.PhoneNumber))
+		}
+	}
 }
