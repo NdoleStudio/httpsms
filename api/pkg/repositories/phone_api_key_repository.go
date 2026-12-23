@@ -25,11 +25,14 @@ type PhoneAPIKeyRepository interface {
 	// Delete an entities.PhoneAPIKey
 	Delete(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey) error
 
-	// AddPhone adds an entities.Phone to an entities.PhoneAPIKey
-	AddPhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) error
+	// AddPhone adds an entities.Phone to an entities.PhoneAPIKey. It returns false if the phone is bound to another key.
+	AddPhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) (bool, error)
 
 	// RemovePhone removes an entities.Phone to an entities.PhoneAPIKey
 	RemovePhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) error
+
+	// IsPhoneBoundToOtherKey checks if a phone number is bound to an entities.PhoneAPIKey of the user other than phoneAPIKeyID
+	IsPhoneBoundToOtherKey(ctx context.Context, userID entities.UserID, phoneAPIKeyID uuid.UUID, phoneNumber string) (bool, error)
 
 	// CountByUser returns the number of phone API keys owned by a user
 	CountByUser(ctx context.Context, userID entities.UserID) (int, error)

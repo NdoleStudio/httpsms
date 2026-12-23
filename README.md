@@ -231,6 +231,8 @@ GCP_PROJECT_ID=
 CLOUDFLARE_TURNSTILE_SECRET_KEY=
 ```
 
+- If your webhooks, 3CX integration or phone adapters run on a private network (e.g. `localhost`, `192.168.x.x` or a Docker hostname), or the API needs an HTTP proxy to reach them, set `OUTBOUND_HTTP_ALLOW_PRIVATE_NETWORKS=true`. These requests can only reach public addresses by default.
+
 - Don't bother about the `EVENTS_QUEUE_USER_API_KEY` and `EVENTS_QUEUE_USER_ID` settings. We will set that up later.
 
 ### 6. Build and Run

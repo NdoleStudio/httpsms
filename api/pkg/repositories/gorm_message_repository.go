@@ -262,7 +262,7 @@ func (repository *gormMessageRepository) IncreaseSendAttemptCount(ctx context.Co
 }
 
 // GetOutstanding fetches messages that still to be sent to the phone
-func (repository *gormMessageRepository) GetOutstanding(ctx context.Context, userID entities.UserID, messageID uuid.UUID, phoneNumbers []string) (*entities.Message, error) {
+func (repository *gormMessageRepository) GetOutstanding(ctx context.Context, authUser entities.AuthContext, messageID uuid.UUID) (*entities.Message, error) {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
@@ -272,11 +272,11 @@ func (repository *gormMessageRepository) GetOutstanding(ctx context.Context, use
 		func(tx *gorm.DB) error {
 			query := tx.WithContext(ctx).Model(message).
 				Clauses(clause.Returning{}).
-				Where("user_id = ?", userID).
+				Where("user_id = ?", authUser.ID).
 				Where("id = ?", messageID)
 
-			if len(phoneNumbers) > 0 {
-				query = query.Where("owner IN ?", phoneNumbers)
+			if authUser.PhoneAPIKeyID != nil {
+				query = query.Where("owner IN ?", authUser.PhoneNumbers)
 			}
 
 			return query.Where(repository.db.Where("status = ?", entities.MessageStatusScheduled).Or("status = ?", entities.MessageStatusPending).Or("status = ?", entities.MessageStatusExpired)).
@@ -284,15 +284,15 @@ func (repository *gormMessageRepository) GetOutstanding(ctx context.Context, use
 		},
 	)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(err, ErrCodeNotFound, "outstanding message with ID [%s] and userID [%s] does not exist", messageID, userID))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(err, ErrCodeNotFound, "outstanding message with ID [%s] and userID [%s] does not exist", messageID, authUser.ID))
 	}
 
 	if err != nil {
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot fetch outstanding message with userID [%s] and messageID [%s]", userID, messageID))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot fetch outstanding message with userID [%s] and messageID [%s]", authUser.ID, messageID))
 	}
 
 	if message == nil || message.ID == uuid.Nil {
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCodef(ErrCodeNotFound, "outstanding message with ID [%s] and userID [%s] does not exist", messageID, userID))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCodef(ErrCodeNotFound, "outstanding message with ID [%s] and userID [%s] does not exist", messageID, authUser.ID))
 	}
 
 	return message, nil

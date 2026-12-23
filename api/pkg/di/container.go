@@ -67,6 +67,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/cors"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/httpclient"
 	"github.com/NdoleStudio/httpsms/pkg/listeners"
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
 	"github.com/NdoleStudio/httpsms/pkg/services"
@@ -716,20 +717,13 @@ func (container *Container) FCMClient() services.FCMClient {
 	return services.NewFirebaseFCMClient(messagingClient)
 }
 
-// NotificationHTTPClient creates the OpenTelemetry-instrumented client for phone notification adapters.
-func (container *Container) NotificationHTTPClient() *http.Client {
-	return &http.Client{
-		Transport: container.HTTPRoundTripperWithoutRetry("phone_notification_http"),
-	}
-}
-
 // PhoneNotificationClients creates notification clients keyed by phone transport.
 func (container *Container) PhoneNotificationClients() map[entities.NotificationTransport]services.FCMClient {
 	return map[entities.NotificationTransport]services.FCMClient{
 		entities.NotificationTransportFCM: container.FCMClient(),
 		entities.NotificationTransportHTTP: services.NewHTTPNotificationSender(
 			container.Logger(),
-			container.NotificationHTTPClient(),
+			container.SSRFSafeHTTPClient("phone_notification_http"),
 		),
 	}
 }
@@ -1176,10 +1170,7 @@ func (container *Container) WebhookService() (service *services.WebhookService) 
 	return services.NewWebhookService(
 		container.Logger(),
 		container.Tracer(),
-		&http.Client{
-			Timeout:   6 * time.Second,
-			Transport: container.HTTPRoundTripperWithoutRetry("webhook"),
-		},
+		container.SSRFSafeHTTPClient("webhook"),
 		container.WebhookRepository(),
 		container.EventDispatcher(),
 	)
@@ -1191,7 +1182,7 @@ func (container *Container) Integration3CXService() (service *services.Integrati
 	return services.NewIntegration3CXService(
 		container.Logger(),
 		container.Tracer(),
-		container.HTTPClient("integration_3cx"),
+		container.SSRFSafeRetryHTTPClient("integration_3cx"),
 		container.Integration3CXRepository(),
 	)
 }
@@ -1201,25 +1192,44 @@ func (container *Container) HTTPClient(name string) *http.Client {
 	container.logger.Debug(fmt.Sprintf("creating %s %T", name, http.DefaultClient))
 	return &http.Client{
 		Timeout:   60 * time.Second,
-		Transport: container.HTTPRoundTripper(name),
+		Transport: container.HTTPRoundTripper(name, container.RetryHTTPClient().StandardClient().Transport),
 	}
 }
 
-// HTTPRoundTripper creates an open telemetry http.RoundTripper
-func (container *Container) HTTPRoundTripper(name string) http.RoundTripper {
-	container.logger.Debug(fmt.Sprintf("Debug: initializing %s %T", name, http.DefaultTransport))
-	return otelroundtripper.New(
-		otelroundtripper.WithName(name),
-		otelroundtripper.WithParent(container.RetryHTTPRoundTripper()),
-		otelroundtripper.WithMeter(otel.GetMeterProvider().Meter(container.projectID)),
-	)
+// SSRFSafeHTTPClient creates a http.Client without retries for requests to URLs supplied by users
+func (container *Container) SSRFSafeHTTPClient(name string) *http.Client {
+	container.logger.Debug(fmt.Sprintf("creating SSRF safe %s %T", name, http.DefaultClient))
+	return &http.Client{
+		Timeout:   6 * time.Second,
+		Transport: container.HTTPRoundTripper(name, container.SSRFSafeTransport()),
+	}
 }
 
-// HTTPRoundTripperWithoutRetry creates an open telemetry http.RoundTripper without retry
-func (container *Container) HTTPRoundTripperWithoutRetry(name string) http.RoundTripper {
-	container.logger.Debug(fmt.Sprintf("Debug: initializing %s %T", name, http.DefaultTransport))
+// SSRFSafeRetryHTTPClient creates a http.Client with retries for requests to URLs supplied by users
+func (container *Container) SSRFSafeRetryHTTPClient(name string) *http.Client {
+	container.logger.Debug(fmt.Sprintf("creating SSRF safe retry %s %T", name, http.DefaultClient))
+	retryClient := container.RetryHTTPClient()
+	retryClient.HTTPClient.Transport = container.SSRFSafeTransport()
+	return &http.Client{
+		Timeout:   60 * time.Second,
+		Transport: container.HTTPRoundTripper(name, retryClient.StandardClient().Transport),
+	}
+}
+
+// SSRFSafeTransport creates a http.RoundTripper which only connects to private networks when the operator allows it
+func (container *Container) SSRFSafeTransport() http.RoundTripper {
+	if os.Getenv("OUTBOUND_HTTP_ALLOW_PRIVATE_NETWORKS") == "true" {
+		return http.DefaultTransport
+	}
+	return httpclient.NewSSRFSafeTransport()
+}
+
+// HTTPRoundTripper creates an open telemetry http.RoundTripper
+func (container *Container) HTTPRoundTripper(name string, parent http.RoundTripper) http.RoundTripper {
+	container.logger.Debug(fmt.Sprintf("Debug: initializing %s %T", name, parent))
 	return otelroundtripper.New(
 		otelroundtripper.WithName(name),
+		otelroundtripper.WithParent(parent),
 		otelroundtripper.WithMeter(otel.GetMeterProvider().Meter(container.projectID)),
 	)
 }
@@ -1235,13 +1245,13 @@ func (container *Container) OtelResources(version string, namespace string) *res
 	)
 }
 
-// RetryHTTPRoundTripper creates a retryable http.RoundTripper
-func (container *Container) RetryHTTPRoundTripper() http.RoundTripper {
-	container.logger.Debug(fmt.Sprintf("initializing retry %T", http.DefaultTransport))
+// RetryHTTPClient creates a retryablehttp.Client
+func (container *Container) RetryHTTPClient() *retryablehttp.Client {
 	retryClient := retryablehttp.NewClient()
+	container.logger.Debug(fmt.Sprintf("initializing %T", retryClient))
 	retryClient.Logger = container.Logger()
 	retryClient.RetryMax = 2
-	return retryClient.StandardClient().Transport
+	return retryClient
 }
 
 // PhoneService creates a new instance of services.PhoneService
@@ -1438,6 +1448,7 @@ func (container *Container) PhoneHandler() (handler *handlers.PhoneHandler) {
 		container.Logger(),
 		container.Tracer(),
 		container.PhoneService(),
+		container.PhoneAPIKeyService(),
 		container.PhoneHandlerValidator(),
 	)
 }

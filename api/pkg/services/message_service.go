@@ -63,11 +63,10 @@ func NewMessageService(
 
 // MessageGetOutstandingParams parameters for sending a new message
 type MessageGetOutstandingParams struct {
-	Source       string
-	UserID       entities.UserID
-	PhoneNumbers []string
-	Timestamp    time.Time
-	MessageID    uuid.UUID
+	Source    string
+	AuthUser  entities.AuthContext
+	Timestamp time.Time
+	MessageID uuid.UUID
 }
 
 // GetOutstanding fetches messages that still to be sent to the phone
@@ -77,7 +76,7 @@ func (service *MessageService) GetOutstanding(ctx context.Context, params Messag
 
 	ctxLogger := service.tracer.CtxLogger(service.logger, span)
 
-	message, err := service.repository.GetOutstanding(ctx, params.UserID, params.MessageID, params.PhoneNumbers)
+	message, err := service.repository.GetOutstanding(ctx, params.AuthUser, params.MessageID)
 	if err != nil {
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(err, stacktrace.GetCode(err), "could not fetch outstanding messages with params [%s]", spew.Sdump(params)))
 	}

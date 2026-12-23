@@ -17,10 +17,11 @@ import (
 // PhoneHandler handles phone http requests.
 type PhoneHandler struct {
 	handler
-	logger    telemetry.Logger
-	tracer    telemetry.Tracer
-	service   *services.PhoneService
-	validator *validators.PhoneHandlerValidator
+	logger             telemetry.Logger
+	tracer             telemetry.Tracer
+	service            *services.PhoneService
+	phoneAPIKeyService *services.PhoneAPIKeyService
+	validator          *validators.PhoneHandlerValidator
 }
 
 // NewPhoneHandler creates a new PhoneHandler
@@ -28,13 +29,15 @@ func NewPhoneHandler(
 	logger telemetry.Logger,
 	tracer telemetry.Tracer,
 	service *services.PhoneService,
+	phoneAPIKeyService *services.PhoneAPIKeyService,
 	validator *validators.PhoneHandlerValidator,
 ) (h *PhoneHandler) {
 	return &PhoneHandler{
-		logger:    logger.WithService(fmt.Sprintf("%T", h)),
-		tracer:    tracer,
-		validator: validator,
-		service:   service,
+		logger:             logger.WithService(fmt.Sprintf("%T", h)),
+		tracer:             tracer,
+		validator:          validator,
+		service:            service,
+		phoneAPIKeyService: phoneAPIKeyService,
 	}
 }
 
@@ -201,7 +204,18 @@ func (h *PhoneHandler) UpsertFCMToken(c fiber.Ctx) error {
 		return h.responseUnprocessableEntity(c, errors, "validation errors while updating phones")
 	}
 
-	phone, err := h.service.UpsertFCMToken(ctx, request.ToPhoneFCMTokenParams(h.userFromContext(c), c.OriginalURL()))
+	authUser := h.userFromContext(c)
+	allowed, err := h.phoneAPIKeyService.CanRegisterPhone(ctx, authUser, request.PhoneNumber)
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot authorize user [%s] to register phone number [%s]", authUser.ID, request.PhoneNumber))
+		return h.responseInternalServerError(c)
+	}
+	if !allowed {
+		ctxLogger.Warn(stacktrace.NewErrorf("phone API Key ID [%s] is not authorized to register phone number [%s]", authUser.PhoneAPIKeyID, request.PhoneNumber))
+		return h.responsePhoneAPIKeyUnauthorized(c, request.PhoneNumber, authUser)
+	}
+
+	phone, err := h.service.UpsertFCMToken(ctx, request.ToPhoneFCMTokenParams(authUser, c.OriginalURL()))
 	if err != nil {
 		ctxLogger.Error(stacktrace.Propagatef(err, "cannot delete phones with params [%+#v]", request))
 		return h.responseInternalServerError(c)

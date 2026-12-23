@@ -103,6 +103,7 @@ func (service *Integration3CXService) sendNotification(ctx context.Context, even
 	response, err := service.client.Do(request)
 	if err != nil {
 		ctxLogger.Error(service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot send [%s] event to [3cx] webhook [%s] for user [%s]", event.Type(), integration.WebhookURL, integration.UserID)))
+		return
 	}
 	defer func() {
 		err = response.Body.Close()

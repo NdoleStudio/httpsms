@@ -28,6 +28,9 @@ import (
 	"github.com/lib/pq"
 )
 
+// maxWebhookErrorBodyBytes limits how much of a failed webhook response is included in the error message.
+const maxWebhookErrorBodyBytes = 4096
+
 // WebhookService is responsible for handling webhooks
 type WebhookService struct {
 	service
@@ -361,7 +364,7 @@ func (service *WebhookService) handleWebhookSendFailed(ctx context.Context, even
 		payload.HTTPResponseStatusCode = &response.StatusCode
 		payload.ErrorMessage = http.StatusText(response.StatusCode)
 
-		body, err := io.ReadAll(response.Body)
+		body, err := io.ReadAll(io.LimitReader(response.Body, maxWebhookErrorBodyBytes))
 		if err == nil && len(body) > 0 {
 			payload.ErrorMessage = string(body)
 		}

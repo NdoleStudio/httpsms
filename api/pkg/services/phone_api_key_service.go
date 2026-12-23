@@ -159,6 +159,22 @@ func (service *PhoneAPIKeyService) DeleteAllForUser(ctx context.Context, userID 
 	return nil
 }
 
+// CanRegisterPhone checks that a phone number is not already bound to a different phone API key.
+func (service *PhoneAPIKeyService) CanRegisterPhone(ctx context.Context, authUser entities.AuthContext, phoneNumber string) (bool, error) {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	if authUser.PhoneAPIKeyID == nil {
+		return true, nil
+	}
+
+	bound, err := service.repository.IsPhoneBoundToOtherKey(ctx, authUser.ID, *authUser.PhoneAPIKeyID, phoneNumber)
+	if err != nil {
+		return false, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot check if phone API key [%s] can register phone number [%s]", authUser.PhoneAPIKeyID, phoneNumber))
+	}
+	return !bound, nil
+}
+
 // AddPhone adds a phone to the phone API key
 func (service *PhoneAPIKeyService) AddPhone(ctx context.Context, userID entities.UserID, phoneAPIKeyID uuid.UUID, phoneID uuid.UUID) error {
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
@@ -174,8 +190,14 @@ func (service *PhoneAPIKeyService) AddPhone(ctx context.Context, userID entities
 		return stacktrace.Propagatef(err, "cannot load [%T] with ID [%s] for user [%s]", &entities.PhoneAPIKey{}, phoneAPIKeyID, userID.String())
 	}
 
-	if err = service.repository.AddPhone(ctx, phoneAPIKey, phone); err != nil {
+	added, err := service.repository.AddPhone(ctx, phoneAPIKey, phone)
+	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot add [%T] with ID [%s] to phone API key with ID [%s] for user [%s]", phone, phone.ID, phoneAPIKey.ID, userID))
+	}
+
+	if !added {
+		ctxLogger.Warn(stacktrace.NewErrorf("phone with ID [%s] is bound to another phone API key, not adding it to key [%s] for user [%s]", phone.ID, phoneAPIKey.ID, userID))
+		return nil
 	}
 
 	ctxLogger.Info(fmt.Sprintf("added [%T] with ID [%s] to [%T] with ID [%s] for user ID [%s]", phone, phone.ID, phoneAPIKey, phoneAPIKeyID, userID))
