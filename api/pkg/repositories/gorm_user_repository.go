@@ -42,6 +42,10 @@ func NewGormUserRepository(
 	}
 }
 
+func userAPIKeyCacheKey(apiKey string) string {
+	return "user-key:" + apiKey
+}
+
 // Delete deletes a user
 func (repository *gormUserRepository) Delete(ctx context.Context, user *entities.User) error {
 	ctx, span := repository.tracer.Start(ctx)
@@ -86,7 +90,7 @@ func (repository *gormUserRepository) RotateAPIKey(ctx context.Context, userID e
 		// Flush pending ristretto Set operations before Del to avoid a
 		// buffered Set re-adding the entry after removal.
 		repository.cache.Wait()
-		repository.cache.Del(oldAPIKey)
+		repository.cache.Del(userAPIKeyCacheKey(oldAPIKey))
 	}
 
 	return user, nil
@@ -158,7 +162,8 @@ func (repository *gormUserRepository) LoadAuthContext(ctx context.Context, apiKe
 	ctx, span, ctxLogger := repository.tracer.StartWithLogger(ctx, repository.logger)
 	defer span.End()
 
-	if authUser, found := repository.cache.Get(apiKey); found {
+	key := userAPIKeyCacheKey(apiKey)
+	if authUser, found := repository.cache.Get(key); found {
 		if authUser.IsNoop() {
 			return authUser, repository.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("user with api key [%s] does not exist", apiKey))
 		}
@@ -168,7 +173,7 @@ func (repository *gormUserRepository) LoadAuthContext(ctx context.Context, apiKe
 	user := new(entities.User)
 	err := repository.db.WithContext(ctx).Where("api_key = ?", apiKey).First(user).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		repository.cache.SetWithTTL(apiKey, entities.AuthContext{}, 1, 2*time.Hour)
+		repository.cache.SetWithTTL(key, entities.AuthContext{}, 1, 2*time.Hour)
 
 		return entities.AuthContext{}, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(err, ErrCodeNotFound, "user with api key [%s] does not exist", apiKey))
 	}
@@ -182,7 +187,7 @@ func (repository *gormUserRepository) LoadAuthContext(ctx context.Context, apiKe
 		Email: user.Email,
 	}
 
-	if result := repository.cache.SetWithTTL(apiKey, authUser, 1, 2*time.Hour); !result {
+	if result := repository.cache.SetWithTTL(key, authUser, 1, 2*time.Hour); !result {
 		ctxLogger.Error(repository.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("cannot cache [%T] with ID [%s] and result [%t]", authUser, user.ID, result)))
 	}
 

@@ -1024,7 +1024,8 @@ func TestMCPCreatePhoneAPIKey(t *testing.T) {
 	require.NotEmpty(t, output.ID)
 	assert.True(t, output.Sensitive, "a freshly minted key must be marked sensitive")
 	assert.True(t, strings.HasPrefix(output.APIKey, "pk_"), "phone API key %q must carry the pk_ prefix", firstChars(output.APIKey, 3))
-	assert.Contains(t, toolResultText(result), "will not be shown again")
+	assert.True(t, strings.Contains(toolResultText(result), "will not be shown again"))
+	assert.True(t, strings.Contains(toolResultText(result), output.APIKey), "text-only clients must receive the phone key")
 
 	// The minted key must actually authenticate a phone against the API.
 	phoneNumber := randomPhoneNumber()
@@ -1231,6 +1232,7 @@ func TestMCPRotateUserAPIKeyLegacyConfirmation(t *testing.T) {
 	assert.False(t, rotated.User.APIKey == previousAPIKey, "the rotated primary key must differ from the previous one")
 	assert.True(t, rotated.Sensitive)
 	assert.Contains(t, rotated.Warning, "invalidated")
+	assert.True(t, strings.Contains(toolResultText(confirmed), rotated.User.APIKey), "text-only clients must receive the replacement key")
 
 	assertAPIKeyRejected(t, previousAPIKey, "the previous primary API key must stop working")
 	assertAPIKeyAccepted(t, rotated.User.APIKey, "the replacement primary API key must work")

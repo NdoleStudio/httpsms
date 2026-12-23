@@ -1,5 +1,3 @@
-import { getAuth } from 'firebase/auth'
-
 interface Consent {
   client_name: string
   redirect_uri: string
@@ -7,7 +5,9 @@ interface Consent {
 }
 
 export function useOAuthConsent(enabled = true) {
-  const account = useAuthStore().authUser
+  const authStore = useAuthStore()
+  const account = authStore.authUser
+  const { $firebaseAuth } = useNuxtApp()
   const transaction = useRoute().hash.slice(1)
   const baseUrl = useRuntimeConfig().public.mcpBaseUrl
   const details = ref<Consent>()
@@ -73,16 +73,32 @@ export function useOAuthConsent(enabled = true) {
       if (decision === 'deny') {
         body.set('denied', '1')
       } else {
-        const user = getAuth().currentUser
-        const token = await user?.getIdToken()
+        const user = $firebaseAuth.currentUser
+        const accountChanged =
+          'Your account changed. Reload the page to review access.'
         if (
           !user ||
-          !token ||
           user.uid !== account?.id ||
-          getAuth().currentUser !== user
+          authStore.authUser?.id !== user.uid
         ) {
-          error.value =
-            'Your account changed. Reload the page to review access.'
+          error.value = accountChanged
+          return
+        }
+        // The blank consent layout skips the dashboard's first-login provisioning.
+        try {
+          await authStore.loadUser(controller.signal)
+        } catch {
+          error.value = 'Could not load your httpSMS account. Please try again.'
+          return
+        }
+        const token = await user.getIdToken()
+        if (
+          !token ||
+          authStore.user?.id !== user.uid ||
+          authStore.authUser?.id !== user.uid ||
+          $firebaseAuth.currentUser !== user
+        ) {
+          error.value = accountChanged
           return
         }
         body.set('id_token', token)

@@ -35,6 +35,7 @@ type UserService struct {
 	plunkClient        *plunk.Client
 	httpClient         *http.Client
 	stripe             *StripeService
+	mcpUsers           *MCPUserCache
 }
 
 // NewUserService creates a new UserService
@@ -50,6 +51,7 @@ func NewUserService(
 	authClient *auth.Client,
 	httpClient *http.Client,
 	stripe *StripeService,
+	mcpUsers *MCPUserCache,
 ) (s *UserService) {
 	return &UserService{
 		logger:             logger.WithService(fmt.Sprintf("%T", s)),
@@ -63,6 +65,7 @@ func NewUserService(
 		plunkClient:        plunkClient,
 		httpClient:         httpClient,
 		stripe:             stripe,
+		mcpUsers:           mcpUsers,
 	}
 }
 
@@ -322,6 +325,9 @@ func (service *UserService) Delete(ctx context.Context, source string, userID en
 	}
 	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not delete user with ID [%s] from the [%T]", userID, service.repository))
+	}
+	if service.mcpUsers != nil {
+		service.mcpUsers.invalidate(userID)
 	}
 
 	ctxLogger.Info(fmt.Sprintf("sucessfully deleted user with ID [%s] in the [%T]", userID, service.repository))

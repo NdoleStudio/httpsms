@@ -21,10 +21,43 @@ import (
 	"github.com/alicebob/miniredis/v2/server"
 	"github.com/gofiber/fiber/v3"
 	"github.com/klauspost/compress/zstd"
+	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestMCPUsersShareAuthCacheWithoutSharingCredentialKeys(t *testing.T) {
+	t.Setenv("ENV", "local")
+	t.Setenv("MCP_AUTH_ISSUER", "https://mcp.example.test")
+	container := NewLiteContainer()
+	t.Cleanup(container.UserRistrettoCache().Close)
+	db, err := gorm.Open(gormlite.Open(":memory:"))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	container.db = db
+	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.PhoneAPIKey{}))
+	require.NoError(t, db.Create(&entities.User{ID: "owner", Email: "owner@example.test", APIKey: "fixture"}).Error)
+
+	ctx := t.Context()
+	users := container.MCPUserCache()
+	identity, err := users.Load(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, entities.UserID("owner"), identity.ID)
+	_, err = container.UserRepository().LoadAuthContext(ctx, "mcp:owner")
+	require.Error(t, err)
+	_, err = container.PhoneAPIKeyRepository().LoadAuthContext(ctx, "mcp:owner")
+	require.Error(t, err)
+
+	require.NoError(t, db.Model(&entities.User{}).Where("id = ?", "owner").Update("email", "updated@example.test").Error)
+	container.UserRistrettoCache().Clear()
+	identity, err = users.Load(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, "updated@example.test", identity.Email)
+}
 
 func TestAxiomFatalFlushesBeforeExit(t *testing.T) {
 	type record struct {

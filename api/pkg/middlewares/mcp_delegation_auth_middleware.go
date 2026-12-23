@@ -5,7 +5,7 @@ import (
 
 	"github.com/NdoleStudio/httpsms/pkg/auth"
 	"github.com/NdoleStudio/httpsms/pkg/entities"
-	"github.com/NdoleStudio/httpsms/pkg/repositories"
+	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/stacktrace"
 	"github.com/gofiber/fiber/v3"
@@ -23,7 +23,7 @@ type MCPTokenVerifier interface {
 // not bound to the requested operation is rejected with 403 directly, instead of falling through
 // to Firebase ID token verification. Malformed or non-MCP bearer tokens continue to the next
 // authentication middleware unchanged.
-func MCPDelegationAuth(logger telemetry.Logger, tracer telemetry.Tracer, verifier MCPTokenVerifier, users repositories.UserRepository) fiber.Handler {
+func MCPDelegationAuth(logger telemetry.Logger, tracer telemetry.Tracer, verifier MCPTokenVerifier, users *services.MCPUserCache) fiber.Handler {
 	logger = logger.WithService("middlewares.MCPDelegationAuth")
 
 	return func(c fiber.Ctx) error {
@@ -56,7 +56,7 @@ func MCPDelegationAuth(logger telemetry.Logger, tracer telemetry.Tracer, verifie
 			return c.Next()
 		}
 
-		c.Locals(ContextKeyAuthUserID, entities.AuthContext{ID: user.ID, Email: user.Email})
+		c.Locals(ContextKeyAuthUserID, user)
 		return c.Next()
 	}
 }

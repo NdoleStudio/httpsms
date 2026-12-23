@@ -270,6 +270,12 @@ an unknown `kid` or after a 15-minute TTL. Fetches are limited to one per
 minute per instance, so an initial request after rotation may fail even
 when the correct key is published. No API restart is required.
 
+The API verifies the delegated token and required scope on every request.
+Successful user ID and email lookups share the API and phone key Ristretto
+cache, under a separate key prefix with a fixed two-minute TTL. Account
+deletion invalidates the local entry immediately; other API instances can
+retain it until expiry. Tokens and permissions are not cached here.
+
 ## Signing-key rotation
 
 This service holds exactly **one** active signing key/`kid` at a time (see
@@ -384,5 +390,6 @@ if you need to restore those bindings too.
   messages: MCP and downstream bearer tokens, Firebase ID tokens,
   authorization codes and refresh tokens, PKCE verifiers, primary and phone
   API keys, and SMS content/attachment payloads. Tool results that return a
-  newly created or rotated key mark it as a sensitive, one-time value and
-  this service never caches it.
+  newly created or rotated key include it in both text and structured
+  content in the same response. Treat both as sensitive. This service
+  never caches the key.

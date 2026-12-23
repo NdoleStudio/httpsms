@@ -41,9 +41,7 @@ type CreatePhoneAPIKeyInput struct {
 }
 
 // CreatePhoneAPIKeyOutput is the output for the create_phone_api_key tool.
-// APIKey is a secret, one-time display value: it is returned only in this
-// structured result and is never logged, traced, or persisted by this
-// service.
+// APIKey is returned in the successful tool response only, never in logs or traces.
 type CreatePhoneAPIKeyOutput struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
@@ -85,7 +83,7 @@ func newCreatePhoneAPIKeyHandler(keys *auth.KeySet, api httpsms.Client, apiToken
 		result := &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{
 				Text: "Store this API key now: it will not be shown again. Configure " +
-					"it in the httpSMS Android app for the intended phone(s).",
+					"it in the httpSMS Android app for the intended phone(s).\n\nAPI key: " + key.APIKey,
 			}},
 		}
 		return result, CreatePhoneAPIKeyOutput{
@@ -109,9 +107,7 @@ type RotateUserAPIKeyInput struct {
 
 // RotateUserAPIKeyOutput is the output for the rotate_user_api_key tool. It
 // contains a confirmation handle for legacy clients or the user after rotation.
-// User.APIKey is a secret, one-time display value: it is returned only in
-// this structured result and is never logged, traced, or persisted by this
-// service.
+// User.APIKey is returned only after confirmation, never in logs or traces.
 type RotateUserAPIKeyOutput struct {
 	// User is the authenticated user's record after rotation, carrying the
 	// brand-new primary API key.
@@ -198,7 +194,7 @@ func newRotateUserAPIKeyHandler(keys *auth.KeySet, api httpsms.Client, apiTokenT
 					"The previous primary API key has been invalidated; update " +
 					"every device or integration (including the httpSMS Android " +
 					"app, if configured with the primary key) that used it with " +
-					"this new key.",
+					"this new key.\n\nAPI key: " + user.APIKey,
 			}},
 		}
 		return result, &RotateUserAPIKeyOutput{

@@ -2,6 +2,7 @@ package middlewares
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,8 +10,10 @@ import (
 
 	"github.com/NdoleStudio/httpsms/pkg/auth"
 	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/stacktrace"
+	"github.com/dgraph-io/ristretto/v2"
 	"github.com/gofiber/fiber/v3"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
@@ -56,8 +59,9 @@ func (stub *mcpDelegationAuthVerifierStub) VerifyRequest(context.Context, string
 // mcpDelegationAuthUserRepositoryStub implements repositories.UserRepository with only Load
 // wired up, which is all MCPDelegationAuth depends on.
 type mcpDelegationAuthUserRepositoryStub struct {
-	user *entities.User
-	err  error
+	user  *entities.User
+	err   error
+	loads int
 }
 
 func (stub *mcpDelegationAuthUserRepositoryStub) Store(context.Context, *entities.User) error {
@@ -73,6 +77,7 @@ func (stub *mcpDelegationAuthUserRepositoryStub) LoadAuthContext(context.Context
 }
 
 func (stub *mcpDelegationAuthUserRepositoryStub) Load(context.Context, entities.UserID) (*entities.User, error) {
+	stub.loads++
 	if stub.err != nil {
 		return nil, stub.err
 	}
@@ -104,8 +109,13 @@ func newMCPDelegationAuthTestApp(t *testing.T, logger *mcpDelegationAuthTestLogg
 
 	tracer := telemetry.NewOtelLogger("test", logger)
 
+	cache, err := ristretto.NewCache(&ristretto.Config[string, entities.AuthContext]{
+		NumCounters: 10000, MaxCost: 1000, BufferItems: 64,
+	})
+	require.NoError(t, err)
+	t.Cleanup(cache.Close)
 	app := fiber.New()
-	app.Use(MCPDelegationAuth(logger, tracer, verifier, users))
+	app.Use(MCPDelegationAuth(logger, tracer, verifier, services.NewMCPUserCache(users, cache)))
 	app.Get("/v1/messages", func(c fiber.Ctx) error {
 		authUser, ok := c.Locals(ContextKeyAuthUserID).(entities.AuthContext)
 		if !ok || authUser.IsNoop() {
@@ -115,6 +125,46 @@ func newMCPDelegationAuthTestApp(t *testing.T, logger *mcpDelegationAuthTestLogg
 	})
 
 	return app
+}
+
+func TestMCPDelegationAuthCachesOnlySuccessfulLookupsBySubject(t *testing.T) {
+	verifier := &mcpDelegationAuthVerifierStub{
+		claims: &auth.MCPClaims{RegisteredClaims: jwt.RegisteredClaims{Subject: "first"}},
+	}
+	users := &mcpDelegationAuthUserRepositoryStub{err: assert.AnError}
+	app := newMCPDelegationAuthTestApp(t, &mcpDelegationAuthTestLogger{}, verifier, users)
+	request := func(status int, expected entities.UserID) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/messages", nil)
+		req.Header.Set("Authorization", "Bearer delegated-token")
+		resp, err := app.Test(req, fiber.TestConfig{Timeout: time.Second})
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, resp.Body.Close()) }()
+		require.Equal(t, status, resp.StatusCode)
+		if status == http.StatusOK {
+			var identity entities.AuthContext
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&identity))
+			assert.Equal(t, expected, identity.ID)
+			assert.Equal(t, string(expected)+"@example.com", identity.Email)
+		}
+	}
+
+	request(http.StatusUnauthorized, "")
+	users.err = nil
+	users.user = &entities.User{ID: "first", Email: "first@example.com"}
+	request(http.StatusOK, "first")
+	request(http.StatusOK, "first")
+	require.Equal(t, 2, users.loads)
+
+	verifier.err = stacktrace.NewErrorWithCodef(auth.ErrCodeInsufficientScope, "missing scope")
+	request(http.StatusForbidden, "")
+	verifier.err = nil
+	verifier.claims.Subject = "second"
+	users.user = &entities.User{ID: "second", Email: "second@example.com"}
+	request(http.StatusOK, "second")
+	verifier.claims.Subject = "first"
+	request(http.StatusOK, "first")
+	require.Equal(t, 3, users.loads)
 }
 
 func TestMCPDelegationAuthSetsAuthContext(t *testing.T) {

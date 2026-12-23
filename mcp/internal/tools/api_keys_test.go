@@ -38,7 +38,8 @@ func TestCreatePhoneAPIKeyForwardsOnlyNameAndReturnsTheSecretOnce(t *testing.T) 
 	assert.Equal(t, "android-phone", out.Name)
 	assert.Equal(t, "phone-api-key-secret", out.APIKey)
 	assert.True(t, out.Sensitive)
-	assert.NotEmpty(t, resultText(result), "the result must instruct the user to store the key immediately")
+	assert.Contains(t, resultText(result), "will not be shown again")
+	assert.Contains(t, resultText(result), out.APIKey)
 
 	require.Len(t, stub.createKeyCalls, 1)
 	assert.Equal(t, "android-phone", stub.createKeyCalls[0].Params.Name)
@@ -91,11 +92,7 @@ func TestCreatePhoneAPIKeyToolIsMarkedNotIdempotentAndNotDestructive(t *testing.
 	}
 }
 
-// TestCreatePhoneAPIKeyNeverLeaksSecretOutsideStructuredResult asserts the
-// minted secret appears only in the tool's structured result, never on
-// stdout/stderr (the only "logs" this service can currently produce
-// mid-request; see observability.New for the service-wide JSON logger).
-func TestCreatePhoneAPIKeyNeverLeaksSecretOutsideStructuredResult(t *testing.T) {
+func TestCreatePhoneAPIKeyNeverLogsSecret(t *testing.T) {
 	keys := newTestKeySet(t)
 	ctx := contextWithPrincipal(t, keys, allScopes)
 	const secret = "test-phone-api-key"
@@ -107,7 +104,7 @@ func TestCreatePhoneAPIKeyNeverLeaksSecretOutsideStructuredResult(t *testing.T) 
 		callTool(t, session, "create_phone_api_key", map[string]any{"name": "android-phone"}, &out)
 	})
 
-	require.Equal(t, secret, out.APIKey, "the structured result is the one place the secret must appear")
+	require.Equal(t, secret, out.APIKey)
 	assert.NotContains(t, captured, secret, "the secret must never be written to stdout or stderr")
 }
 
@@ -265,6 +262,9 @@ func TestRotateUserAPIKeyLegacyConfirmationHandleResultMarksNewKeySensitive(t *t
 	assert.True(t, out.Sensitive, "structured output must mark the new key sensitive")
 
 	text := resultText(second)
+	require.NotNil(t, out.User)
+	require.NotEmpty(t, out.User.APIKey)
+	assert.Contains(t, text, out.User.APIKey)
 	assert.Contains(t, text, "will not be shown again", "text content must warn the new key will not be shown again")
 	assert.Contains(t, text, "Store", "text content must instruct the caller to store the new key now")
 }

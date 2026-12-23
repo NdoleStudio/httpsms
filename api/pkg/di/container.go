@@ -99,6 +99,7 @@ type Container struct {
 	contactService        *services.ContactService
 	stripeService         *services.StripeService
 	userRistrettoCache    *ristretto.Cache[string, entities.AuthContext]
+	mcpUserCache          *services.MCPUserCache
 	phoneRistrettoCache   *ristretto.Cache[string, *entities.Phone]
 	contactRistrettoCache *ristretto.Cache[string, services.ContactCacheEntry]
 	inMemoryCache         cache.Cache
@@ -241,7 +242,7 @@ func (container *Container) App() (app *fiber.App) {
 	}
 	app.Use(middlewares.HTTPRequestLogger(container.Tracer(), container.Logger()))
 	if verifier := container.MCPTokenVerifier(); verifier != nil {
-		app.Use(middlewares.MCPDelegationAuth(container.Logger(), container.Tracer(), verifier, container.UserRepository()))
+		app.Use(middlewares.MCPDelegationAuth(container.Logger(), container.Tracer(), verifier, container.MCPUserCache()))
 	}
 	app.Use(middlewares.BearerAuth(container.Logger(), container.Tracer(), container.FirebaseAuthClient()))
 	app.Use(middlewares.APIKeyAuth(container.Logger(), container.Tracer(), container.UserRepository()))
@@ -1313,6 +1314,7 @@ func (container *Container) UserService() (service *services.UserService) {
 		container.FirebaseAuthClient(),
 		container.HTTPClient("lemonsqueezy"),
 		container.StripeService(),
+		container.MCPUserCache(),
 	)
 }
 
@@ -2093,6 +2095,14 @@ func (container *Container) ContactRistrettoCache() *ristretto.Cache[string, ser
 	}
 	container.contactRistrettoCache = ristrettoCache
 	return container.contactRistrettoCache
+}
+
+// MCPUserCache shares delegated identities between authentication and account deletion.
+func (container *Container) MCPUserCache() *services.MCPUserCache {
+	if container.mcpUserCache == nil && os.Getenv("MCP_AUTH_ISSUER") != "" {
+		container.mcpUserCache = services.NewMCPUserCache(container.UserRepository(), container.UserRistrettoCache())
+	}
+	return container.mcpUserCache
 }
 
 // UserRistrettoCache creates an in-memory *ristretto.Cache[string, entities.AuthContext]
