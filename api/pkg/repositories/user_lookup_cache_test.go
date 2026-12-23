@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -21,7 +22,8 @@ func newTestUserLookupCache(t *testing.T) *UserLookupCache {
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 	duration, err := noop.NewMeterProvider().Meter("test").Float64Histogram("cache.redis.lookup.duration")
 	require.NoError(t, err)
-	return NewUserLookupCache(&messageThreadTestLogger{}, client, duration)
+	logger := &messageThreadTestLogger{}
+	return NewUserLookupCache(logger, telemetry.NewOtelLogger("test", logger), client, duration)
 }
 
 type userLookupTestResult struct {

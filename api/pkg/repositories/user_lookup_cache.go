@@ -37,16 +37,16 @@ return 1
 
 // UserLookupCache shares read-only user snapshots between API instances.
 type UserLookupCache struct {
-	*cache.BaseCache
+	*cache.RedisCache
 	logger telemetry.Logger
 	loads  singleflight.Group
 }
 
 // NewUserLookupCache creates a cache using a dedicated, deadline-aware Redis client.
-func NewUserLookupCache(logger telemetry.Logger, client *redis.Client, duration metric.Float64Histogram) *UserLookupCache {
+func NewUserLookupCache(logger telemetry.Logger, tracer telemetry.Tracer, client *redis.Client, duration metric.Float64Histogram) *UserLookupCache {
 	return &UserLookupCache{
-		BaseCache: cache.NewBaseCache(client, duration, "user_lookup"),
-		logger:    logger.WithService(fmt.Sprintf("%T", &UserLookupCache{})),
+		RedisCache: cache.NewRedisCache(tracer, client, duration, "user_lookup"),
+		logger:     logger.WithService(fmt.Sprintf("%T", &UserLookupCache{})),
 	}
 }
 

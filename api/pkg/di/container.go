@@ -2081,7 +2081,7 @@ func (container *Container) UserLookupCache() *repositories.UserLookupCache {
 		if err := redisotel.InstrumentMetrics(container.userLookupRedisClient); err != nil {
 			container.logger.Error(stacktrace.Propagatef(err, "cannot instrument user lookup Redis metrics"))
 		}
-		container.userLookupCache = repositories.NewUserLookupCache(container.Logger(), container.userLookupRedisClient, container.cacheLookupDuration())
+		container.userLookupCache = repositories.NewUserLookupCache(container.Logger(), container.Tracer(), container.userLookupRedisClient, container.cacheLookupDuration())
 	}
 	return container.userLookupCache
 }
