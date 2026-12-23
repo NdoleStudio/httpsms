@@ -38,10 +38,11 @@ func (cache *BaseCache) RedisClient() *redis.Client {
 	return cache.client
 }
 
-// Lookup measures one Redis GET, optionally classifying a returned value.
+// Lookup times one Redis GET, excluding optional value classification.
 func (cache *BaseCache) Lookup(ctx context.Context, key string, classify func(string) LookupResult) (string, LookupResult, error) {
 	start := time.Now()
 	value, err := cache.client.Get(ctx, key).Result()
+	elapsed := time.Since(start)
 	result := LookupHit
 	switch {
 	case errors.Is(err, redis.Nil):
@@ -51,7 +52,7 @@ func (cache *BaseCache) Lookup(ctx context.Context, key string, classify func(st
 	case classify != nil:
 		result = classify(value)
 	}
-	cache.duration.Record(ctx, float64(time.Since(start))/float64(time.Millisecond), metric.WithAttributes(
+	cache.duration.Record(ctx, float64(elapsed)/float64(time.Millisecond), metric.WithAttributes(
 		attribute.String("cache.name", cache.name),
 		attribute.String("cache.result", string(result)),
 	))
