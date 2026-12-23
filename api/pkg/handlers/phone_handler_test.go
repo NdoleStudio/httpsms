@@ -63,8 +63,9 @@ func TestPhoneHandlerUpsertFCMTokenAuthorization(t *testing.T) {
 		lookups         int
 	}{
 		{name: "user API key", boundToOtherKey: true, status: http.StatusOK},
-		{name: "phone bound to the calling key", phoneAPIKeyID: &phoneAPIKeyID, phoneNumbers: []string{phoneNumber}, status: http.StatusOK},
+		{name: "phone bound to the calling key", phoneAPIKeyID: &phoneAPIKeyID, phoneNumbers: []string{phoneNumber}, status: http.StatusOK, lookups: 1},
 		{name: "phone not bound to any key", phoneAPIKeyID: &phoneAPIKeyID, status: http.StatusOK, lookups: 1},
+		{name: "phone moved to another key while the scope is cached", phoneAPIKeyID: &phoneAPIKeyID, phoneNumbers: []string{phoneNumber}, boundToOtherKey: true, status: http.StatusUnauthorized, lookups: 1},
 		{name: "phone bound to another key", phoneAPIKeyID: &phoneAPIKeyID, phoneNumbers: []string{"+18005550100"}, boundToOtherKey: true, status: http.StatusUnauthorized, lookups: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {

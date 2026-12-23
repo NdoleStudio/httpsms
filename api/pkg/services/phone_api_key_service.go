@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/lib/pq"
@@ -165,7 +164,7 @@ func (service *PhoneAPIKeyService) CanRegisterPhone(ctx context.Context, authUse
 	ctx, span := service.tracer.Start(ctx)
 	defer span.End()
 
-	if authUser.PhoneAPIKeyID == nil || slices.Contains(authUser.PhoneNumbers, phoneNumber) {
+	if authUser.PhoneAPIKeyID == nil {
 		return true, nil
 	}
 
@@ -191,8 +190,14 @@ func (service *PhoneAPIKeyService) AddPhone(ctx context.Context, userID entities
 		return stacktrace.Propagatef(err, "cannot load [%T] with ID [%s] for user [%s]", &entities.PhoneAPIKey{}, phoneAPIKeyID, userID.String())
 	}
 
-	if err = service.repository.AddPhone(ctx, phoneAPIKey, phone); err != nil {
+	added, err := service.repository.AddPhone(ctx, phoneAPIKey, phone)
+	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot add [%T] with ID [%s] to phone API key with ID [%s] for user [%s]", phone, phone.ID, phoneAPIKey.ID, userID))
+	}
+
+	if !added {
+		ctxLogger.Warn(stacktrace.NewErrorf("phone with ID [%s] is bound to another phone API key, not adding it to key [%s] for user [%s]", phone.ID, phoneAPIKey.ID, userID))
+		return nil
 	}
 
 	ctxLogger.Info(fmt.Sprintf("added [%T] with ID [%s] to [%T] with ID [%s] for user ID [%s]", phone, phone.ID, phoneAPIKey, phoneAPIKeyID, userID))

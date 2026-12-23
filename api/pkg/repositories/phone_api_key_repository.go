@@ -25,8 +25,8 @@ type PhoneAPIKeyRepository interface {
 	// Delete an entities.PhoneAPIKey
 	Delete(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey) error
 
-	// AddPhone adds an entities.Phone to an entities.PhoneAPIKey
-	AddPhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) error
+	// AddPhone adds an entities.Phone to an entities.PhoneAPIKey. It returns false if the phone is bound to another key.
+	AddPhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) (bool, error)
 
 	// RemovePhone removes an entities.Phone to an entities.PhoneAPIKey
 	RemovePhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) error

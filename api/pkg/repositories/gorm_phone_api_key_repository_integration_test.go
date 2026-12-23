@@ -47,9 +47,21 @@ func TestPhoneAPIKeyRepositoryPhoneBinding(t *testing.T) {
 		require.Equal(t, want, bound)
 	}
 
+	requireAddPhone := func(key *entities.PhoneAPIKey, want bool) {
+		t.Helper()
+		added, err := repository.AddPhone(t.Context(), key, phone)
+		require.NoError(t, err)
+		require.Equal(t, want, added)
+	}
+
 	requireBoundToOtherKey(other, false)
 
-	require.NoError(t, repository.AddPhone(t.Context(), owner, phone))
+	requireAddPhone(owner, true)
+	requireAddPhone(owner, true)
+	requireBoundToOtherKey(owner, false)
+	requireBoundToOtherKey(other, true)
+
+	requireAddPhone(other, false)
 	requireBoundToOtherKey(owner, false)
 	requireBoundToOtherKey(other, true)
 
