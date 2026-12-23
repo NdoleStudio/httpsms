@@ -11,6 +11,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 func newTestUserLookupCache(t *testing.T) *UserLookupCache {
@@ -18,7 +19,9 @@ func newTestUserLookupCache(t *testing.T) *UserLookupCache {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	return NewUserLookupCache(&messageThreadTestLogger{}, client)
+	duration, err := noop.NewMeterProvider().Meter("test").Float64Histogram("cache.redis.lookup.duration")
+	require.NoError(t, err)
+	return NewUserLookupCache(&messageThreadTestLogger{}, client, duration)
 }
 
 type userLookupTestResult struct {
