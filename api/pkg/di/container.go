@@ -122,6 +122,7 @@ func NewLiteContainer() (container *Container) {
 // Close gracefully shuts down container resources
 func (container *Container) Close() {
 	container.closeOnce.Do(func() {
+		container.logger.Info("closing container resources")
 		if container.userLookupRedisClient != nil {
 			if err := container.userLookupRedisClient.Close(); err != nil {
 				container.logger.Error(stacktrace.Propagatef(err, "cannot close user lookup Redis client"))
