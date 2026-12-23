@@ -14,7 +14,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-func TestRedisCache_GetRecordsLookupOutcomes(t *testing.T) {
+func TestRedisCache_GetRecordsLookupOutcomesByCacheName(t *testing.T) {
 	ctx := context.Background()
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
@@ -24,7 +24,16 @@ func TestRedisCache_GetRecordsLookupOutcomes(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, provider.Shutdown(ctx)) })
 	lookups, err := provider.Meter("test").Int64Counter("cache.redis.lookups")
 	require.NoError(t, err)
-	cache := NewRedisCache(telemetry.NewOtelLogger("test", nil), client, lookups)
+	cache := NewRedisCache(telemetry.NewOtelLogger("test", nil), client, lookups, "email_notifications")
+	otherCache := NewRedisCache(telemetry.NewOtelLogger("test", nil), client, lookups, "webhooks")
+	require.Equal(t, map[redisLookupSeries]int64{
+		{"email_notifications", "hit"}:   0,
+		{"email_notifications", "miss"}:  0,
+		{"email_notifications", "error"}: 0,
+		{"webhooks", "hit"}:              0,
+		{"webhooks", "miss"}:             0,
+		{"webhooks", "error"}:            0,
+	}, redisLookupCounts(t, reader))
 
 	require.NoError(t, cache.Set(ctx, "present", "value", time.Minute))
 	require.NoError(t, cache.Set(ctx, "empty", "", time.Minute))
@@ -42,6 +51,8 @@ func TestRedisCache_GetRecordsLookupOutcomes(t *testing.T) {
 	value, err := cache.Get(ctx, "missing")
 	require.Empty(t, value)
 	require.True(t, errors.Is(err, redis.Nil))
+	_, err = otherCache.Get(ctx, "other-missing")
+	require.True(t, errors.Is(err, redis.Nil))
 	server.FastForward(time.Minute)
 	_, err = cache.Get(ctx, "present")
 	require.True(t, errors.Is(err, redis.Nil))
@@ -50,9 +61,25 @@ func TestRedisCache_GetRecordsLookupOutcomes(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, errors.Is(err, redis.Nil))
 
+	require.Equal(t, map[redisLookupSeries]int64{
+		{"email_notifications", "hit"}:   3,
+		{"email_notifications", "miss"}:  2,
+		{"email_notifications", "error"}: 1,
+		{"webhooks", "hit"}:              0,
+		{"webhooks", "miss"}:             1,
+		{"webhooks", "error"}:            0,
+	}, redisLookupCounts(t, reader))
+}
+
+type redisLookupSeries struct {
+	name, result string
+}
+
+func redisLookupCounts(t *testing.T, reader *sdkmetric.ManualReader) map[redisLookupSeries]int64 {
+	t.Helper()
 	var data metricdata.ResourceMetrics
-	require.NoError(t, reader.Collect(ctx, &data))
-	counts := make(map[string]int64)
+	require.NoError(t, reader.Collect(context.Background(), &data))
+	counts := make(map[redisLookupSeries]int64)
 	for _, scope := range data.ScopeMetrics {
 		for _, m := range scope.Metrics {
 			if m.Name != "cache.redis.lookups" {
@@ -62,12 +89,14 @@ func TestRedisCache_GetRecordsLookupOutcomes(t *testing.T) {
 			require.True(t, ok)
 			require.True(t, sum.IsMonotonic)
 			for _, point := range sum.DataPoints {
-				require.Equal(t, 1, point.Attributes.Len(), "cache keys must not be metric attributes")
+				require.Equal(t, 2, point.Attributes.Len(), "only cache name and outcome should be metric attributes")
+				name, ok := point.Attributes.Value("cache.name")
+				require.True(t, ok)
 				outcome, ok := point.Attributes.Value("cache.result")
 				require.True(t, ok)
-				counts[outcome.AsString()] += point.Value
+				counts[redisLookupSeries{name.AsString(), outcome.AsString()}] += point.Value
 			}
 		}
 	}
-	require.Equal(t, map[string]int64{"hit": 3, "miss": 2, "error": 1}, counts)
+	return counts
 }
