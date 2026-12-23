@@ -1,0 +1,107 @@
+package handlers
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/httpsms/pkg/middlewares"
+	"github.com/NdoleStudio/httpsms/pkg/repositories"
+	"github.com/NdoleStudio/httpsms/pkg/services"
+	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/NdoleStudio/httpsms/pkg/validators"
+	"github.com/gofiber/fiber/v3"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type phoneHandlerPhoneRepositoryStub struct {
+	repositories.PhoneRepository
+	saved bool
+}
+
+func (stub *phoneHandlerPhoneRepositoryStub) Load(_ context.Context, userID entities.UserID, phoneNumber string) (*entities.Phone, error) {
+	return &entities.Phone{ID: uuid.New(), UserID: userID, PhoneNumber: phoneNumber}, nil
+}
+
+func (stub *phoneHandlerPhoneRepositoryStub) Save(context.Context, *entities.Phone) error {
+	stub.saved = true
+	return nil
+}
+
+type phoneHandlerAPIKeyRepositoryStub struct {
+	repositories.PhoneAPIKeyRepository
+	boundToOtherKey bool
+	lookups         int
+}
+
+func (stub *phoneHandlerAPIKeyRepositoryStub) IsPhoneBoundToOtherKey(context.Context, entities.UserID, uuid.UUID, string) (bool, error) {
+	stub.lookups++
+	return stub.boundToOtherKey, nil
+}
+
+type phoneHandlerQueueStub struct{}
+
+func (phoneHandlerQueueStub) Enqueue(context.Context, *services.PushQueueTask, time.Duration) (string, error) {
+	return "", nil
+}
+
+func TestPhoneHandlerUpsertFCMTokenAuthorization(t *testing.T) {
+	const phoneNumber = "+18005550199"
+	phoneAPIKeyID := uuid.New()
+	for _, test := range []struct {
+		name            string
+		phoneAPIKeyID   *uuid.UUID
+		phoneNumbers    []string
+		boundToOtherKey bool
+		status          int
+		lookups         int
+	}{
+		{name: "user API key", boundToOtherKey: true, status: http.StatusOK},
+		{name: "phone bound to the calling key", phoneAPIKeyID: &phoneAPIKeyID, phoneNumbers: []string{phoneNumber}, status: http.StatusOK, lookups: 1},
+		{name: "phone not bound to any key", phoneAPIKeyID: &phoneAPIKeyID, status: http.StatusOK, lookups: 1},
+		{name: "phone moved to another key while the scope is cached", phoneAPIKeyID: &phoneAPIKeyID, phoneNumbers: []string{phoneNumber}, boundToOtherKey: true, status: http.StatusUnauthorized, lookups: 1},
+		{name: "phone bound to another key", phoneAPIKeyID: &phoneAPIKeyID, phoneNumbers: []string{"+18005550100"}, boundToOtherKey: true, status: http.StatusUnauthorized, lookups: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logger := &messageThreadHandlerNoopLogger{}
+			tracer := telemetry.NewOtelLogger("test", logger)
+			phoneRepository := &phoneHandlerPhoneRepositoryStub{}
+			phoneAPIKeyRepository := &phoneHandlerAPIKeyRepositoryStub{boundToOtherKey: test.boundToOtherKey}
+			dispatcher := services.NewEventDispatcher(logger, tracer, nil, phoneHandlerQueueStub{}, services.PushQueueConfig{})
+			handler := NewPhoneHandler(
+				logger,
+				tracer,
+				services.NewPhoneService(logger, tracer, phoneRepository, dispatcher),
+				services.NewPhoneAPIKeyService(logger, tracer, phoneRepository, phoneAPIKeyRepository),
+				validators.NewPhoneHandlerValidator(logger, tracer, nil),
+			)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Locals(middlewares.ContextKeyAuthUserID, entities.AuthContext{
+					ID:            "user-id",
+					Email:         "user@example.com",
+					PhoneAPIKeyID: test.phoneAPIKeyID,
+					PhoneNumbers:  test.phoneNumbers,
+				})
+				return c.Next()
+			})
+			handler.RegisterPhoneAPIKeyRoutes(app)
+			request := httptest.NewRequest(http.MethodPut, "/v1/phones/fcm-token", strings.NewReader(`{"phone_number":"`+phoneNumber+`","fcm_token":"token","sim":"SIM1"}`))
+			request.Header.Set("Content-Type", "application/json")
+
+			response, err := app.Test(request)
+
+			require.NoError(t, err)
+			defer response.Body.Close()
+			assert.Equal(t, test.status, response.StatusCode)
+			assert.Equal(t, test.status == http.StatusOK, phoneRepository.saved)
+			assert.Equal(t, test.lookups, phoneAPIKeyRepository.lookups)
+		})
+	}
+}

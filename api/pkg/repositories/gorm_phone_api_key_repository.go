@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/cockroachdb/cockroach-go/v2/crdb/crdbgorm"
@@ -13,7 +14,9 @@ import (
 	"github.com/NdoleStudio/stacktrace"
 	"github.com/dgraph-io/ristretto/v2"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // gormPhoneAPIKeyRepository is responsible for persisting entities.PhoneAPIKey
@@ -75,6 +78,25 @@ func (repository *gormPhoneAPIKeyRepository) CountByUser(ctx context.Context, us
 	}
 
 	return int(count), nil
+}
+
+// IsPhoneBoundToOtherKey checks if a phone number is bound to an entities.PhoneAPIKey of the user other than phoneAPIKeyID
+func (repository *gormPhoneAPIKeyRepository) IsPhoneBoundToOtherKey(ctx context.Context, userID entities.UserID, phoneAPIKeyID uuid.UUID, phoneNumber string) (bool, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	var count int64
+	err := repository.db.WithContext(ctx).
+		Model(&entities.PhoneAPIKey{}).
+		Where("user_id = ?", userID).
+		Where("id <> ?", phoneAPIKeyID).
+		Where("phone_numbers @> ?", pq.StringArray{phoneNumber}).
+		Count(&count).Error
+	if err != nil {
+		return false, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot check if phone number [%s] is bound to a key other than [%s] for user [%s]", phoneNumber, phoneAPIKeyID, userID))
+	}
+
+	return count > 0, nil
 }
 
 // Load an entities.PhoneAPIKey based on the entities.UserID
@@ -169,44 +191,46 @@ func (repository *gormPhoneAPIKeyRepository) Delete(ctx context.Context, phoneAP
 	return nil
 }
 
-func (repository *gormPhoneAPIKeyRepository) AddPhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) error {
+func (repository *gormPhoneAPIKeyRepository) AddPhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) (bool, error) {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
+	var added bool
 	err := crdbgorm.ExecuteTx(ctx, repository.db, nil, func(tx *gorm.DB) error {
+		// Locking every key of the user stops concurrent events from binding the phone to two keys.
+		var userKeys []*entities.PhoneAPIKey
+		err := tx.WithContext(ctx).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ?", phone.UserID).
+			Find(&userKeys).
+			Error
+		if err != nil {
+			return stacktrace.Propagatef(err, "cannot lock phone API keys for user with ID [%s]", phone.UserID)
+		}
+
+		added = !slices.ContainsFunc(userKeys, func(key *entities.PhoneAPIKey) bool {
+			return key.ID != phoneAPIKey.ID && slices.Contains(key.PhoneNumbers, phone.PhoneNumber)
+		})
+		if !added {
+			return nil
+		}
+
 		query := `
 UPDATE phone_api_keys
-SET phone_ids = array_remove(phone_ids, ?),
-    phone_numbers = array_remove(phone_numbers, ?)
-WHERE  user_id  = ?;
+SET phone_ids = array_append(array_remove(phone_ids, ?), ?),
+    phone_numbers = array_append(array_remove(phone_numbers, ?), ?)
+WHERE id = ?;
 `
-		err := tx.WithContext(ctx).
-			Exec(query, phone.ID, phone.PhoneNumber, phone.UserID).
+		return tx.WithContext(ctx).
+			Exec(query, phone.ID, phone.ID, phone.PhoneNumber, phone.PhoneNumber, phoneAPIKey.ID).
 			Error
-		if err != nil {
-			return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot remove phone with ID [%s] from API Key with ID [%s] for user with ID [%s]", phone.ID, phoneAPIKey.ID, phone.UserID))
-		}
-
-		query = `
-UPDATE phone_api_keys
-SET phone_ids = array_append(phone_ids, ?),
-    phone_numbers = array_append(phone_numbers, ?)
-WHERE array_position(phone_ids, ?) IS NULL AND id = ?;
-`
-		err = tx.WithContext(ctx).
-			Exec(query, phone.ID, phone.PhoneNumber, phone.ID, phoneAPIKey.ID).
-			Error
-		if err != nil {
-			return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot add [%T] with ID [%s] from API Key with ID [%s] for user with ID [%s]", phone, phone.ID, phoneAPIKey.ID, phone.UserID))
-		}
-
-		return nil
 	})
 	if err != nil {
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot add [%T] with ID [%s] from API Key with ID [%s] for user with ID [%s]", phone, phone.ID, phoneAPIKey.ID, phone.UserID))
+		return false, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot add [%T] with ID [%s] to API Key with ID [%s] for user with ID [%s]", phone, phone.ID, phoneAPIKey.ID, phone.UserID))
 	}
+
 	repository.cache.Clear()
-	return nil
+	return added, nil
 }
 
 func (repository *gormPhoneAPIKeyRepository) RemovePhone(ctx context.Context, phoneAPIKey *entities.PhoneAPIKey, phone *entities.Phone) error {
@@ -226,6 +250,7 @@ WHERE id = ?;
 		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot remove phone with ID [%s] from phone API key with ID [%s]", phone.ID, phoneAPIKey.ID))
 	}
 
+	repository.cache.Clear()
 	return nil
 }
 
