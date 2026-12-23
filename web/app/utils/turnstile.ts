@@ -1,25 +1,13 @@
-interface Turnstile {
-  ready(callback: () => void): void
-  render(
-    container: string | HTMLElement,
-    params: {
-      sitekey: string
-      action: string
-      callback: (token: string) => void
-      'error-callback': (error: string) => void
-    },
-  ): string | undefined
-  remove(widgetId: string): void
-}
+/// <reference types="cloudflare-turnstile" />
 
-let pending: Promise<Turnstile> | undefined
+let pending: Promise<Turnstile.Turnstile> | undefined
 
-export function loadTurnstile(): Promise<Turnstile> {
-  const browser = window as Window & { turnstile?: Turnstile }
+export function loadTurnstile(): Promise<Turnstile.Turnstile> {
+  const browser = window as Window & { turnstile?: Turnstile.Turnstile }
   if (browser.turnstile) return Promise.resolve(browser.turnstile)
   if (pending) return pending
 
-  pending = new Promise<Turnstile>((resolve, reject) => {
+  pending = new Promise<Turnstile.Turnstile>((resolve, reject) => {
     const script = document.createElement('script')
     script.src =
       'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'

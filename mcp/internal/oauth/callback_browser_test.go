@@ -37,14 +37,14 @@ func TestBrowserFollowsCrossOriginConsentCallback(t *testing.T) {
 	mux.HandleFunc("GET /oauth/authorize", s.HandleAuthorize)
 	mux.HandleFunc("POST /oauth/consent", s.HandleConsent)
 	mux.HandleFunc("POST /oauth/firebase/complete", s.HandleFirebaseComplete)
-	issuer := httptest.NewServer(mux)
-	defer issuer.Close()
+	issuer := httptest.NewUnstartedServer(mux)
+	issuerURL := "http://" + issuer.Listener.Addr().String()
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/oauth/consent" {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-browser-test'; connect-src "+issuer.URL+"; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-browser-test'; connect-src "+issuerURL+"; form-action 'none'; frame-ancestors 'none'")
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprintf(w, `<script type="module" nonce="browser-test">
 			const body = new URLSearchParams({transaction_id: location.hash.slice(1)})
@@ -55,10 +55,12 @@ func TestBrowserFollowsCrossOriginConsentCallback(t *testing.T) {
 				body.set("browser_completion","1")
 				location.replace((await post("firebase/complete")).redirect_uri)
 			}
-		</script>`, issuer.URL)
+		</script>`, issuerURL)
 	}))
 	defer web.Close()
 	s.config.WebOrigin = web.URL
+	issuer.Start()
+	defer issuer.Close()
 	start := issuer.URL + "/oauth/authorize?" + validAuthorizeQuery(url.Values{"redirect_uri": {redirect}})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

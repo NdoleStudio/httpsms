@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { defaultTreeAdapter as tree, html, parse, serialize } from 'parse5'
 
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
@@ -157,21 +158,37 @@ export default defineNuxtConfig({
         if (page.route !== '/oauth/consent' || !page.contents) return
         // Keep third-party analytics off the consent document. Only Nuxt's
         // build-specific inline bootstrap and Firebase popup scripts may run.
-        const head = page.contents.indexOf('<head>')
-        if (head < 0) throw new Error('Missing consent document head')
-        const offset = head + '<head>'.length
-        const hashes = Array.from(
-          page.contents.matchAll(/<script\b[^>]*>([^<]+)<\/script>/g),
-          ([, source = '']) =>
-            `'sha256-${createHash('sha256').update(source).digest('base64')}'`,
-        )
+        const document = parse(page.contents)
+        const root = document.childNodes.find(tree.isElementNode)
+        const sections = root?.childNodes.filter(tree.isElementNode) ?? []
+        const head = sections.find((section) => section.tagName === 'head')
+        if (!head) throw new Error('Missing consent document head')
+        const hashes = []
+        for (const section of sections) {
+          for (const element of section.childNodes.filter(tree.isElementNode)) {
+            if (
+              element.tagName !== 'script' ||
+              element.attrs.some((attr) => attr.name === 'src')
+            )
+              continue
+            const digest = createHash('sha256')
+              .update(serialize(element))
+              .digest('base64')
+            hashes.push(`'sha256-${digest}'`)
+          }
+        }
         const policy = `script-src 'self' https://apis.google.com ${hashes.join(' ')}; object-src 'none'; base-uri 'none'; form-action 'none'`
-        page.contents = [
-          page.contents.slice(0, offset),
-          `<meta http-equiv="Content-Security-Policy" content="${policy}">`,
-          '<meta name="referrer" content="no-referrer">',
-          page.contents.slice(offset),
-        ].join('')
+        head.childNodes.unshift(
+          tree.createElement('meta', html.NS.HTML, [
+            { name: 'http-equiv', value: 'Content-Security-Policy' },
+            { name: 'content', value: policy },
+          ]),
+          tree.createElement('meta', html.NS.HTML, [
+            { name: 'name', value: 'referrer' },
+            { name: 'content', value: 'no-referrer' },
+          ]),
+        )
+        page.contents = serialize(document)
       },
     },
     prerender: {
