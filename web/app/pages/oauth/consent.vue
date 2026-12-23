@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { definePageMeta, useSeoMeta } from '#imports'
+import { useOAuthConsent } from '~/composables/useOAuthConsent'
+
 definePageMeta({
   middleware: ['auth'],
   layout: 'blank',

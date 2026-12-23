@@ -161,6 +161,34 @@ func TestClientResolverDeadlineIncludesDNS(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+func TestClientNameByteLimit(t *testing.T) {
+	store := newClientsTestStore(t)
+	handler := NewRegistrationHandler(store, newClientsTestLimiter(t))
+	client := validTestClient(testMetadataClientID, []string{testRedirect})
+	client.Name = strings.Repeat("\u00e9", 128)
+	body, err := json.Marshal(client)
+	require.NoError(t, err)
+	_, err = parseCIMDDocument(client.ID, body)
+	require.NoError(t, err)
+
+	client.Name += "x"
+	body, err = json.Marshal(client)
+	require.NoError(t, err)
+	_, err = parseCIMDDocument(client.ID, body)
+	require.ErrorIs(t, err, ErrClientMetadataInvalid)
+
+	rec := httptest.NewRecorder()
+	handler(rec, httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(body)))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "client_name")
+
+	// Records issued before enforcement may remain in Redis for up to a day.
+	client.ID = "old-registration"
+	require.NoError(t, store.PutDynamicClient(t.Context(), client, dynamicClientTTL))
+	_, err = NewClientResolver(http.DefaultClient, store).Resolve(t.Context(), client.ID, testMetadataSource)
+	require.ErrorIs(t, err, ErrClientMetadataInvalid)
+}
+
 func TestMetadataUsesPublicCodeFlowDefaults(t *testing.T) {
 	client, err := parseCIMDDocument(testMetadataClientID, []byte(`{"client_id":"https://client.example.com/client.json","client_name":"Desktop","redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`))
 	require.NoError(t, err)

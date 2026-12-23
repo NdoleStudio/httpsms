@@ -17,11 +17,34 @@ export function useOAuthConsent(enabled = true) {
   const expired =
     'This request is invalid or has expired. Start again from your MCP client.'
   const controller = new AbortController()
-  onBeforeUnmount(() => controller.abort())
+  onBeforeUnmount(() => {
+    controller.abort()
+  })
 
-  async function post<T>(path: string, body: URLSearchParams): Promise<T> {
+  async function post<T>(
+    action: 'consent' | 'firebase/complete',
+    body: URLSearchParams,
+  ): Promise<T> {
+    const server = new URL(baseUrl)
+    const local =
+      server.protocol === 'http:' &&
+      location.protocol === 'http:' &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(server.hostname)
+    if (
+      (!local && server.protocol !== 'https:') ||
+      server.username ||
+      server.password
+    ) {
+      error.value =
+        'The MCP server needs a trusted HTTPS address. Contact your administrator.'
+      throw new Error('Invalid MCP origin')
+    }
+    const endpoint =
+      action === 'consent'
+        ? new URL('/oauth/consent', server.origin)
+        : new URL('/oauth/firebase/complete', server.origin)
     body.set('transaction_id', transaction)
-    const response = await fetch(new URL(`/oauth/${path}`, baseUrl), {
+    const response = await fetch(endpoint, {
       method: 'POST',
       credentials: 'omit',
       redirect: 'error',
@@ -48,14 +71,6 @@ export function useOAuthConsent(enabled = true) {
       return
     }
     try {
-      if (
-        location.protocol === 'https:' &&
-        new URL(baseUrl).protocol !== 'https:'
-      ) {
-        error.value =
-          'The MCP server needs an HTTPS address. Contact your administrator.'
-        return
-      }
       details.value = await post<Consent>('consent', new URLSearchParams())
       selected.value = details.value.scopes.map((scope) => scope.value)
     } catch {

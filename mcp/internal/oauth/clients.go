@@ -79,6 +79,7 @@ var (
 // the design's SSRF hardening requirements.
 const (
 	maxClientMetadataBytes = 256 * 1024
+	maxClientNameBytes     = 256
 	cimdFetchTimeout       = 5 * time.Second
 	cimdCacheTTL           = 15 * time.Minute
 	dynamicClientTTL       = 24 * time.Hour
@@ -240,7 +241,12 @@ func defaultLookupIP(ctx context.Context, host string) ([]net.IP, error) {
 func (r *ClientResolver) Resolve(ctx context.Context, clientID string, source netip.Addr) (Client, error) {
 	parsed, err := url.Parse(clientID)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return r.store.GetDynamicClient(ctx, clientID)
+		client, err := r.store.GetDynamicClient(ctx, clientID)
+		if err != nil {
+			return Client{}, err
+		}
+		// Existing registrations can predate the current metadata limits.
+		return validateClientDocument(client)
 	}
 	return r.resolveCIMD(ctx, clientID, parsed, source)
 }
@@ -477,6 +483,9 @@ func parseCIMDDocument(clientID string, body []byte) (Client, error) {
 func validateClientDocument(client Client) (Client, error) {
 	if client.Name == "" {
 		return Client{}, fmt.Errorf("%w: client_name is required", ErrClientMetadataInvalid)
+	}
+	if len(client.Name) > maxClientNameBytes {
+		return Client{}, fmt.Errorf("%w: client_name exceeds %d bytes", ErrClientMetadataInvalid, maxClientNameBytes)
 	}
 
 	if len(client.RedirectURIs) == 0 {

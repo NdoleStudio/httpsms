@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useHead, useRoute } from '#imports'
+
 // Do not load analytics or third-party integrations during an OAuth handoff.
 const route = useRoute()
 if (!route.path.startsWith('/oauth/') && route.query.to !== '/oauth/consent') {
@@ -9,9 +11,6 @@ if (!route.path.startsWith('/oauth/') && route.query.to !== '/oauth/consent') {
         src: 'https://lmsqueezy.com/affiliate.js',
         async: true,
         defer: true,
-      },
-      {
-        src: 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
       },
     ],
   })

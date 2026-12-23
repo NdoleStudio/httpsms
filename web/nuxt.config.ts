@@ -125,7 +125,7 @@ export default defineNuxtConfig({
         discountPercent: 40,
       },
       apiBaseUrl: process.env.API_BASE_URL || 'http://localhost:8000',
-      mcpBaseUrl: process.env.MCP_BASE_URL || 'http://localhost:8082',
+      mcpBaseUrl: process.env.MCP_BASE_URL ?? 'http://localhost:8082',
       clientVersion: process.env.GITHUB_RUN_ID || 'dev',
       appUrl: process.env.APP_URL || 'https://httpsms.com',
       appName: process.env.APP_NAME || 'HTTP SMS',
@@ -157,17 +157,21 @@ export default defineNuxtConfig({
         if (page.route !== '/oauth/consent' || !page.contents) return
         // Keep third-party analytics off the consent document. Only Nuxt's
         // build-specific inline bootstrap and Firebase popup scripts may run.
-        const html = page.contents
+        const head = page.contents.indexOf('<head>')
+        if (head < 0) throw new Error('Missing consent document head')
+        const offset = head + '<head>'.length
         const hashes = Array.from(
-          html.matchAll(/<script\b[^>]*>([^<]+)<\/script>/g),
-          ([, source]) =>
-            `'sha256-${createHash('sha256').update(source!).digest('base64')}'`,
+          page.contents.matchAll(/<script\b[^>]*>([^<]+)<\/script>/g),
+          ([, source = '']) =>
+            `'sha256-${createHash('sha256').update(source).digest('base64')}'`,
         )
         const policy = `script-src 'self' https://apis.google.com ${hashes.join(' ')}; object-src 'none'; base-uri 'none'; form-action 'none'`
-        page.contents = html.replace(
-          '<head>',
-          `<head><meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="referrer" content="no-referrer">`,
-        )
+        page.contents = [
+          page.contents.slice(0, offset),
+          `<meta http-equiv="Content-Security-Policy" content="${policy}">`,
+          '<meta name="referrer" content="no-referrer">',
+          page.contents.slice(offset),
+        ].join('')
       },
     },
     prerender: {

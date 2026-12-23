@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useOAuthConsent } from '~/composables/useOAuthConsent'
+
 definePageMeta({
   middleware: ['guest'],
   layout: 'blank',

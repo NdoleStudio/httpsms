@@ -10,7 +10,7 @@ import {
 } from 'vue-router'
 import { useGoBack } from '../composables/useGoBack'
 
-test('login preserves the consent fragment without sending it in the query', async () => {
+void test('login preserves the consent fragment without sending it in the query', async () => {
   const hash = '#' + 'a'.repeat(43)
   Object.assign(globalThis, {
     defineNuxtRouteMiddleware: (guard: NavigationGuard) => guard,

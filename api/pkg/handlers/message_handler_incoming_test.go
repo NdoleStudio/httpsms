@@ -66,7 +66,7 @@ func (stub *messageIncomingRepositoryStub) GetBulkMessages(context.Context, enti
 	return nil, nil
 }
 
-func (stub *messageIncomingRepositoryStub) GetOutstanding(context.Context, entities.UserID, uuid.UUID, []string) (*entities.Message, error) {
+func (stub *messageIncomingRepositoryStub) GetOutstanding(context.Context, entities.AuthContext, uuid.UUID) (*entities.Message, error) {
 	return nil, nil
 }
 
