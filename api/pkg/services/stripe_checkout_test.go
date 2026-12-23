@@ -501,7 +501,7 @@ func TestStripeProviderReservation(t *testing.T) {
 	ctx := t.Context()
 	logger := &testLogger{}
 	tracer := telemetry.NewOtelLogger("test", logger)
-	users := &UserService{stripe: f.StripeService, logger: logger, tracer: tracer, repository: repositories.NewGormUserRepository(logger, tracer, nil, f.db)}
+	users := &UserService{stripe: f.StripeService, logger: logger, tracer: tracer, repository: repositories.NewGormUserRepository(logger, tracer, nil, f.db, nil)}
 	f.checkout5KMonthly(t)
 	require.ErrorIs(t, users.StartSubscription(ctx, &events.UserSubscriptionCreatedPayload{UserID: "owner", SubscriptionName: "ultra-yearly", SubscriptionID: "123"}), ErrStripePending)
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)

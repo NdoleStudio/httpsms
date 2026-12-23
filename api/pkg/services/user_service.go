@@ -238,7 +238,7 @@ func (service *UserService) UpdateNotificationSettings(ctx context.Context, user
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
 	defer span.End()
 
-	user, err := service.repository.Load(ctx, userID)
+	user, err := service.repository.LoadFresh(ctx, userID)
 	if err != nil {
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not load [%T] with ID [%s]", user, userID))
 	}
@@ -300,7 +300,7 @@ func (service *UserService) Delete(ctx context.Context, source string, userID en
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
 	defer span.End()
 
-	user, err := service.repository.Load(ctx, userID)
+	user, err := service.repository.LoadFresh(ctx, userID)
 	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load user with ID [%s] from the [%T]", userID, service.repository))
 	}
@@ -477,7 +477,7 @@ func (service *UserService) updateLemon(ctx context.Context, id entities.UserID,
 		return service.updateLemonWithStripe(ctx, id, subscriptionID, creating, update)
 	}
 
-	user, err := service.repository.Load(ctx, id)
+	user, err := service.repository.LoadFresh(ctx, id)
 	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load subscription owner [%s]", id))
 	}
@@ -510,7 +510,7 @@ func (service *UserService) InitiateSubscriptionCancel(ctx context.Context, user
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
 	defer span.End()
 
-	user, err := service.repository.Load(ctx, userID)
+	user, err := service.repository.LoadFresh(ctx, userID)
 	if err != nil {
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not get [%T] with with ID [%s]", user, userID))
 	}

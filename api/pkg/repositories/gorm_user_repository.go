@@ -21,10 +21,11 @@ import (
 
 // gormUserRepository is responsible for persisting entities.User
 type gormUserRepository struct {
-	logger telemetry.Logger
-	tracer telemetry.Tracer
-	cache  *ristretto.Cache[string, entities.AuthContext]
-	db     *gorm.DB
+	logger      telemetry.Logger
+	tracer      telemetry.Tracer
+	cache       *ristretto.Cache[string, entities.AuthContext]
+	db          *gorm.DB
+	lookupCache *UserLookupCache
 }
 
 // NewGormUserRepository creates the GORM version of the UserRepository
@@ -33,12 +34,14 @@ func NewGormUserRepository(
 	tracer telemetry.Tracer,
 	cache *ristretto.Cache[string, entities.AuthContext],
 	db *gorm.DB,
+	lookupCache *UserLookupCache,
 ) UserRepository {
 	return &gormUserRepository{
-		logger: logger.WithService(fmt.Sprintf("%T", &gormUserRepository{})),
-		tracer: tracer,
-		cache:  cache,
-		db:     db,
+		logger:      logger.WithService(fmt.Sprintf("%T", &gormUserRepository{})),
+		tracer:      tracer,
+		cache:       cache,
+		db:          db,
+		lookupCache: lookupCache,
 	}
 }
 
@@ -51,6 +54,7 @@ func (repository *gormUserRepository) Delete(ctx context.Context, user *entities
 		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot delete user with ID [%s]", user.ID))
 	}
 
+	repository.lookupCache.Invalidate(ctx, user.ID)
 	return nil
 }
 
@@ -82,7 +86,11 @@ func (repository *gormUserRepository) RotateAPIKey(ctx context.Context, userID e
 		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(err, ErrCodeNotFound, "user with ID [%s] does not exist", userID))
 	}
 
-	if err == nil && oldAPIKey != "" {
+	if err != nil {
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot rotate API key for user [%s]", userID))
+	}
+	repository.lookupCache.Invalidate(ctx, userID)
+	if oldAPIKey != "" && repository.cache != nil {
 		// Flush pending ristretto Set operations before Del to avoid a
 		// buffered Set re-adding the entry after removal.
 		repository.cache.Wait()
@@ -140,6 +148,7 @@ func (repository *gormUserRepository) Store(ctx context.Context, user *entities.
 		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot save user with ID [%s]", user.ID))
 	}
 
+	repository.lookupCache.Invalidate(ctx, user.ID)
 	return nil
 }
 
@@ -151,6 +160,7 @@ func (repository *gormUserRepository) Update(ctx context.Context, user *entities
 		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot update user with ID [%s]", user.ID))
 	}
 
+	repository.lookupCache.Invalidate(ctx, user.ID)
 	return nil
 }
 
@@ -193,6 +203,13 @@ func (repository *gormUserRepository) Load(ctx context.Context, userID entities.
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
+	return repository.lookupCache.Load(ctx, userID, repository.LoadFresh)
+}
+
+func (repository *gormUserRepository) LoadFresh(ctx context.Context, userID entities.UserID) (*entities.User, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
 	user := new(entities.User)
 	err := repository.db.WithContext(ctx).First(user, userID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -210,7 +227,7 @@ func (repository *gormUserRepository) LoadOrStore(ctx context.Context, authUser 
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	user, err := repository.Load(ctx, authUser.ID)
+	user, err := repository.LoadFresh(ctx, authUser.ID)
 	if err == nil {
 		return user, false, nil
 	}
@@ -244,6 +261,7 @@ func (repository *gormUserRepository) LoadOrStore(ctx context.Context, authUser 
 		return user, isNew, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot create user from auth user [%+#v]", authUser))
 	}
 
+	repository.lookupCache.Invalidate(ctx, user.ID)
 	return user, isNew, nil
 }
 

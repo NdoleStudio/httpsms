@@ -125,6 +125,9 @@ The API uses a **DI container** (`pkg/di/container.go`) that lazily initializes 
 
 ## Documentation & PR Workflow
 
+- **Start implementation in an isolated git worktree** on a dedicated feature branch based on `origin/main`. Do not make task edits in the primary checkout or on another task's branch.
+- **PR delivery is part of completion**, even when the user does not explicitly ask to publish: validate the change, commit only task-related files, push the feature branch, open a GitHub PR targeting `main`, and request GitHub Copilot review.
+- **Verify delivery before reporting completion**: confirm the PR targets `main` and Copilot review is requested, then include the PR link in the final response. If delivery is blocked, report the blocker and unfinished step instead of claiming completion. Preserve unrelated work and keep the worktree while its PR is open.
 - **Superpowers docs (`docs/superpowers/`) are never committed to git** — the directory is gitignored. Do not remove it from `.gitignore` or add its files with `git add -f`.
 - When a change is driven by a superpowers SPEC, include a **summarized version of the SPEC in the PR description** (goal, key decisions, scope) instead of the full doc, so reviewers/agents can understand the change without needing the uncommitted file.
 

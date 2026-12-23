@@ -37,7 +37,7 @@ func TestBillingServiceMessageQueries(t *testing.T) {
 	service := NewBillingService(logger, tracer, nil, mailer,
 		emails.NewHermesUserEmailFactory(&emails.HermesGeneratorConfig{AppName: "httpSMS", AppURL: "https://httpsms.com"}),
 		repositories.NewGormBillingUsageRepository(logger, tracer, db),
-		repositories.NewGormUserRepository(logger, tracer, nil, db))
+		repositories.NewGormUserRepository(logger, tracer, nil, db, nil))
 
 	user := entities.User{ID: "owner", Email: "owner@example.com", SubscriptionName: entities.SubscriptionNameFree}
 	require.NoError(t, db.Create(&user).Error)

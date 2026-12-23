@@ -99,6 +99,7 @@ type Container struct {
 	contactService        *services.ContactService
 	stripeService         *services.StripeService
 	userRistrettoCache    *ristretto.Cache[string, entities.AuthContext]
+	userLookupCache       *repositories.UserLookupCache
 	phoneRistrettoCache   *ristretto.Cache[string, *entities.Phone]
 	contactRistrettoCache *ristretto.Cache[string, services.ContactCacheEntry]
 	inMemoryCache         cache.Cache
@@ -542,8 +543,8 @@ func (container *Container) RedisClient() *redis.Client {
 	container.logger.Debug("creating *redis.Client")
 	container.redisClient = redis.NewClient(container.redisOptions())
 
-	// Enable tracing instrumentation.
-	if err := redisotel.InstrumentTracing(container.redisClient); err != nil {
+	// User snapshots contain API keys; never export Redis command payloads.
+	if err := redisotel.InstrumentTracing(container.redisClient, redisotel.WithDBStatement(false)); err != nil {
 		container.logger.Error(stacktrace.Propagatef(err, "cannot instrument redis tracing"))
 	}
 
@@ -1276,7 +1277,7 @@ func (container *Container) StripeService() *services.StripeService {
 		var repo *repositories.StripeBillingRepository
 		// Existing Stripe accounts still need deletion and provider guards when disabled.
 		if config.Enabled() || container.DB().Migrator().HasTable(&entities.StripeBilling{}) {
-			repo = repositories.NewStripeBillingRepository(container.Logger(), container.Tracer(), container.DB())
+			repo = repositories.NewStripeBillingRepository(container.Logger(), container.Tracer(), container.DB(), container.UserLookupCache())
 		}
 		service, err := services.NewStripeService(container.Logger(), container.Tracer(), repo, config)
 		if err != nil {
@@ -2045,7 +2046,16 @@ func (container *Container) UserRepository() repositories.UserRepository {
 		container.Tracer(),
 		container.UserRistrettoCache(),
 		container.DB(),
+		container.UserLookupCache(),
 	)
+}
+
+// UserLookupCache shares user snapshots and invalidations between repositories.
+func (container *Container) UserLookupCache() *repositories.UserLookupCache {
+	if container.userLookupCache == nil {
+		container.userLookupCache = repositories.NewUserLookupCache(container.Logger(), container.RedisClient())
+	}
+	return container.userLookupCache
 }
 
 // PhoneRistrettoCache creates an in-memory *ristretto.Cache[string, *entities.Phone]
