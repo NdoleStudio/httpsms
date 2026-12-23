@@ -511,9 +511,17 @@ func (container *Container) InMemoryCache() cache.Cache {
 }
 
 // Cache creates a new instance of cache.Cache
-func (container *Container) Cache() cache.Cache {
+func (container *Container) Cache(name string) cache.Cache {
 	container.logger.Debug("creating cache.Cache")
-	return cache.NewRedisCache(container.Tracer(), container.RedisClient())
+	lookups, err := otel.GetMeterProvider().Meter(container.projectID).Int64Counter(
+		"cache.redis.lookups",
+		otelMetric.WithUnit("{request}"),
+		otelMetric.WithDescription("Redis cache-key lookups by outcome: hit, miss, or error."),
+	)
+	if err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create Redis cache lookup counter"))
+	}
+	return cache.NewRedisCache(container.Tracer(), container.RedisClient(), lookups, name)
 }
 
 func (container *Container) redisOptions() *redis.Options {
@@ -1401,7 +1409,7 @@ func (container *Container) EmailNotificationService() (service *services.EmailN
 		container.UserRepository(),
 		container.NotificationEmailFactory(),
 		container.Mailer(),
-		container.Cache(),
+		container.Cache("email_notifications"),
 	)
 }
 
