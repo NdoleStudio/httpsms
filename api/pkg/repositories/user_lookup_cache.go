@@ -16,7 +16,11 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const userLookupCacheTTL = time.Minute
+const (
+	userLookupCacheTTL    = time.Minute
+	userLookupRedisBudget = 200 * time.Millisecond
+	userLookupLoadBudget  = 5 * time.Second
+)
 
 var finishUserLookup = redis.NewScript(`
 if redis.call("GET", KEYS[1]) ~= ARGV[1] then
@@ -36,11 +40,11 @@ type UserLookupCache struct {
 	loads  singleflight.Group
 }
 
-// NewUserLookupCache creates a Redis-backed cache with bounded I/O timeouts.
+// NewUserLookupCache creates a cache using a dedicated, deadline-aware Redis client.
 func NewUserLookupCache(logger telemetry.Logger, client *redis.Client) *UserLookupCache {
 	return &UserLookupCache{
 		logger: logger.WithService(fmt.Sprintf("%T", &UserLookupCache{})),
-		client: client.WithTimeout(200 * time.Millisecond),
+		client: client,
 	}
 }
 
@@ -53,20 +57,35 @@ func (c *UserLookupCache) Load(ctx context.Context, id entities.UserID, load fun
 	if c == nil {
 		return load(ctx, id)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, stacktrace.Propagatef(err, "cannot wait for cached user [%s]", id)
+	}
 	// Fiber request strings can reference buffers reused by the next request.
 	id = entities.UserID(strings.Clone(string(id)))
-	result, err, _ := c.loads.Do(userLookupCacheKey(id), func() (any, error) {
-		return c.load(ctx, id, load)
+	results := c.loads.DoChan(userLookupCacheKey(id), func() (any, error) {
+		sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), userLookupLoadBudget)
+		defer cancel()
+		return c.load(sharedCtx, id, load)
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, stacktrace.Propagatef(ctx.Err(), "cannot wait for cached user [%s]", id)
+	case result := <-results:
+		if err := ctx.Err(); err != nil {
+			return nil, stacktrace.Propagatef(err, "cannot wait for cached user [%s]", id)
+		}
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		return cloneUserLookup(result.Val.(*entities.User)), nil
 	}
-	return cloneUserLookup(result.(*entities.User)), nil
 }
 
 func (c *UserLookupCache) load(ctx context.Context, id entities.UserID, load func(context.Context, entities.UserID) (*entities.User, error)) (*entities.User, error) {
 	key := userLookupCacheKey(id)
-	cached, err := c.client.Get(ctx, key).Result()
+	cacheCtx, cancelCache := context.WithTimeout(ctx, userLookupRedisBudget)
+	defer cancelCache()
+	cached, err := c.client.Get(cacheCtx, key).Result()
 	if err == nil && !strings.HasPrefix(cached, "loading:") {
 		var user entities.User
 		if err = json.Unmarshal([]byte(cached), &user); err == nil && user.ID == id {
@@ -80,7 +99,8 @@ func (c *UserLookupCache) load(ctx context.Context, id entities.UserID, load fun
 	// Reserve the missing entry before reading SQL. A writer's DEL removes this
 	// token, preventing an older in-flight read from repopulating the cache.
 	token := "loading:" + uuid.NewString()
-	reserved, err := c.client.SetNX(ctx, key, token, userLookupCacheTTL).Result()
+	reserved, err := c.client.SetNX(cacheCtx, key, token, userLookupCacheTTL).Result()
+	cancelCache()
 	if err != nil {
 		c.logger.Error(stacktrace.Propagatef(err, "cannot reserve user lookup cache for [%s]", id))
 	}
@@ -95,7 +115,9 @@ func (c *UserLookupCache) load(ctx context.Context, id entities.UserID, load fun
 			c.logger.Error(stacktrace.Propagatef(err, "cannot encode cached user [%s]", id))
 		}
 	}
-	if err := finishUserLookup.Run(ctx, c.client, []string{key}, token, string(data), userLookupCacheTTL.Milliseconds()).Err(); err != nil {
+	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), userLookupRedisBudget)
+	defer cancelFinish()
+	if err := finishUserLookup.Run(finishCtx, c.client, []string{key}, token, string(data), userLookupCacheTTL.Milliseconds()).Err(); err != nil {
 		c.logger.Error(stacktrace.Propagatef(err, "cannot finish user lookup cache for [%s]", id))
 	}
 	return user, loadErr
@@ -107,7 +129,7 @@ func (c *UserLookupCache) Invalidate(ctx context.Context, id entities.UserID) {
 		return
 	}
 	// SQL may already have committed when the request is cancelled.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), userLookupRedisBudget)
 	defer cancel()
 	key := userLookupCacheKey(id)
 	if err := c.client.Del(ctx, key).Err(); err != nil {

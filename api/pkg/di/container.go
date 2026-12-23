@@ -106,6 +106,7 @@ type Container struct {
 	rateLimitService      *services.RateLimitService
 	rateLimitMiddleware   fiber.Handler
 	redisClient           *redis.Client
+	userLookupRedisClient *redis.Client
 	rateLimitRedisClient  *redis.Client
 	rateLimitRedisCluster *redis.ClusterClient
 	closeOnce             sync.Once
@@ -121,6 +122,11 @@ func NewLiteContainer() (container *Container) {
 // Close gracefully shuts down container resources
 func (container *Container) Close() {
 	container.closeOnce.Do(func() {
+		if container.userLookupRedisClient != nil {
+			if err := container.userLookupRedisClient.Close(); err != nil {
+				container.logger.Error(stacktrace.Propagatef(err, "cannot close user lookup Redis client"))
+			}
+		}
 		if container.rateLimitRedisClient != nil {
 			container.logger.Info("closing rate limit Redis client after HTTP shutdown")
 			if err := errors.Join(container.rateLimitRedisClient.Close(), container.rateLimitRedisCluster.Close()); err != nil {
@@ -2053,7 +2059,23 @@ func (container *Container) UserRepository() repositories.UserRepository {
 // UserLookupCache shares user snapshots and invalidations between repositories.
 func (container *Container) UserLookupCache() *repositories.UserLookupCache {
 	if container.userLookupCache == nil {
-		container.userLookupCache = repositories.NewUserLookupCache(container.Logger(), container.RedisClient())
+		options := *container.RedisClient().Options()
+		// Each client needs its own push-handler registry.
+		options.PushNotificationProcessor = nil
+		options.ContextTimeoutEnabled = true
+		options.DialTimeout = 200 * time.Millisecond
+		options.ReadTimeout = 200 * time.Millisecond
+		options.WriteTimeout = 200 * time.Millisecond
+		options.PoolTimeout = 200 * time.Millisecond
+		options.MaxRetries = -1
+		container.userLookupRedisClient = redis.NewClient(&options)
+		if err := redisotel.InstrumentTracing(container.userLookupRedisClient, redisotel.WithDBStatement(false)); err != nil {
+			container.logger.Error(stacktrace.Propagatef(err, "cannot instrument user lookup Redis tracing"))
+		}
+		if err := redisotel.InstrumentMetrics(container.userLookupRedisClient); err != nil {
+			container.logger.Error(stacktrace.Propagatef(err, "cannot instrument user lookup Redis metrics"))
+		}
+		container.userLookupCache = repositories.NewUserLookupCache(container.Logger(), container.userLookupRedisClient)
 	}
 	return container.userLookupCache
 }

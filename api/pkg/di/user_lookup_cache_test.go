@@ -3,6 +3,7 @@ package di
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/NdoleStudio/stacktrace"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -47,6 +49,7 @@ func newUserLookupTestContainers(t *testing.T) (*Container, *Container, *minired
 		container.redisClient = redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
 		t.Cleanup(func() { require.NoError(t, container.redisClient.Close()) })
 		t.Cleanup(container.UserRistrettoCache().Close)
+		t.Cleanup(container.Close)
 		containers[i] = container
 	}
 	reads := new(atomic.Int32)
@@ -375,12 +378,156 @@ func TestRedisTracingOmitsCachedUserContents(t *testing.T) {
 	container := NewLiteContainer()
 	client := container.RedisClient()
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	t.Cleanup(container.Close)
 	require.NoError(t, client.Set(t.Context(), "cached-user", `{"api_key":"fixture-secret"}`, time.Minute).Err())
+	_, err := container.UserLookupCache().Load(t.Context(), "owner", func(_ context.Context, id entities.UserID) (*entities.User, error) {
+		return &entities.User{ID: id, APIKey: "fixture-secret"}, nil
+	})
+	require.NoError(t, err)
 	spans := recorder.Ended()
 	require.NotEmpty(t, spans)
 	for _, span := range spans {
 		for _, attribute := range span.Attributes() {
 			require.NotContains(t, attribute.Value.Emit(), "fixture-secret")
 		}
+	}
+}
+
+func TestUserLookupCacheBoundsStalledRedisBeforeSQLFallback(t *testing.T) {
+	first, _, _, _ := newUserLookupTestContainers(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var connections []net.Conn
+	var mu sync.Mutex
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			connections = append(connections, connection)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		require.NoError(t, listener.Close())
+		<-stopped
+		mu.Lock()
+		defer mu.Unlock()
+		for _, connection := range connections {
+			connection.Close()
+		}
+	})
+	t.Setenv("REDIS_URL", "redis://"+listener.Addr().String()+"?max_retries=3&dial_timeout=3s&read_timeout=3s&write_timeout=3s&pool_timeout=3s")
+	container := NewLiteContainer()
+	container.db = first.db
+	t.Cleanup(func() {
+		container.Close()
+		if container.redisClient != nil {
+			require.NoError(t, container.redisClient.Close())
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	user, err := container.UserRepository().Load(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, entities.UserID("owner"), user.ID)
+	require.Less(t, time.Since(start), 750*time.Millisecond)
+}
+
+func TestUserLookupCacheBoundsRedisDialAndSharedPool(t *testing.T) {
+	for _, blocked := range []string{"dial", "shared-pool", "cache-pool"} {
+		t.Run(blocked, func(t *testing.T) {
+			first, _, server, _ := newUserLookupTestContainers(t)
+			options := &redis.Options{
+				Addr: server.Addr(), PoolSize: 1, MaxActiveConns: 1,
+				PoolTimeout: 3 * time.Second, DialTimeout: 3 * time.Second, MaxRetries: -1,
+			}
+			if blocked == "dial" {
+				options.Dialer = func(ctx context.Context, _, _ string) (net.Conn, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+			}
+			container := NewLiteContainer()
+			container.db = first.db
+			container.redisClient = redis.NewClient(options)
+			t.Cleanup(func() {
+				container.Close()
+				require.NoError(t, container.redisClient.Close())
+			})
+			if blocked != "dial" {
+				client := container.redisClient
+				if blocked == "cache-pool" {
+					container.UserLookupCache()
+					client = container.userLookupRedisClient
+				}
+				connection := client.Conn()
+				t.Cleanup(func() { require.NoError(t, connection.Close()) })
+				require.NoError(t, connection.Ping(t.Context()).Err())
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			start := time.Now()
+			user, err := container.UserRepository().Load(ctx, "owner")
+			require.NoError(t, err)
+			require.Equal(t, entities.UserID("owner"), user.ID)
+			require.Less(t, time.Since(start), 750*time.Millisecond)
+		})
+	}
+}
+
+func TestUserLookupRedisClientOwnsItsResources(t *testing.T) {
+	container, _, _, _ := newUserLookupTestContainers(t)
+	container.UserLookupCache()
+	client := container.userLookupRedisClient
+	require.NotSame(t, container.redisClient.Options().PushNotificationProcessor, client.Options().PushNotificationProcessor)
+	require.NoError(t, client.Ping(t.Context()).Err())
+	container.Close()
+	require.ErrorIs(t, client.Ping(t.Context()).Err(), redis.ErrClosed)
+	require.NoError(t, container.redisClient.Ping(t.Context()).Err())
+}
+
+func TestUserLookupCacheKeepsSnapshotWhenStripeDoesNotChangeUser(t *testing.T) {
+	for _, operation := range []string{"read-only", "billing-state-only", "duplicate-event", "retried-no-op"} {
+		t.Run(operation, func(t *testing.T) {
+			first, second, _, reads := newUserLookupTestContainers(t)
+			_, err := first.UserRepository().Load(t.Context(), "owner")
+			require.NoError(t, err)
+			stripe := repositories.NewStripeBillingRepository(second.Logger(), second.Tracer(), second.db, second.UserLookupCache())
+			if operation == "duplicate-event" {
+				require.NoError(t, first.db.Create(&entities.StripeEvent{ID: "event"}).Error)
+			}
+			attempts := 0
+			if operation == "retried-no-op" {
+				require.NoError(t, first.db.Callback().Update().After("gorm:update").Register("retry_user_save", func(tx *gorm.DB) {
+					if attempts == 1 {
+						tx.AddError(&pq.Error{Code: "40001"})
+					}
+				}))
+			}
+			require.NoError(t, stripe.Update(t.Context(), "owner", "event", func(user *entities.User, state *entities.StripeBilling) error {
+				attempts++
+				if operation == "billing-state-only" {
+					state.CustomerID = "cus_fixture"
+				}
+				if operation == "retried-no-op" && attempts == 1 {
+					user.SubscriptionName = entities.SubscriptionName5KMonthly
+				}
+				return nil
+			}))
+			before := reads.Load()
+			loaded, err := first.UserRepository().Load(t.Context(), "owner")
+			require.NoError(t, err)
+			require.Equal(t, entities.SubscriptionNameFree, loaded.SubscriptionName)
+			require.Equal(t, before, reads.Load())
+			if operation == "retried-no-op" {
+				require.Equal(t, 2, attempts)
+			}
+		})
 	}
 }

@@ -60,8 +60,10 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 	ctx, span, _ := r.tracer.StartWithLogger(ctx, r.logger)
 	defer span.End()
 	var retryErr error
+	var userChanged bool
 	err := crdbgorm.ExecuteTx(ctx, r.db, nil, func(tx *gorm.DB) error {
 		retryErr = nil
+		userChanged = false
 		account, err := r.lockAccountForEvent(tx, id, eventID)
 		if err != nil || account == nil {
 			return err
@@ -72,14 +74,24 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 			return err
 		}
 		if deleting {
-			return account.delete(tx)
+			if err := account.delete(tx); err != nil {
+				return err
+			}
+			userChanged = true
+			return nil
 		}
-		return account.saveChanges(tx, &before)
+		if err := account.saveChanges(tx, &before); err != nil {
+			return err
+		}
+		userChanged = account.user != before.user
+		return nil
 	})
 	if err != nil {
 		return r.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot commit billing operation for user [%s]", id))
 	}
-	r.lookupCache.Invalidate(ctx, id)
+	if userChanged {
+		r.lookupCache.Invalidate(ctx, id)
+	}
 	if retryErr != nil {
 		return r.tracer.WrapErrorSpan(span, retryErr)
 	}
