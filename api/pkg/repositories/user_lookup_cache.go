@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -37,7 +38,10 @@ type UserLookupCache struct {
 
 // NewUserLookupCache creates a Redis-backed cache with bounded I/O timeouts.
 func NewUserLookupCache(logger telemetry.Logger, client *redis.Client) *UserLookupCache {
-	return &UserLookupCache{logger: logger.WithService("UserLookupCache"), client: client.WithTimeout(200 * time.Millisecond)}
+	return &UserLookupCache{
+		logger: logger.WithService(fmt.Sprintf("%T", &UserLookupCache{})),
+		client: client.WithTimeout(200 * time.Millisecond),
+	}
 }
 
 func userLookupCacheKey(id entities.UserID) string {
