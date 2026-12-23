@@ -42,8 +42,6 @@ const { account, details, selected, pending, error, decide } = useOAuthConsent()
               v-model="selected"
               :label="scope.description"
               :value="scope.value"
-              class="my-1"
-              density="compact"
               hide-details
               color="primary"
             />
