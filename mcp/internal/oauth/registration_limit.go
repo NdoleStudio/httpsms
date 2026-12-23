@@ -91,9 +91,7 @@ end
 return count
 `)
 
-// RedisRegistrationLimiter is the Redis-backed RegistrationLimiter. Like
-// RedisStore it requires a standalone Redis client (redis.NewClient),
-// never a Redis Cluster or Ring client.
+// RedisRegistrationLimiter is the Redis-backed RegistrationLimiter.
 type RedisRegistrationLimiter struct {
 	client redis.UniversalClient
 	limit  int
@@ -106,13 +104,9 @@ type RedisRegistrationLimiter struct {
 // DefaultRegistrationsPerMinute rather than disabling the limit, so a
 // mis-wired budget can never silently reopen the unbounded-registration
 // hole this limiter exists to close.
-//
-// client must be a standalone Redis client; a *redis.ClusterClient or
-// *redis.Ring panics, matching NewRedisStore.
 func NewRedisRegistrationLimiter(client redis.UniversalClient, limit int) *RedisRegistrationLimiter {
-	switch client.(type) {
-	case *redis.ClusterClient, *redis.Ring:
-		panic("oauth: NewRedisRegistrationLimiter requires a standalone Redis client (redis.NewClient)")
+	if _, ok := client.(*redis.Ring); ok {
+		panic("oauth: Redis Ring is not supported")
 	}
 
 	if limit <= 0 {

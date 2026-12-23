@@ -26,6 +26,7 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("MCP_BASE_URL", "https://mcp.httpsms.com")
 	t.Setenv("HTTPSMS_API_URL", "https://api.httpsms.com")
 	t.Setenv("REDIS_URL", "redis://localhost:6379")
+	t.Setenv("REDIS_CLUSTER", "false")
 	t.Setenv("FIREBASE_PROJECT_ID", "httpsms")
 	t.Setenv("FIREBASE_API_KEY", "test-firebase-api-key")
 	t.Setenv("FIREBASE_AUTH_DOMAIN", "httpsms.firebaseapp.com")
@@ -118,6 +119,13 @@ func TestLoadRejectsInvalidBaseURL(t *testing.T) {
 	_, err := config.Load()
 
 	require.ErrorContains(t, err, "MCP_BASE_URL")
+}
+
+func TestLoadRejectsInvalidRedisClusterMode(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("REDIS_CLUSTER", "invalid")
+	_, err := config.Load()
+	require.ErrorContains(t, err, "REDIS_CLUSTER")
 }
 
 func TestLoadRejectsMissingRedisURL(t *testing.T) {

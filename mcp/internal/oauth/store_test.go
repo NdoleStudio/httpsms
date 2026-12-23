@@ -2,6 +2,7 @@ package oauth_test
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -391,25 +392,49 @@ func TestRedisStoreRotateRefreshTokenRejectsNonPositiveTTL(t *testing.T) {
 	require.Error(t, err)
 }
 
-// TestNewRedisStorePanicsOnClusterClient asserts NewRedisStore fails fast
-// for a *redis.ClusterClient: RotateRefreshToken's Lua script touches two
-// keys (the old and new refresh-token hashes) that this service's approved
-// key format gives no cross-key hash-slot guarantee for, so the script
-// would fail against a real cluster with a CROSSSLOT error. This service
-// is intentionally constrained to a standalone Redis deployment
-// (redis.NewClient); the key format itself must not change to work around
-// this, per the accepted design constraint.
-func TestNewRedisStorePanicsOnClusterClient(t *testing.T) {
-	clusterClient := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{"127.0.0.1:0"}})
-	t.Cleanup(func() { _ = clusterClient.Close() })
+func TestClusterOAuthOperations(t *testing.T) {
+	// A real disposable cluster additionally enforces Redis's CROSSSLOT checks.
+	var options *redis.ClusterOptions
+	if endpoint := os.Getenv("MCP_TEST_REDIS_CLUSTER_URL"); endpoint != "" {
+		var err error
+		options, err = redis.ParseClusterURL(endpoint)
+		if err != nil {
+			t.Fatal("invalid test cluster URL")
+		}
+	} else {
+		node := miniredis.RunT(t)
+		options = &redis.ClusterOptions{
+			Addrs: []string{node.Addr()},
+			ClusterSlots: func(context.Context) ([]redis.ClusterSlot, error) {
+				return []redis.ClusterSlot{{Start: 0, End: 16383, Nodes: []redis.ClusterNode{{Addr: node.Addr()}}}}, nil
+			},
+		}
+	}
+	client := redis.NewClusterClient(options)
+	t.Cleanup(func() { _ = client.Close() })
+	ctx := t.Context()
+	store := oauth.NewRedisStore(client)
+	limiter := oauth.NewRedisRegistrationLimiter(client, 60)
+	require.NoError(t, limiter.Allow(ctx))
+	id, err := oauth.NewConfirmationHandle()
+	require.NoError(t, err)
+	require.NoError(t, store.PutAuthorizationCode(ctx, oauth.AuthorizationCode{Code: id}, time.Minute))
+	_, err = store.ConsumeAuthorizationCode(ctx, id)
+	require.NoError(t, err)
+	_, err = store.ConsumeAuthorizationCode(ctx, id)
+	require.ErrorIs(t, err, oauth.ErrNotFound)
 
-	assert.Panics(t, func() { oauth.NewRedisStore(clusterClient) })
+	require.NoError(t, store.PutRefreshToken(ctx, refreshGrant(id+"-1", id), time.Minute))
+	require.NoError(t, store.RotateRefreshToken(ctx, id+"-1", refreshGrant(id+"-2", id), time.Minute))
+	require.NoError(t, store.RotateRefreshToken(ctx, id+"-2", refreshGrant(id+"-3", id), time.Minute))
+	_, err = store.GetRefreshToken(ctx, id+"-3")
+	require.NoError(t, err)
+	require.ErrorIs(t, store.DetectRefreshTokenReuse(ctx, id+"-1"), oauth.ErrRefreshTokenReuse)
+	_, err = store.GetRefreshToken(ctx, id+"-3")
+	require.ErrorIs(t, err, oauth.ErrNotFound)
 }
 
-// TestNewRedisStorePanicsOnRingClient is the Ring-client counterpart of
-// TestNewRedisStorePanicsOnClusterClient: a Ring client also shards keys
-// across independent Redis nodes by hash, so the same cross-slot rotation
-// script cannot safely run against it either.
+// A Ring shards across independent servers without cluster routing.
 func TestNewRedisStorePanicsOnRingClient(t *testing.T) {
 	ringClient := redis.NewRing(&redis.RingOptions{Addrs: map[string]string{"shard0": "127.0.0.1:0"}})
 	t.Cleanup(func() { _ = ringClient.Close() })
@@ -417,8 +442,7 @@ func TestNewRedisStorePanicsOnRingClient(t *testing.T) {
 	assert.Panics(t, func() { oauth.NewRedisStore(ringClient) })
 }
 
-// TestNewRedisStoreAcceptsStandaloneClient documents the supported,
-// required configuration: a plain redis.NewClient must not panic.
+// TestNewRedisStoreAcceptsStandaloneClient covers the default client.
 func TestNewRedisStoreAcceptsStandaloneClient(t *testing.T) {
 	standaloneClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
 	t.Cleanup(func() { _ = standaloneClient.Close() })

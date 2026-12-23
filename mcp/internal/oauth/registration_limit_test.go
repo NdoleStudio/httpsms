@@ -132,12 +132,7 @@ func TestNewRedisRegistrationLimiterRejectsNonPositiveBudget(t *testing.T) {
 	assert.Equal(t, 7, NewRedisRegistrationLimiter(client, 7).limit)
 }
 
-// TestNewRedisRegistrationLimiterRejectsClusterClient mirrors
-// NewRedisStore's standalone-Redis constraint.
-func TestNewRedisRegistrationLimiterRejectsClusterClient(t *testing.T) {
-	assert.Panics(t, func() {
-		NewRedisRegistrationLimiter(redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{"127.0.0.1:6379"}}), 10)
-	})
+func TestNewRedisRegistrationLimiterRejectsRing(t *testing.T) {
 	assert.Panics(t, func() {
 		NewRedisRegistrationLimiter(redis.NewRing(&redis.RingOptions{Addrs: map[string]string{"a": "127.0.0.1:6379"}}), 10)
 	})

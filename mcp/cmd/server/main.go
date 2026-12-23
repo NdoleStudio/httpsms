@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 
@@ -60,6 +63,19 @@ func main() {
 // non-zero process exit rather than a log line followed by a "clean"
 // shutdown -- is reachable from a test.
 func run(ctx context.Context, version string) error {
+	if env := os.Getenv("ENV"); (env == "" || env == "local") && os.Getenv("K_SERVICE") == "" {
+		dir, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("locate local configuration: %w", err)
+		}
+		if filepath.Base(dir) == "server" && filepath.Base(filepath.Dir(dir)) == "cmd" {
+			dir = filepath.Dir(filepath.Dir(dir))
+		}
+		path := filepath.Join(dir, ".env")
+		if err := godotenv.Load(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot load local configuration from %s", path)
+		}
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
@@ -122,6 +138,30 @@ func serve(ctx context.Context, addr string, handler http.Handler, shutdown func
 	return errors.Join(errs...)
 }
 
+func newRedisClient(cfg config.Config) (redis.UniversalClient, error) {
+	// Redis URL parse errors may contain credentials; do not propagate them.
+	invalid := errors.New("invalid REDIS_URL: check its scheme, host, port and options")
+	if cfg.RedisCluster {
+		u, err := url.Parse(cfg.RedisURL)
+		if err != nil || (u.Path != "" && u.Path != "/" && u.Path != "/0") {
+			return nil, errors.New("invalid REDIS_URL: Redis Cluster requires database 0")
+		}
+		opts, err := redis.ParseClusterURL(cfg.RedisURL)
+		if err != nil {
+			return nil, invalid
+		}
+		if opts.ReadOnly || opts.RouteByLatency || opts.RouteRandomly {
+			return nil, errors.New("invalid REDIS_URL: OAuth state requires primary reads")
+		}
+		return redis.NewClusterClient(opts), nil
+	}
+	opts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return nil, invalid
+	}
+	return redis.NewClient(opts), nil
+}
+
 // build loads and wires every dependency the httpSMS MCP service needs and
 // returns the assembled HTTP handler, a shutdown function that releases
 // every resource build itself opened (the Redis client and the
@@ -139,17 +179,11 @@ func build(ctx context.Context, cfg config.Config, version string) (http.Handler
 		return nil, nil, fmt.Errorf("build observability: %w", err)
 	}
 
-	redisOptions, err := redis.ParseURL(cfg.RedisURL)
+	redisClient, err := newRedisClient(cfg)
 	if err != nil {
 		_ = shutdownObservability(ctx)
-		// url.Parse errors can include the unredacted input, including a password.
-		return nil, nil, errors.New("invalid REDIS_URL: check its scheme, host, port and options")
+		return nil, nil, err
 	}
-	// redis.NewClient always returns a standalone client, never a cluster
-	// or ring client: RedisStore's cross-slot refresh-token rotation
-	// script and this service's rate limiter both depend on that (see
-	// oauth.NewRedisStore's doc comment).
-	redisClient := redis.NewClient(redisOptions)
 
 	issuer := strings.TrimRight(cfg.BaseURL.String(), "/")
 

@@ -66,7 +66,8 @@ type Config struct {
 
 	// RedisURL is the connection string for the Redis instance backing
 	// OAuth authorization/refresh-token state and confirmation handles.
-	RedisURL string
+	RedisURL     string
+	RedisCluster bool
 
 	// FirebaseProjectID is the Firebase project used to verify user ID
 	// tokens during the browser login step of the authorization flow.
@@ -161,6 +162,11 @@ func Load() (Config, error) {
 	cfg.APIURL = requiredURL("HTTPSMS_API_URL", production, add)
 
 	cfg.RedisURL = requiredString("REDIS_URL", add)
+	cluster, err := strconv.ParseBool(stringEnv("REDIS_CLUSTER", "false"))
+	if err != nil {
+		add("REDIS_CLUSTER must be a boolean")
+	}
+	cfg.RedisCluster = cluster
 
 	cfg.FirebaseProjectID = requiredString("FIREBASE_PROJECT_ID", add)
 	cfg.FirebaseAPIKey = requiredString("FIREBASE_API_KEY", add)

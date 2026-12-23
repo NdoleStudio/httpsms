@@ -21,7 +21,7 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | --- | --- |
 | `MCP_BASE_URL` | This service's own public base URL, e.g. `https://mcp.httpsms.com`. Used as the JWT issuer and to derive `MCP_AUDIENCE`. |
 | `HTTPSMS_API_URL` | The httpSMS API base URL, e.g. `https://api.httpsms.com`. Used to derive `API_AUDIENCE`. |
-| `REDIS_URL` | Connection string for OAuth/rate-limit/confirmation state. **Must** be a standalone Redis instance (see [Redis constraint](#redis-constraint-standalone-only)). |
+| `REDIS_URL` | Connection string for OAuth, rate limits, and confirmations. For Redis Cluster, use a seed node and set `REDIS_CLUSTER=true` (see [Redis](#redis)). |
 | `FIREBASE_PROJECT_ID` | Firebase project used to verify ID tokens during login. |
 | `FIREBASE_API_KEY` | Firebase Web API key used by the hosted login page's client-side SDK. |
 | `FIREBASE_AUTH_DOMAIN` | Firebase Auth domain used by the hosted login page's client-side SDK. |
@@ -33,6 +33,7 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ENV` | `local` | Set to `production` in Cloud Run to enforce HTTPS on every configured URL. |
+| `REDIS_CLUSTER` | `false` | Enable Redis Cluster routing for all OAuth state, registration and tool rate limits. |
 | `PORT` | `8080` | TCP port the HTTP server listens on. Cloud Run supplies this automatically; do not set it manually in Cloud Run. |
 | `FIREBASE_CERTS_URL` | Google's public Firebase X.509 certificate endpoint (`https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com`) | Override only for local/test identity providers. The endpoint must serve a flat JSON object mapping key ID to a PEM-encoded X.509 certificate; a JWKS (`{"keys": [...]}`) document is **not** supported. |
 | `MCP_AUDIENCE` | `<MCP_BASE_URL>/mcp` | Audience MCP access tokens are bound to. |
@@ -63,9 +64,9 @@ cd mcp
 go run ./cmd/server
 ```
 
-Required variables must be exported first, e.g. via a local (not committed)
-`.env` loaded by your shell, or `export`. A quick way to generate a local
-throwaway signing key:
+For local runs from `mcp` or `mcp/cmd/server`, the server reads `mcp/.env`
+without overriding exported variables. Cloud Run skips this file.
+A quick way to generate a local throwaway signing key:
 
 ```bash
 install -d -m 700 "$HOME/.config/httpsms-mcp"
@@ -305,12 +306,21 @@ JWKS. Rotation therefore works like this, in order:
 Rotate on a schedule and immediately, out of band, if the private key or its
 `.pem`/`.env` file is ever suspected compromised.
 
-## Redis constraint: standalone only
+## Redis
 
-`REDIS_URL` must point at standalone Redis **6.2 or newer** (`GETDEL` and
-Lua scripting are required). A sharded Redis Cluster cannot execute the
-multi-key token scripts. Startup constructs a standalone client; it does
-not probe the actual server version or topology. For a private Memorystore
+Use Redis **6.2 or newer** with `GETDEL` and Lua scripting enabled.
+Standalone Redis is the default. For Redis Cluster, set `REDIS_CLUSTER=true`
+in `mcp/.env` or the Cloud Run service environment. Use database 0 and
+make sure the advertised primary nodes are reachable. Use `rediss://` for TLS.
+Cluster mode places refresh records, family pointers and replay markers
+in one hash slot so rotation and revocation remain atomic. Other records
+are sharded normally. Switching modes requires a fresh sign-in.
+
+To exercise real slot enforcement, set `MCP_TEST_REDIS_CLUSTER_URL` to a
+**disposable test cluster** and run `go test -count=1 ./internal/oauth -run TestClusterOAuthOperations`
+from `mcp`. Do not point the test at production.
+
+For a private Memorystore
 address, configure Cloud Run Direct VPC egress or a Serverless VPC Access
 connector and firewall access to Redis. Check connectivity independently of
 `/healthz` before sending traffic.

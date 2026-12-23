@@ -305,36 +305,24 @@ return 1
 
 // RedisStore is the Redis-backed implementation of Store.
 //
-// RedisStore requires a standalone Redis deployment (a client created with
-// redis.NewClient), not a Redis Cluster or Ring client. The key
-// namespaces above are an approved, fixed format that must not change, and
-// the refresh-token scripts touch several keys derived from unrelated
-// hashes (the old and new refresh-token hashes, the family ID hash, and --
-// in DetectRefreshTokenReuse -- a key name read out of a value at runtime)
-// in a single atomic EVAL. Redis Cluster requires all keys touched by one
-// command to hash to the same hash slot, and this key format gives no such
-// guarantee, so the scripts would fail against a cluster with a CROSSSLOT
-// error. This is an intentional constraint of this service, not an
-// oversight: it is not safe to point RedisStore at a Redis Cluster or Ring
-// client.
+// Refresh scripts address the live token, family pointer and tombstones
+// atomically. A cluster hash tag co-locates these keys, including the keys
+// reached through stored pointers. Other records remain distributed.
 type RedisStore struct {
-	client redis.UniversalClient
+	client     redis.UniversalClient
+	refreshTag string
 }
 
-// NewRedisStore returns a Store backed by client. client must be a
-// standalone Redis client (redis.NewClient); NewRedisStore panics if given
-// a *redis.ClusterClient or *redis.Ring, since the refresh-token
-// rotation and reuse-detection scripts are cross-slot and cannot run
-// against a cluster (see the RedisStore doc comment). The constructor
-// still accepts the redis.UniversalClient interface so callers can pass
-// through *redis.Client without an unnecessary concrete-type dependency;
-// only these two known-incompatible concrete types are rejected.
+// NewRedisStore preserves existing untagged refresh keys on standalone Redis.
 func NewRedisStore(client redis.UniversalClient) *RedisStore {
+	store := &RedisStore{client: client}
 	switch client.(type) {
-	case *redis.ClusterClient, *redis.Ring:
-		panic("oauth: NewRedisStore requires a standalone Redis client (redis.NewClient); a Redis Cluster or Ring client cannot run the cross-slot refresh-token rotation script")
+	case *redis.ClusterClient:
+		store.refreshTag = "{httpsms-mcp-refresh}:"
+	case *redis.Ring:
+		panic("oauth: Redis Ring is not supported")
 	}
-	return &RedisStore{client: client}
+	return store
 }
 
 // PutAuthorizationTransaction implements Store.
@@ -402,8 +390,8 @@ func (s *RedisStore) PutRefreshToken(ctx context.Context, grant RefreshGrant, tt
 	}
 
 	keys := []string{
-		hashedKey(keyPrefixRefresh, grant.Token),
-		hashedKey(keyPrefixRefreshFamily, grant.FamilyID),
+		hashedKey(keyPrefixRefresh+s.refreshTag, grant.Token),
+		hashedKey(keyPrefixRefreshFamily+s.refreshTag, grant.FamilyID),
 	}
 
 	if err := putRefreshTokenScript.Run(ctx, s.client, keys, data, ttl.Milliseconds()).Err(); err != nil {
@@ -423,7 +411,7 @@ func (s *RedisStore) PutRefreshToken(ctx context.Context, grant RefreshGrant, tt
 // DetectRefreshTokenReuse.
 func (s *RedisStore) GetRefreshToken(ctx context.Context, token string) (RefreshGrant, error) {
 	var grant RefreshGrant
-	err := getRecord(ctx, s.client, keyPrefixRefresh, token, &grant)
+	err := getRecord(ctx, s.client, keyPrefixRefresh+s.refreshTag, token, &grant)
 	grant.Token = token
 	return grant, err
 }
@@ -453,10 +441,10 @@ func (s *RedisStore) RotateRefreshToken(ctx context.Context, oldToken string, ne
 	}
 
 	keys := []string{
-		hashedKey(keyPrefixRefresh, oldToken),
-		hashedKey(keyPrefixRefresh, newGrant.Token),
-		hashedKey(keyPrefixRefreshFamily, newGrant.FamilyID),
-		hashedKey(keyPrefixRefreshUsed, oldToken),
+		hashedKey(keyPrefixRefresh+s.refreshTag, oldToken),
+		hashedKey(keyPrefixRefresh+s.refreshTag, newGrant.Token),
+		hashedKey(keyPrefixRefreshFamily+s.refreshTag, newGrant.FamilyID),
+		hashedKey(keyPrefixRefreshUsed+s.refreshTag, oldToken),
 	}
 
 	result, err := rotateRefreshTokenScript.Run(ctx, s.client, keys, data, ttl.Milliseconds()).Int64()
@@ -477,7 +465,7 @@ func (s *RedisStore) DetectRefreshTokenReuse(ctx context.Context, token string) 
 		return errors.New("oauth: refresh token value must not be empty")
 	}
 
-	result, err := detectRefreshTokenReuseScript.Run(ctx, s.client, []string{hashedKey(keyPrefixRefreshUsed, token)}).Int64()
+	result, err := detectRefreshTokenReuseScript.Run(ctx, s.client, []string{hashedKey(keyPrefixRefreshUsed+s.refreshTag, token)}).Int64()
 	if err != nil {
 		return fmt.Errorf("oauth: cannot check refresh token reuse: %w", err)
 	}

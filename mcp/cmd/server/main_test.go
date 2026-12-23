@@ -9,6 +9,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +43,7 @@ func setTestEnv(t *testing.T, mr *miniredis.Miniredis) {
 		"MCP_BASE_URL":            "https://mcp.httpsms.test",
 		"HTTPSMS_API_URL":         "https://api.httpsms.test",
 		"REDIS_URL":               "redis://" + mr.Addr(),
+		"REDIS_CLUSTER":           "false",
 		"FIREBASE_PROJECT_ID":     "httpsms-test",
 		"FIREBASE_API_KEY":        "test-firebase-api-key",
 		"FIREBASE_AUTH_DOMAIN":    "httpsms-test.firebaseapp.com",
@@ -103,6 +106,15 @@ func TestBuildAssemblesAWorkingHandler(t *testing.T) {
 	require.NoError(t, err)
 	defer resp3.Body.Close()
 	require.Equal(t, http.StatusUnauthorized, resp3.StatusCode)
+}
+
+func TestClusterConfigRejectsNonzeroDatabaseAndReplicaReads(t *testing.T) {
+	for _, suffix := range []string{"/1", "?read_only=true", "?route_by_latency=true", "?route_randomly=true"} {
+		client, err := newRedisClient(config.Config{RedisCluster: true, RedisURL: "rediss://user:must-not-log@localhost:6379" + suffix})
+		require.Error(t, err)
+		require.Nil(t, client)
+		require.NotContains(t, err.Error(), "must-not-log")
+	}
 }
 
 // TestBuildFailsFastOnInvalidConfiguration exercises build's own error
@@ -190,10 +202,27 @@ func TestServeReportsShutdownFailures(t *testing.T) {
 	require.Contains(t, err.Error(), "redis close failed")
 }
 
+func TestRunLoadsLocalEnvFromServerDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "cmd", "server")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	t.Chdir(dir)
+	setTestEnv(t, miniredis.RunT(t))
+	t.Setenv("ENV", "local")
+	t.Setenv("PORT", "0")
+	require.NoError(t, os.Unsetenv("MCP_BASE_URL"))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".env"), []byte("MCP_BASE_URL=http://localhost:8082\nPORT=8082\n"), 0o600))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, run(ctx, "test"))
+	require.Equal(t, "0", os.Getenv("PORT"))
+}
+
 // TestRunFailsWhenConfigurationIsInvalid asserts run surfaces a
 // configuration error as an error return (a non-zero exit) rather than
 // exiting deep inside the call stack.
 func TestRunFailsWhenConfigurationIsInvalid(t *testing.T) {
+	t.Chdir(t.TempDir())
 	t.Setenv("MCP_BASE_URL", "")
 	t.Setenv("REDIS_URL", "")
 

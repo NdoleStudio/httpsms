@@ -166,9 +166,7 @@ type ToolRateLimiter struct {
 }
 
 // NewToolRateLimiter returns a ToolRateLimiter enforcing limits, using
-// client to store per-user/per-tool counters. client must be a standalone
-// Redis client (never a cluster or ring client), matching every other
-// Redis-backed component in this service.
+// client to store per-user/per-tool counters.
 func NewToolRateLimiter(client redis.UniversalClient, limits Limits) *ToolRateLimiter {
 	return &ToolRateLimiter{client: client, limits: limits}
 }

@@ -13,8 +13,7 @@ import (
 )
 
 // newRateLimitTestRedis starts an in-process miniredis instance and returns
-// a standalone *redis.Client pointed at it, matching the standalone-client
-// requirement every Redis-backed component in this service shares.
+// a standalone *redis.Client pointed at it.
 func newRateLimitTestRedis(t *testing.T) *redis.Client {
 	t.Helper()
 

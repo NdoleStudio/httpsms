@@ -113,9 +113,7 @@ type Dependencies struct {
 	// through a per-call delegation token.
 	APIClient httpsms.Client
 
-	// RedisClient backs the per-user/per-tool rate limiter. It must be a
-	// standalone Redis client (redis.NewClient), never a cluster or ring
-	// client.
+	// RedisClient backs the per-user/per-tool rate limiter.
 	RedisClient redis.UniversalClient
 
 	// APIDelegationTokenTTL bounds the lifetime of every delegation token
