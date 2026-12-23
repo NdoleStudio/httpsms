@@ -95,7 +95,7 @@ const { account, details, selected, pending, error, decide } = useOAuthConsent()
 
 <style scoped>
 .consent-panel {
-  width: min(100%, 460px);
+  width: min(100%, 525px);
   overflow-wrap: anywhere;
 }
 </style>
