@@ -27,6 +27,10 @@ func (repo *notificationUserRepository) Load(context.Context, entities.UserID) (
 	return &user, nil
 }
 
+func (repo *notificationUserRepository) LoadFresh(ctx context.Context, id entities.UserID) (*entities.User, error) {
+	return repo.Load(ctx, id)
+}
+
 func (repo *notificationUserRepository) Update(_ context.Context, user *entities.User) error {
 	if repo.updateErr != nil {
 		return repo.updateErr
