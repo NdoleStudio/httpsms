@@ -49,7 +49,8 @@ func (c *MCPUserCache) Load(ctx context.Context, id entities.UserID) (entities.A
 		return user, nil
 	}
 
-	user, err := c.users.Load(ctx, id)
+	// Do not restart the auth TTL from a potentially stale Redis snapshot.
+	user, err := c.users.LoadFresh(ctx, id)
 	if err != nil {
 		return entities.AuthContext{}, stacktrace.Propagate(err, "cannot load MCP user")
 	}

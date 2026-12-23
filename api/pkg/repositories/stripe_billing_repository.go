@@ -12,13 +12,14 @@ import (
 )
 
 type StripeBillingRepository struct {
-	db     *gorm.DB
-	tracer telemetry.Tracer
-	logger telemetry.Logger
+	db          *gorm.DB
+	tracer      telemetry.Tracer
+	logger      telemetry.Logger
+	lookupCache *UserLookupCache
 }
 
-func NewStripeBillingRepository(logger telemetry.Logger, tracer telemetry.Tracer, db *gorm.DB) *StripeBillingRepository {
-	return &StripeBillingRepository{db: db, tracer: tracer, logger: logger.WithService("StripeBillingRepository")}
+func NewStripeBillingRepository(logger telemetry.Logger, tracer telemetry.Tracer, db *gorm.DB, lookupCache *UserLookupCache) *StripeBillingRepository {
+	return &StripeBillingRepository{db: db, tracer: tracer, logger: logger.WithService("StripeBillingRepository"), lookupCache: lookupCache}
 }
 
 func (r *StripeBillingRepository) UserID(ctx context.Context, customerID string) (entities.UserID, error) {
@@ -59,8 +60,10 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 	ctx, span, _ := r.tracer.StartWithLogger(ctx, r.logger)
 	defer span.End()
 	var retryErr error
+	var userChanged bool
 	err := crdbgorm.ExecuteTx(ctx, r.db, nil, func(tx *gorm.DB) error {
 		retryErr = nil
+		userChanged = false
 		account, err := r.lockAccountForEvent(tx, id, eventID)
 		if err != nil || account == nil {
 			return err
@@ -71,12 +74,23 @@ func (r *StripeBillingRepository) withUser(ctx context.Context, id entities.User
 			return err
 		}
 		if deleting {
-			return account.delete(tx)
+			if err := account.delete(tx); err != nil {
+				return err
+			}
+			userChanged = true
+			return nil
 		}
-		return account.saveChanges(tx, &before)
+		if err := account.saveChanges(tx, &before); err != nil {
+			return err
+		}
+		userChanged = account.user != before.user
+		return nil
 	})
 	if err != nil {
 		return r.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot commit billing operation for user [%s]", id))
+	}
+	if userChanged {
+		r.lookupCache.Invalidate(ctx, id)
 	}
 	if retryErr != nil {
 		return r.tracer.WrapErrorSpan(span, retryErr)

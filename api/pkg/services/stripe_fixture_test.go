@@ -98,7 +98,7 @@ func stripeFixtureDB(t *testing.T, db *gorm.DB, config StripeConfig) *stripeFixt
 	}
 	server := httptest.NewServer(f.handler(t))
 	t.Cleanup(server.Close)
-	repo := repositories.NewStripeBillingRepository(logger, tracer, db)
+	repo := repositories.NewStripeBillingRepository(logger, tracer, db, nil)
 	service, err := newStripeService(logger, tracer, repo, config, &stripe.BackendConfig{
 		URL: stripe.String(server.URL), MaxNetworkRetries: stripe.Int64(0), LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull},
 	})

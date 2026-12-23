@@ -56,7 +56,7 @@ func (stub *mcpDelegationAuthVerifierStub) VerifyRequest(context.Context, string
 	return stub.claims, stub.err
 }
 
-// mcpDelegationAuthUserRepositoryStub implements repositories.UserRepository with only Load
+// mcpDelegationAuthUserRepositoryStub implements repositories.UserRepository with only LoadFresh
 // wired up, which is all MCPDelegationAuth depends on.
 type mcpDelegationAuthUserRepositoryStub struct {
 	user  *entities.User
@@ -76,7 +76,11 @@ func (stub *mcpDelegationAuthUserRepositoryStub) LoadAuthContext(context.Context
 	return entities.AuthContext{}, nil
 }
 
-func (stub *mcpDelegationAuthUserRepositoryStub) Load(context.Context, entities.UserID) (*entities.User, error) {
+func (stub *mcpDelegationAuthUserRepositoryStub) Load(ctx context.Context, id entities.UserID) (*entities.User, error) {
+	return stub.LoadFresh(ctx, id)
+}
+
+func (stub *mcpDelegationAuthUserRepositoryStub) LoadFresh(context.Context, entities.UserID) (*entities.User, error) {
 	stub.loads++
 	if stub.err != nil {
 		return nil, stub.err

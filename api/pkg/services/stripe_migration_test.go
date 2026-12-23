@@ -26,7 +26,7 @@ func newStripeMigrationFixture(t *testing.T) *stripeMigrationFixture {
 		"subscription_status": "active", "subscription_renews_at": time.Unix(2000000000, 0).UTC(),
 	}).Error)
 	logger := &testLogger{}
-	users := repositories.NewGormUserRepository(logger, f.tracer, nil, f.db)
+	users := repositories.NewGormUserRepository(logger, f.tracer, nil, f.db, nil)
 	return &stripeMigrationFixture{
 		stripeFixture: f,
 		lemon:         NewLemonsqueezyService(logger, f.tracer, users, nil, &UserService{stripe: f.StripeService, tracer: f.tracer}),

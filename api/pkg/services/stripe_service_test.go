@@ -239,7 +239,7 @@ func TestStripeDeletion(t *testing.T) {
 	f.checkout5KMonthly(t)
 	f.session = "complete"
 	logger := &testLogger{}
-	users := &UserService{stripe: f.StripeService, logger: logger, tracer: telemetry.NewOtelLogger("test", logger), repository: repositories.NewGormUserRepository(logger, telemetry.NewOtelLogger("test", logger), nil, f.db)}
+	users := &UserService{stripe: f.StripeService, logger: logger, tracer: telemetry.NewOtelLogger("test", logger), repository: repositories.NewGormUserRepository(logger, telemetry.NewOtelLogger("test", logger), nil, f.db, nil)}
 	require.ErrorContains(t, users.Delete(ctx, "test", "owner"), "billing is in progress")
 	require.Equal(t, entities.SubscriptionNameFree, f.user(t).SubscriptionName)
 	require.NoError(t, f.event(t, "evt_pending", "checkout.session.completed", "cus_1", false))
@@ -282,7 +282,7 @@ func TestStripeDeletionAfterStoppingRenewal(t *testing.T) {
 			queue := &phoneNotificationEventQueue{}
 			users := &UserService{
 				stripe: f.StripeService, logger: logger, tracer: f.tracer,
-				repository: repositories.NewGormUserRepository(logger, f.tracer, nil, f.db),
+				repository: repositories.NewGormUserRepository(logger, f.tracer, nil, f.db, nil),
 				dispatcher: NewEventDispatcher(logger, f.tracer, nil, queue, PushQueueConfig{}),
 			}
 			users.mcpUsers = newTestMCPUserCache(t, users.repository)

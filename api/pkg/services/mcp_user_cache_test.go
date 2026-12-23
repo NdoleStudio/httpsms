@@ -20,7 +20,7 @@ type mcpUserRepository struct {
 	reads atomic.Int32
 }
 
-func (repo *mcpUserRepository) Load(_ context.Context, id entities.UserID) (*entities.User, error) {
+func (repo *mcpUserRepository) LoadFresh(_ context.Context, id entities.UserID) (*entities.User, error) {
 	if repo.reads.Add(1) > 1 {
 		return nil, assert.AnError
 	}

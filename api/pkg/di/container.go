@@ -101,12 +101,14 @@ type Container struct {
 	stripeService         *services.StripeService
 	userRistrettoCache    *ristretto.Cache[string, entities.AuthContext]
 	mcpUserCache          *services.MCPUserCache
+	userLookupCache       *repositories.UserLookupCache
 	phoneRistrettoCache   *ristretto.Cache[string, *entities.Phone]
 	contactRistrettoCache *ristretto.Cache[string, services.ContactCacheEntry]
 	inMemoryCache         cache.Cache
 	rateLimitService      *services.RateLimitService
 	rateLimitMiddleware   fiber.Handler
 	redisClient           *redis.Client
+	userLookupRedisClient *redis.Client
 	rateLimitRedisClient  *redis.Client
 	rateLimitRedisCluster *redis.ClusterClient
 	closeOnce             sync.Once
@@ -122,6 +124,12 @@ func NewLiteContainer() (container *Container) {
 // Close gracefully shuts down container resources
 func (container *Container) Close() {
 	container.closeOnce.Do(func() {
+		container.logger.Info("closing container resources")
+		if container.userLookupRedisClient != nil {
+			if err := container.userLookupRedisClient.Close(); err != nil {
+				container.logger.Error(stacktrace.Propagatef(err, "cannot close user lookup Redis client"))
+			}
+		}
 		if container.rateLimitRedisClient != nil {
 			container.logger.Info("closing rate limit Redis client after HTTP shutdown")
 			if err := errors.Join(container.rateLimitRedisClient.Close(), container.rateLimitRedisCluster.Close()); err != nil {
@@ -513,15 +521,20 @@ func (container *Container) InMemoryCache() cache.Cache {
 // Cache creates a new instance of cache.Cache
 func (container *Container) Cache(name string) cache.Cache {
 	container.logger.Debug("creating cache.Cache")
-	lookups, err := otel.GetMeterProvider().Meter(container.projectID).Int64Counter(
-		"cache.redis.lookups",
-		otelMetric.WithUnit("{request}"),
-		otelMetric.WithDescription("Redis cache-key lookups by outcome: hit, miss, or error."),
+	return cache.NewRedisCache(container.Tracer(), container.RedisClient(), container.cacheLookupDuration(), name)
+}
+
+func (container *Container) cacheLookupDuration() otelMetric.Float64Histogram {
+	duration, err := otel.GetMeterProvider().Meter(container.projectID).Float64Histogram(
+		"cache.redis.lookup.duration",
+		otelMetric.WithUnit("ms"),
+		otelMetric.WithDescription("Redis cache lookup duration by cache name and outcome."),
+		otelMetric.WithExplicitBucketBoundaries(0.1, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000),
 	)
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create Redis cache lookup counter"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create Redis cache lookup duration histogram"))
 	}
-	return cache.NewRedisCache(container.Tracer(), container.RedisClient(), lookups, name)
+	return duration
 }
 
 func (container *Container) redisOptions() *redis.Options {
@@ -547,8 +560,8 @@ func (container *Container) RedisClient() *redis.Client {
 	container.logger.Debug("creating *redis.Client")
 	container.redisClient = redis.NewClient(container.redisOptions())
 
-	// Enable tracing instrumentation.
-	if err := redisotel.InstrumentTracing(container.redisClient); err != nil {
+	// User snapshots contain API keys; never export Redis command payloads.
+	if err := redisotel.InstrumentTracing(container.redisClient, redisotel.WithDBStatement(false)); err != nil {
 		container.logger.Error(stacktrace.Propagatef(err, "cannot instrument redis tracing"))
 	}
 
@@ -1306,7 +1319,7 @@ func (container *Container) StripeService() *services.StripeService {
 		var repo *repositories.StripeBillingRepository
 		// Existing Stripe accounts still need deletion and provider guards when disabled.
 		if config.Enabled() || container.DB().Migrator().HasTable(&entities.StripeBilling{}) {
-			repo = repositories.NewStripeBillingRepository(container.Logger(), container.Tracer(), container.DB())
+			repo = repositories.NewStripeBillingRepository(container.Logger(), container.Tracer(), container.DB(), container.UserLookupCache())
 		}
 		service, err := services.NewStripeService(container.Logger(), container.Tracer(), repo, config)
 		if err != nil {
@@ -2077,7 +2090,32 @@ func (container *Container) UserRepository() repositories.UserRepository {
 		container.Tracer(),
 		container.UserRistrettoCache(),
 		container.DB(),
+		container.UserLookupCache(),
 	)
+}
+
+// UserLookupCache shares user snapshots and invalidations between repositories.
+func (container *Container) UserLookupCache() *repositories.UserLookupCache {
+	if container.userLookupCache == nil {
+		options := *container.RedisClient().Options()
+		// Each client needs its own push-handler registry.
+		options.PushNotificationProcessor = nil
+		options.ContextTimeoutEnabled = true
+		options.DialTimeout = 200 * time.Millisecond
+		options.ReadTimeout = 200 * time.Millisecond
+		options.WriteTimeout = 200 * time.Millisecond
+		options.PoolTimeout = 200 * time.Millisecond
+		options.MaxRetries = -1
+		container.userLookupRedisClient = redis.NewClient(&options)
+		if err := redisotel.InstrumentTracing(container.userLookupRedisClient, redisotel.WithDBStatement(false)); err != nil {
+			container.logger.Error(stacktrace.Propagatef(err, "cannot instrument user lookup Redis tracing"))
+		}
+		if err := redisotel.InstrumentMetrics(container.userLookupRedisClient); err != nil {
+			container.logger.Error(stacktrace.Propagatef(err, "cannot instrument user lookup Redis metrics"))
+		}
+		container.userLookupCache = repositories.NewUserLookupCache(container.Logger(), container.Tracer(), container.userLookupRedisClient, container.cacheLookupDuration())
+	}
+	return container.userLookupCache
 }
 
 // PhoneRistrettoCache creates an in-memory *ristretto.Cache[string, *entities.Phone]

@@ -29,10 +29,10 @@ func TestStripePendingDeletionConflict(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.StripeBilling{}))
 	require.NoError(t, db.Create(&entities.User{ID: "user", SubscriptionName: "free"}).Error)
 	require.NoError(t, db.Create(&entities.StripeBilling{UserID: "user", CustomerID: "cus_1", AttemptID: "attempt", Pending: true}).Error)
-	repo := repositories.NewStripeBillingRepository(logger, tracer, db)
+	repo := repositories.NewStripeBillingRepository(logger, tracer, db, nil)
 	stripe, err := services.NewStripeService(logger, tracer, repo, services.StripeConfig{})
 	require.NoError(t, err)
-	users := services.NewUserService(logger, tracer, repositories.NewGormUserRepository(logger, tracer, nil, db), nil, nil, nil, nil, nil, nil, nil, stripe, nil)
+	users := services.NewUserService(logger, tracer, repositories.NewGormUserRepository(logger, tracer, nil, db, nil), nil, nil, nil, nil, nil, nil, nil, stripe, nil)
 	app := fiber.New()
 	NewUserHandler(logger, tracer, nil, users).RegisterRoutes(app, func(c fiber.Ctx) error {
 		c.Locals(middlewares.ContextKeyAuthUserID, entities.AuthContext{ID: "user", Email: "user@example.org"})

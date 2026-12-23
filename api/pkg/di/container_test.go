@@ -23,28 +23,21 @@ import (
 	"github.com/alicebob/miniredis/v2/server"
 	"github.com/gofiber/fiber/v3"
 	"github.com/klauspost/compress/zstd"
-	"github.com/ncruces/go-sqlite3/gormlite"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func TestMCPUsersShareAuthCacheWithoutSharingCredentialKeys(t *testing.T) {
-	t.Setenv("ENV", "local")
 	t.Setenv("MCP_AUTH_ISSUER", "https://mcp.example.test")
-	container := NewLiteContainer()
-	t.Cleanup(container.UserRistrettoCache().Close)
-	db, err := gorm.Open(gormlite.Open(":memory:"))
-	require.NoError(t, err)
-	pool, err := db.DB()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, pool.Close()) })
-	container.db = db
-	require.NoError(t, db.AutoMigrate(&entities.User{}, &entities.PhoneAPIKey{}))
-	require.NoError(t, db.Create(&entities.User{ID: "owner", Email: "owner@example.test", APIKey: "fixture"}).Error)
+	container, _, _, _ := newUserLookupTestContainers(t)
+	db := container.db
+	require.NoError(t, db.AutoMigrate(&entities.PhoneAPIKey{}))
 
 	ctx := t.Context()
+	// A stale Redis snapshot must not extend the lifetime of an MCP identity.
+	_, err := container.UserRepository().Load(ctx, "owner")
+	require.NoError(t, err)
 	users := container.MCPUserCache()
 	identity, err := users.Load(ctx, "owner")
 	require.NoError(t, err)

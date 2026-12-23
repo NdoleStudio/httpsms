@@ -17,8 +17,11 @@ type UserRepository interface {
 	// LoadAuthContext fetches an entities.AuthContext by apiKey
 	LoadAuthContext(ctx context.Context, apiKey string) (entities.AuthContext, error)
 
-	// Load an entities.User by entities.UserID
+	// Load an entities.User by entities.UserID, using a cached read-only snapshot.
 	Load(ctx context.Context, userID entities.UserID) (*entities.User, error)
+
+	// LoadFresh bypasses the lookup cache before mutations.
+	LoadFresh(ctx context.Context, userID entities.UserID) (*entities.User, error)
 
 	// RotateAPIKey updates the API Key of a user
 	RotateAPIKey(ctx context.Context, userID entities.UserID) (*entities.User, error)
