@@ -146,7 +146,7 @@ test('Unread requests server-side filtering within the API limit', async () => {
   assert.equal(calls[0]?.params?.limit, 20)
 })
 
-test('opening a conversation requests messages within the API limit', async () => {
+test('opening a conversation requests fifty messages', async () => {
   const { store, calls } = setupStore()
   await store.loadThreads()
 
@@ -157,7 +157,7 @@ test('opening a conversation requests messages within the API limit', async () =
     params: {
       contact: '+18005550100',
       owner: '+18005550199',
-      limit: 20,
+      limit: 50,
     },
   })
 })

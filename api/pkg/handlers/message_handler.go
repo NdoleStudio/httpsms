@@ -233,7 +233,7 @@ func (h *MessageHandler) GetOutstanding(c fiber.Ctx) error {
 // @Param        contact	query  string  	true 	"the contact's phone number" 		default(+18005550100)
 // @Param        skip		query  int  	false	"number of messages to skip"		minimum(0)
 // @Param        query		query  string  	false 	"filter messages containing query"
-// @Param        limit		query  int  	false	"number of messages to return"		minimum(1)	maximum(20)
+// @Param        limit		query  int  	false	"number of messages to return"		minimum(1)	maximum(50)
 // @Success      200 		{object}	responses.MessagesResponse
 // @Failure      400		{object}	responses.BadRequest
 // @Failure 	 401    	{object}	responses.Unauthorized

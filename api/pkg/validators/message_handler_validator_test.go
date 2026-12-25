@@ -27,11 +27,18 @@ func TestDelegatedListPaginationBounds(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Empty(t, validate("20", "0"))
-			if name == "phones" {
+			switch name {
+			case "phones":
 				assert.Empty(t, validate("21", "0"))
 				assert.Empty(t, validate("100", "0"))
-			} else {
+			case "messages":
+				assert.Empty(t, validate("21", "0"))
+				assert.Empty(t, validate("50", "0"))
+				assert.NotEmpty(t, validate("51", "0").Get("limit"))
+				assert.NotEmpty(t, validate("100", "0").Get("limit"))
+			case "threads":
 				assert.NotEmpty(t, validate("21", "0").Get("limit"))
+				assert.NotEmpty(t, validate("50", "0").Get("limit"))
 				assert.NotEmpty(t, validate("100", "0").Get("limit"))
 			}
 			assert.NotEmpty(t, validate("0", "0").Get("limit"))
