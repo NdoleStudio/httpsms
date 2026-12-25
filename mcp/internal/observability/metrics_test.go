@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rs/zerolog"
@@ -20,6 +22,33 @@ import (
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestToolMetricsPreserveBodyReadErrors(t *testing.T) {
+	readErr := errors.New("interrupted")
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+	}{
+		{"interrupted", io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(readErr))},
+		{"oversized", strings.NewReader("abcd")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", tc.body)
+			handler := WithRejectedToolCalls(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				var body strings.Builder
+				_, err := io.Copy(&body, r.Body)
+				require.Equal(t, "abc", body.String())
+				if tc.name == "interrupted" {
+					require.ErrorIs(t, err, readErr)
+				} else {
+					var tooLarge *http.MaxBytesError
+					require.ErrorAs(t, err, &tooLarge)
+				}
+			}), 3)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+		})
+	}
+}
 
 func TestInboundToolCallMetrics(t *testing.T) {
 	reader := sdkmetric.NewManualReader()

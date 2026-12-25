@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/NdoleStudio/httpsms/mcp/internal/auth"
@@ -35,9 +35,29 @@ func toolCallCounter() metric.Int64Counter {
 
 type dispatchedCallsKey struct{}
 
-// WithRejectedToolCalls runs inside bearer authentication. The stateless SDK
-// reads a size-limited body and finishes dispatch before returning, but rejects
-// invalid parameters before invoking receiving middleware.
+type toolAttribution struct{ client, source string }
+
+type dispatchedCalls struct {
+	mu     sync.Mutex
+	counts map[toolAttribution]int64
+}
+
+type replayBody struct {
+	reader *bytes.Reader
+	io.Closer
+	readErr error
+}
+
+func (b *replayBody) Read(p []byte) (int, error) {
+	n, err := b.reader.Read(p)
+	if err == io.EOF && b.readErr != nil {
+		return n, b.readErr
+	}
+	return n, err
+}
+
+// WithRejectedToolCalls runs inside bearer authentication. The SDK can reject
+// headers before reading the body, or params before invoking MCPMiddleware.
 func WithRejectedToolCalls(next http.Handler, maxBytes int64) http.Handler {
 	calls := toolCallCounter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -45,21 +65,27 @@ func WithRejectedToolCalls(next http.Handler, maxBytes int64) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		var dispatched atomic.Int64
-		ctx := context.WithValue(r.Context(), dispatchedCallsKey{}, &dispatched)
-		var body bytes.Buffer
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+		dispatched := &dispatchedCalls{counts: make(map[toolAttribution]int64)}
+		ctx := context.WithValue(r.Context(), dispatchedCallsKey{}, dispatched)
 		r = r.WithContext(ctx)
-		r.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.TeeReader(r.Body, &body), r.Body}
+		r.Body = &replayBody{bytes.NewReader(body), r.Body, err}
 		next.ServeHTTP(w, r)
-		if int64(body.Len()) > maxBytes {
+		if err != nil {
 			return
 		}
-		if missed, req := rejectedToolCalls(body.Bytes(), dispatched.Load()); missed > 0 {
+		// The stateless transport finishes dispatch before returning. Legacy
+		// batch members may execute concurrently and report distinct clients.
+		dispatched.mu.Lock()
+		defer dispatched.mu.Unlock()
+		for _, req := range toolAttempts(body, len(dispatched.counts) != 0) {
 			client, source := toolClient(ctx, req)
-			calls.Add(ctx, missed, metric.WithAttributes(
+			key := toolAttribution{client, source}
+			if dispatched.counts[key] > 0 {
+				dispatched.counts[key]--
+				continue
+			}
+			calls.Add(ctx, 1, metric.WithAttributes(
 				attribute.String("mcp.client.name", client),
 				attribute.String("mcp.client.source", source),
 				attribute.String("mcp.outcome", "error"),
@@ -68,41 +94,37 @@ func WithRejectedToolCalls(next http.Handler, maxBytes int64) http.Handler {
 	})
 }
 
-func rejectedToolCalls(body []byte, dispatched int64) (int64, *mcp.CallToolRequest) {
+func toolAttempts(body []byte, dispatched bool) []*mcp.CallToolRequest {
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 {
-		return 0, nil
+		return nil
 	}
 	var messages []json.RawMessage
 	if body[0] == '[' {
-		// Legacy batches share one OAuth identity. Subtract all dispatched
-		// calls rather than attributing failures to a sibling's client info.
 		if json.Unmarshal(body, &messages) != nil {
-			return 0, nil
+			return nil
 		}
-	} else if dispatched != 0 {
-		return 0, nil
+	} else if dispatched {
+		return nil
 	} else {
 		messages = []json.RawMessage{body}
 	}
-	var attempts int64
+	var attempts []*mcp.CallToolRequest
 	for _, raw := range messages {
 		msg, err := jsonrpc.DecodeMessage(raw)
 		call, ok := msg.(*jsonrpc.Request)
 		if err != nil || !ok || !call.IsCall() || call.Method != "tools/call" {
 			continue
 		}
-		attempts++
-		if len(messages) == 1 {
-			var params struct {
-				Meta mcp.Meta `json:"_meta"`
-			}
-			if json.Unmarshal(call.Params, &params) == nil {
-				return 1 - dispatched, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Meta: params.Meta}}
-			}
+		var params struct {
+			Meta mcp.Meta `json:"_meta"`
 		}
+		if json.Unmarshal(call.Params, &params) != nil {
+			params.Meta = nil
+		}
+		attempts = append(attempts, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Meta: params.Meta}})
 	}
-	return attempts - dispatched, nil
+	return attempts
 }
 
 // MCPMiddleware counts inbound tool calls and traces and logs MCP methods. It
@@ -162,10 +184,12 @@ func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind)
 			outcomeAttr := attribute.String("mcp.outcome", outcome)
 			span.SetAttributes(outcomeAttr)
 			if direction == "receive" && method == "tools/call" {
-				if dispatched, ok := ctx.Value(dispatchedCallsKey{}).(*atomic.Int64); ok {
-					dispatched.Add(1)
-				}
 				client, source := toolClient(ctx, req)
+				if dispatched, ok := ctx.Value(dispatchedCallsKey{}).(*dispatchedCalls); ok {
+					dispatched.mu.Lock()
+					dispatched.counts[toolAttribution{client, source}]++
+					dispatched.mu.Unlock()
+				}
 				clientAttr := attribute.String("mcp.client.name", client)
 				sourceAttr := attribute.String("mcp.client.source", source)
 				span.SetAttributes(clientAttr, sourceAttr)

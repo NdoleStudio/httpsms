@@ -565,11 +565,15 @@ func TestStatelessToolMetricsUseOAuthClientNamesNotUserAgents(t *testing.T) {
 	require.Contains(t, string(payload), `-32602`)
 	list := postMCP(t, h, token, `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`, nil)
 	require.NoError(t, list.Body.Close())
-	withInfo := postMCP(t, h, token, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":123,"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"Codex"}}}}`, nil)
+	badCodexCall := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":123,"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"Codex"}}}}`
+	withInfo := postMCP(t, h, token, badCodexCall, nil)
 	require.NoError(t, withInfo.Body.Close())
-	batch := postMCP(t, h, token, `[`+body+`,`+badCall+`]`, nil)
+	batch := postMCP(t, h, token, `[`+body+`,`+badCall+`,`+badCodexCall+`]`, nil)
 	require.NoError(t, batch.Body.Close())
 	require.Equal(t, http.StatusOK, batch.StatusCode)
+	wrongType := postMCP(t, h, h.mintToken(t, allScopes...), body, map[string]string{"Content-Type": "text/plain"})
+	require.NoError(t, wrongType.Body.Close())
+	require.Equal(t, http.StatusUnsupportedMediaType, wrongType.StatusCode)
 	var result metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &result))
 	counts := map[string]int64{}
@@ -586,7 +590,7 @@ func TestStatelessToolMetricsUseOAuthClientNamesNotUserAgents(t *testing.T) {
 	}
 	require.Equal(t, map[string]int64{
 		"Copilot:success": 1, "Claude:success": 1, "Other:success": 1,
-		"Cursor:error": 2, "Cursor:success": 1, "Codex:error": 1,
+		"Cursor:error": 2, "Cursor:success": 1, "Codex:error": 2, "Other:error": 1,
 	}, counts)
 }
 
