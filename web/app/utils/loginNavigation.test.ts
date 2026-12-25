@@ -10,6 +10,38 @@ import {
 } from 'vue-router'
 import { useGoBack } from '../composables/useGoBack'
 
+void test('OAuth entry leaves the ordinary SPA before showing consent or login', async () => {
+  const hash = '#' + 'a'.repeat(43)
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: ['/login', '/oauth/consent', '/threads'].map((path) => ({
+      path,
+      component: {},
+    })),
+  })
+  Object.assign(globalThis, {
+    location: { pathname: '/threads' },
+    defineNuxtRouteMiddleware: (guard: NavigationGuard) => guard,
+    navigateTo: (path: string, options: { external: boolean }) => ({
+      path,
+      ...options,
+    }),
+  })
+  const { default: guard } = await import('../middleware/oauth-document.global')
+  const from = router.currentRoute.value
+  for (const path of ['/oauth/consent', '/login?to=/oauth/consent']) {
+    await router.push(path + hash)
+    const to = router.currentRoute.value
+    assert.deepEqual(await guard(to, from), {
+      path: '/oauth/consent' + hash,
+      external: true,
+      replace: true,
+    })
+  }
+  await router.push('/login')
+  assert.equal(await guard(router.currentRoute.value, from), undefined)
+})
+
 void test('login preserves the consent fragment without sending it in the query', async () => {
   const hash = '#' + 'a'.repeat(43)
   Object.assign(globalThis, {

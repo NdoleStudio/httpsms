@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -187,6 +188,35 @@ func TestClientNameByteLimit(t *testing.T) {
 	require.NoError(t, store.PutDynamicClient(t.Context(), client, dynamicClientTTL))
 	_, err = NewClientResolver(http.DefaultClient, store).Resolve(t.Context(), client.ID, testMetadataSource)
 	require.ErrorIs(t, err, ErrClientMetadataInvalid)
+}
+
+func TestRegistrationBoundsStoredClientMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		uri           string
+		count, length int
+	}{
+		{"client URI", "https://example.com/" + strings.Repeat("a", 2048), 1, 1},
+		{"redirect URI", "", 1, 2048},
+		{"redirect count", "", 17, 1},
+		{"total encoded size", "", 5, 1800},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := validTestClient(testMetadataClientID, nil)
+			client.URI = tc.uri
+			for i := range tc.count {
+				client.RedirectURIs = append(client.RedirectURIs, fmt.Sprintf("https://example.com/%d/%s", i, strings.Repeat("a", tc.length)))
+			}
+			body, err := json.Marshal(client)
+			require.NoError(t, err)
+			rec := httptest.NewRecorder()
+			NewRegistrationHandler(newClientsTestStore(t), newClientsTestLimiter(t))(rec, httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(body)))
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Contains(t, rec.Body.String(), "invalid_client_metadata")
+			_, err = parseCIMDDocument(client.ID, body)
+			require.ErrorIs(t, err, ErrClientMetadataInvalid)
+		})
+	}
 }
 
 func TestMetadataUsesPublicCodeFlowDefaults(t *testing.T) {

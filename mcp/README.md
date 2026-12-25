@@ -187,12 +187,12 @@ the integration suite still runs and must pass.
    and publishes MCP, but skips its Cloud Run deployment. API and web
    deployments are unaffected.
 3. After merge, copy the full `@sha256:` image reference from the successful
-   CI/CD run summary. In **Cloud Run → Create service**, choose that existing
-   image, service `httpsms-mcp`, region `us-east1`, port `8080`, and runtime
-   identity `http-sms-mcp-runtime@httpsms-86c51.iam.gserviceaccount.com`.
-   Set the variables below in **Containers → Variables & Secrets** as direct
-   environment variables before creating the first revision. Use the actual
-   tested image, not a placeholder.
+   CI/CD run summary. In **Cloud Run → httpsms-mcp → Edit & deploy new revision**,
+   replace the private placeholder image with this tested digest. If the service
+   does not exist, create it in `us-east1` on port `8080` using runtime identity
+   `http-sms-mcp-runtime@httpsms-86c51.iam.gserviceaccount.com`.
+   Add the direct environment variables below in **Containers → Variables & Secrets**
+   in the same revision as the tested image. Never give the placeholder credentials.
 
 | Set directly on Cloud Run and preserved on redeploy | Value |
 | --- | --- |
@@ -214,11 +214,14 @@ REDIS_CLUSTER=true
 AXIOM_DATASET_EVENTS=<same dataset name as the GitHub variable>
 ```
 
-4. Allow public invocation for OAuth discovery and sign-in. The `/mcp` route
+### Enable traffic and automatic updates
+
+1. Once the tested MCP revision is ready and serving all traffic, allow public
+   invocation for OAuth discovery and sign-in. The `/mcp` route
    still requires a bearer token. Grant the GitHub deployer Cloud Run Developer
    on `httpsms-mcp`, then configure the domain below. Verify `/healthz`, OAuth
    discovery, and a signed-in `list_phones` call.
-5. Delete `MCP_PUBLISH_ONLY` from the repository variables to enable normal
+2. Delete `MCP_PUBLISH_ONLY` from the repository variables to enable normal
    updates. If `main` advanced during setup, run CI/CD on `main` again.
 
 ## One-time custom-domain mapping

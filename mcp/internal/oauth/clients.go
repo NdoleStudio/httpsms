@@ -80,6 +80,9 @@ var (
 const (
 	maxClientMetadataBytes = 256 * 1024
 	maxClientNameBytes     = 256
+	maxClientURIBytes      = 2048
+	maxRedirectURIs        = 16
+	maxClientRecordBytes   = 8 * 1024
 	cimdFetchTimeout       = 5 * time.Second
 	cimdCacheTTL           = 15 * time.Minute
 	dynamicClientTTL       = 24 * time.Hour
@@ -487,11 +490,20 @@ func validateClientDocument(client Client) (Client, error) {
 	if len(client.Name) > maxClientNameBytes {
 		return Client{}, fmt.Errorf("%w: client_name exceeds %d bytes", ErrClientMetadataInvalid, maxClientNameBytes)
 	}
+	if len(client.URI) > maxClientURIBytes {
+		return Client{}, fmt.Errorf("%w: client_uri exceeds %d bytes", ErrClientMetadataInvalid, maxClientURIBytes)
+	}
 
 	if len(client.RedirectURIs) == 0 {
 		return Client{}, fmt.Errorf("%w: redirect_uris is required", ErrClientMetadataInvalid)
 	}
+	if len(client.RedirectURIs) > maxRedirectURIs {
+		return Client{}, fmt.Errorf("%w: at most %d redirect_uris are allowed", ErrClientMetadataInvalid, maxRedirectURIs)
+	}
 	for _, redirectURI := range client.RedirectURIs {
+		if len(redirectURI) > maxClientURIBytes {
+			return Client{}, fmt.Errorf("%w: redirect_uri exceeds %d bytes", ErrClientMetadataInvalid, maxClientURIBytes)
+		}
 		if err := validateRedirectURI(redirectURI); err != nil {
 			return Client{}, err
 		}
@@ -513,6 +525,11 @@ func validateClientDocument(client Client) (Client, error) {
 		return Client{}, fmt.Errorf("%w: must be \"none\", got %q", ErrUnsupportedAuthMethod, client.TokenEndpointAuthMethod)
 	}
 
+	// Bound the retained JSON after defaults and escaping, not just the incoming body.
+	record, err := json.Marshal(client)
+	if err != nil || len(record) > maxClientRecordBytes {
+		return Client{}, fmt.Errorf("%w: client record exceeds %d bytes", ErrClientMetadataInvalid, maxClientRecordBytes)
+	}
 	return client, nil
 }
 
