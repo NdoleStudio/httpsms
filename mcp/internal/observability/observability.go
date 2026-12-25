@@ -1,5 +1,5 @@
 // Package observability bootstraps the httpSMS MCP service's structured
-// logging and distributed tracing, following the same conventions as the
+// logging, metrics, and distributed tracing, following the same conventions as the
 // httpSMS API: local console logs, Axiom in production, W3C trace
 // context propagation, and an OpenTelemetry tracer provider that exports to
 // whichever backend is configured through the environment (or exports
@@ -13,12 +13,16 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"time"
 
 	axiomzerolog "github.com/axiomhq/axiom-go/adapters/zerolog"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
@@ -26,31 +30,22 @@ import (
 	"github.com/NdoleStudio/httpsms/mcp/internal/config"
 )
 
-// Environment variables that select an OTLP exporter destination for traces.
-// These are the standard OpenTelemetry SDK variable names; otlptracehttp
-// reads OTEL_EXPORTER_OTLP_ENDPOINT/OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-// itself, but New checks for their presence up front so it can fall back to
-// a no-exporter local mode instead of constructing an exporter that would
-// otherwise silently point nowhere.
+// An explicit OTLP endpoint overrides Axiom for the corresponding signal.
 const (
-	otlpEndpointEnv       = "OTEL_EXPORTER_OTLP_ENDPOINT"
-	otlpTracesEndpointEnv = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
-	axiomTokenEnv         = "AXIOM_TOKEN"
-	axiomEventsDatasetEnv = "AXIOM_DATASET_EVENTS"
-	axiomOTLPEndpointEnv  = "AXIOM_OTLP_ENDPOINT"
-	defaultAxiomEndpoint  = "us-east-1.aws.edge.axiom.co"
+	otlpEndpointEnv        = "OTEL_EXPORTER_OTLP_ENDPOINT"
+	otlpTracesEndpointEnv  = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+	otlpMetricsEndpointEnv = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+	axiomTokenEnv          = "AXIOM_TOKEN"
+	axiomEventsDatasetEnv  = "AXIOM_DATASET_EVENTS"
+	axiomMetricsDatasetEnv = "AXIOM_DATASET_METRICS"
+	axiomOTLPEndpointEnv   = "AXIOM_OTLP_ENDPOINT"
+	defaultAxiomEndpoint   = "us-east-1.aws.edge.axiom.co"
 )
 
-// New configures zerolog and OpenTelemetry tracing for serviceName at
-// version. It registers a global W3C (tracecontext + baggage) propagator and
-// a global TracerProvider, then returns a logger, a shutdown function that
-// flushes and stops the tracer provider, and any setup error.
+// New configures zerolog, W3C propagation, and OpenTelemetry tracing and
+// metrics. Shutdown flushes both providers before closing the logger.
 //
-// Without a configured OTLP or Axiom destination, New registers a
-// TracerProvider with no span processor: spans are
-// still created (so context propagation and span-derived log fields keep
-// working) but nothing is exported over the network. This is the local
-// development / test mode.
+// Without a destination, local traces and metrics are not exported.
 func New(ctx context.Context, serviceName string, version string) (zerolog.Logger, func(context.Context) error, error) {
 	logger, closeLogger, err := newLogger(serviceName, version)
 	if err != nil {
@@ -86,15 +81,63 @@ func New(ctx context.Context, serviceName string, version string) (zerolog.Logge
 	}
 
 	provider := sdktrace.NewTracerProvider(options...)
+	meters, err := newMeterProvider(ctx, res)
+	if err != nil {
+		_ = provider.Shutdown(ctx)
+		closeLogger()
+		return zerolog.Nop(), noopShutdown, err
+	}
 	otel.SetTracerProvider(provider)
+	otel.SetMeterProvider(meters)
 
 	shutdown := func(shutdownCtx context.Context) error {
-		err := provider.Shutdown(shutdownCtx)
+		err := errors.Join(meters.Shutdown(shutdownCtx), provider.Shutdown(shutdownCtx))
 		closeLogger()
 		return err
 	}
 
 	return logger, shutdown, nil
+}
+
+func newMeterProvider(ctx context.Context, res *resource.Resource) (*sdkmetric.MeterProvider, error) {
+	options := []sdkmetric.Option{sdkmetric.WithResource(res)}
+	var exporterOptions []otlpmetrichttp.Option
+	if os.Getenv(otlpEndpointEnv) == "" && os.Getenv(otlpMetricsEndpointEnv) == "" {
+		dataset := os.Getenv(axiomMetricsDatasetEnv)
+		if !useAxiom() || dataset == "" {
+			return sdkmetric.NewMeterProvider(options...), nil
+		}
+		exporterOptions = append(exporterOptions,
+			otlpmetrichttp.WithEndpoint(axiomEndpoint()),
+			otlpmetrichttp.WithHeaders(map[string]string{
+				"Authorization":   "Bearer " + os.Getenv(axiomTokenEnv),
+				"X-Axiom-Dataset": dataset,
+			}))
+	}
+	// Deltas count even the first batch from a short-lived Cloud Run instance.
+	exporterOptions = append(exporterOptions, otlpmetrichttp.WithTemporalitySelector(func(kind sdkmetric.InstrumentKind) metricdata.Temporality {
+		if kind == sdkmetric.InstrumentKindCounter {
+			return metricdata.DeltaTemporality
+		}
+		return sdkmetric.DefaultTemporalitySelector(kind)
+	}))
+	exporter, err := otlpmetrichttp.New(ctx, exporterOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("observability: cannot create OTLP metric exporter: %w", err)
+	}
+	reader := sdkmetric.NewPeriodicReader(exporter, sdkmetric.WithInterval(30*time.Second))
+	options = append(options, sdkmetric.WithReader(reader), sdkmetric.WithView(func(instrument sdkmetric.Instrument) (sdkmetric.Stream, bool) {
+		// Do not change the API's existing HTTP metric series in the shared dataset.
+		return sdkmetric.Stream{Aggregation: sdkmetric.AggregationDrop{}}, instrument.Scope.Name != mcpInstrumentationName
+	}))
+	return sdkmetric.NewMeterProvider(options...), nil
+}
+
+func axiomEndpoint() string {
+	if endpoint := os.Getenv(axiomOTLPEndpointEnv); endpoint != "" {
+		return endpoint
+	}
+	return defaultAxiomEndpoint
 }
 
 // traceExporterOptions selects a standard OTLP destination when configured,
@@ -115,13 +158,8 @@ func traceExporterOptions() ([]otlptracehttp.Option, bool) {
 		return nil, false
 	}
 
-	endpoint := os.Getenv(axiomOTLPEndpointEnv)
-	if endpoint == "" {
-		endpoint = defaultAxiomEndpoint
-	}
-
 	return []otlptracehttp.Option{
-		otlptracehttp.WithEndpoint(endpoint),
+		otlptracehttp.WithEndpoint(axiomEndpoint()),
 		otlptracehttp.WithHeaders(map[string]string{
 			"Authorization":   "Bearer " + token,
 			"X-Axiom-Dataset": dataset,

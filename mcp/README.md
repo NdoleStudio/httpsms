@@ -49,6 +49,8 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | `SEND_TOOLS_PER_MINUTE` | `30` | Per-user rate limit for `send_sms`. |
 | `KEY_CREATES_PER_HOUR` | `10` | Per-user rate limit for `create_phone_api_key`. |
 | `KEY_ROTATIONS_PER_HOUR` | `3` | Per-user rate limit for `rotate_user_api_key`. |
+| `AXIOM_DATASET_METRICS` | unset | Axiom OpenTelemetry metrics dataset. GitHub Actions defaults this to `metrics` on Cloud Run. The Axiom token must have ingest permission for this dataset. |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | unset | OTLP/HTTP metrics endpoint (including `/v1/metrics`). This or `OTEL_EXPORTER_OTLP_ENDPOINT` overrides Axiom for metrics. |
 | `AXIOM_OTLP_ENDPOINT` | `us-east-1.aws.edge.axiom.co` | Override the Axiom OTLP/HTTP endpoint, for example for another Axiom region. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | unset | Standard OpenTelemetry trace-export destination. When either is set it takes precedence over the Axiom trace exporter; all standard OTLP/HTTP headers and TLS variables remain supported. |
 
@@ -140,7 +142,7 @@ or the health check will fail and the revision will never become ready.
 
 Like the API, MCP uses zerolog's console writer on stderr locally and sends
 structured events directly to Axiom in production or on Cloud Run. Startup
-fails if either Axiom setting is missing. The server flushes logs on shutdown.
+requires `AXIOM_TOKEN` and `AXIOM_DATASET_EVENTS`. The server flushes logs on shutdown.
 
 The server emits nested OpenTelemetry spans for:
 
@@ -156,6 +158,27 @@ messages, resource URIs, response bodies, OAuth values, API keys, and bearer
 tokens are never attached to spans or logs. Structured HTTP and MCP logs carry
 the matching `trace_id` and `span_id`, allowing an Axiom query to move between
 an event and its trace.
+
+The `mcp.tool.calls` OpenTelemetry delta counter counts each authenticated
+inbound `tools/call` attempt once, including failed calls and confirmation
+retries. Discovery, tool listing, OAuth requests and outbound MCP messages
+are excluded. Metrics are exported every 30 seconds and flushed on shutdown.
+Cloud Run CPU throttling can delay exports while an instance is idle.
+
+`mcp.client.name` is a bounded family such as `Claude` or `Copilot`, not
+the raw client name. `mcp.client.source` records whether the name came from
+MCP `clientInfo.name` (`client_info`), OAuth registration (`oauth`, including
+the known Copilot CLI metadata URL for old grants), or neither (`unknown`,
+reported as `Other`). The OAuth hint survives refresh without a lookup per
+call. Client names are self-reported, never used for authorization. No user
+agent, user ID, client ID, version, or tool argument is a metric label.
+`mcp.outcome` separates `success` from `error`.
+
+For calls per client per five minutes in Axiom, sum the exported deltas:
+
+```mpl
+metrics:`mcp.tool.calls` | align to 5m using sum | group by `mcp.client.name` using sum
+```
 
 The official `modelcontextprotocol/go-sdk` does not currently provide a
 built-in OpenTelemetry integration. It exposes `AddReceivingMiddleware` and
@@ -199,7 +222,7 @@ the integration suite still runs and must pass.
 | `MCP_SIGNING_PRIVATE_KEY` | Fresh production RSA private key, at least 2048 bits, with real PEM line breaks |
 | `MCP_SIGNING_KEY_ID` | Unique key ID, e.g. `prod-mcp-key-1` |
 | `REDIS_URL` | Production Redis Cluster seed URL, database 0 |
-| `AXIOM_TOKEN` | Axiom ingest token for the events dataset |
+| `AXIOM_TOKEN` | Axiom ingest token for both the events and metrics datasets |
 
 Also set these non-secret values for the first revision. Subsequent deployments
 refresh only these values with `--update-env-vars`:
@@ -212,6 +235,7 @@ HTTPSMS_WEB_URL=https://httpsms.com
 FIREBASE_PROJECT_ID=httpsms-86c51
 REDIS_CLUSTER=true
 AXIOM_DATASET_EVENTS=<same dataset name as the GitHub variable>
+AXIOM_DATASET_METRICS=metrics
 ```
 
 ### Enable traffic and automatic updates

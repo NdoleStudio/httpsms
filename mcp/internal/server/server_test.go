@@ -20,6 +20,9 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/NdoleStudio/httpsms/mcp/internal/auth"
 	"github.com/NdoleStudio/httpsms/mcp/internal/config"
@@ -525,6 +528,47 @@ func TestSecretResultAndErrorResponsesOnMCPAreNeverCached(t *testing.T) {
 	resp2 := postMCP(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, nil)
 	defer resp2.Body.Close()
 	require.Equal(t, "no-store", resp2.Header.Get("Cache-Control"))
+}
+
+func TestStatelessToolMetricsUseOAuthClientNamesNotUserAgents(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previous := otel.GetMeterProvider()
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+	h := newTestHarness(t)
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_phones","arguments":{}}}`
+	for _, tc := range []struct{ client, family string }{
+		{"https://github.com/copilot/cli/client-metadata.json", ""},
+		{"opaque-client", "Claude"},
+		{"another-client", ""},
+	} {
+		token, err := h.keys.SignMCPAccessToken(auth.Principal{UserID: testFirebaseUID, ClientFamily: tc.family}, tc.client, allScopes, time.Minute)
+		require.NoError(t, err)
+		resp := postMCP(t, h, token, body, map[string]string{"User-Agent": "Cursor/1.0"})
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+	}
+	denied := postMCP(t, h, "invalid", body, nil)
+	require.NoError(t, denied.Body.Close())
+	require.Equal(t, http.StatusUnauthorized, denied.StatusCode)
+	var result metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &result))
+	counts := map[string]int64{}
+	for _, scope := range result.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name == "mcp.tool.calls" {
+				for _, p := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					client, _ := p.Attributes.Value("mcp.client.name")
+					counts[client.AsString()] += p.Value
+				}
+			}
+		}
+	}
+	require.Equal(t, map[string]int64{"Copilot": 1, "Claude": 1, "Other": 1}, counts)
 }
 
 func TestToolRateLimitIsEnforcedBeforeToolExecution(t *testing.T) {

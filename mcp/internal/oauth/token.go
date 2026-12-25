@@ -116,7 +116,7 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	principal := auth.Principal{UserID: record.UserID, Email: record.Email}
+	principal := auth.Principal{UserID: record.UserID, Email: record.Email, ClientFamily: record.ClientFamily}
 	var refreshScopes []string
 	if record.AllowRefresh {
 		refreshScopes = record.Scopes
@@ -176,7 +176,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		scopes = requested
 	}
 
-	principal := auth.Principal{UserID: grant.UserID, Email: grant.Email}
+	principal := auth.Principal{UserID: grant.UserID, Email: grant.Email, ClientFamily: grant.ClientFamily}
 	// Charge the verified account, not the presented token or client ID.
 	// Replays above still revoke the active family even when its budget is exhausted.
 	retryAfter, err := s.store.AdmitRefresh(r.Context(), grant.UserID)
@@ -223,14 +223,15 @@ func (s *Server) issueTokens(w http.ResponseWriter, ctx context.Context, princip
 	}
 
 	newGrant := RefreshGrant{
-		Token:     newRefreshToken,
-		UserID:    principal.UserID,
-		Email:     principal.Email,
-		ClientID:  clientID,
-		Scopes:    refreshScopes,
-		Resource:  resource,
-		FamilyID:  familyID,
-		CreatedAt: time.Now().UTC(),
+		Token:        newRefreshToken,
+		UserID:       principal.UserID,
+		Email:        principal.Email,
+		ClientID:     clientID,
+		ClientFamily: principal.ClientFamily,
+		Scopes:       refreshScopes,
+		Resource:     resource,
+		FamilyID:     familyID,
+		CreatedAt:    time.Now().UTC(),
 	}
 
 	var storeErr error
