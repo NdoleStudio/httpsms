@@ -574,6 +574,13 @@ func TestStatelessToolMetricsUseOAuthClientNamesNotUserAgents(t *testing.T) {
 	wrongType := postMCP(t, h, h.mintToken(t, allScopes...), body, map[string]string{"Content-Type": "text/plain"})
 	require.NoError(t, wrongType.Body.Close())
 	require.Equal(t, http.StatusUnsupportedMediaType, wrongType.StatusCode)
+	oversized := postMCP(t, h, token, badCodexCall+strings.Repeat(" ", 1<<20), nil)
+	require.NoError(t, oversized.Body.Close())
+	require.Equal(t, http.StatusRequestEntityTooLarge, oversized.StatusCode)
+	initialize := `{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"Claude","version":"1"}}}`
+	initialized := postMCP(t, h, token, `[`+initialize+`,`+body+`]`, nil)
+	require.NoError(t, initialized.Body.Close())
+	require.Equal(t, http.StatusOK, initialized.StatusCode)
 	var result metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &result))
 	counts := map[string]int64{}
@@ -589,8 +596,8 @@ func TestStatelessToolMetricsUseOAuthClientNamesNotUserAgents(t *testing.T) {
 		}
 	}
 	require.Equal(t, map[string]int64{
-		"Copilot:success": 1, "Claude:success": 1, "Other:success": 1,
-		"Cursor:error": 2, "Cursor:success": 1, "Codex:error": 2, "Other:error": 1,
+		"Copilot:success": 1, "Claude:success": 2, "Other:success": 1,
+		"Cursor:error": 2, "Cursor:success": 1, "Codex:error": 3, "Other:error": 1,
 	}, counts)
 }
 

@@ -35,11 +35,23 @@ func toolCallCounter() metric.Int64Counter {
 
 type dispatchedCallsKey struct{}
 
-type toolAttribution struct{ client, source string }
-
 type dispatchedCalls struct {
 	mu     sync.Mutex
-	counts map[toolAttribution]int64
+	counts map[string]int64
+}
+
+// Match by explicit message metadata only. A legacy initialize in the same
+// batch can supply a session client to the SDK that isn't on the wire here.
+func messageFamily(req mcp.Request) string {
+	call, ok := req.(*mcp.CallToolRequest)
+	if !ok || call == nil || call.Params == nil {
+		return ""
+	}
+	message := &mcp.CallToolRequest{Params: call.Params}
+	if info := message.ClientInfo(); info != nil {
+		return auth.ClientFamily(info.Name)
+	}
+	return ""
 }
 
 type replayBody struct {
@@ -66,25 +78,23 @@ func WithRejectedToolCalls(next http.Handler, maxBytes int64) http.Handler {
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
-		dispatched := &dispatchedCalls{counts: make(map[toolAttribution]int64)}
+		dispatched := &dispatchedCalls{counts: make(map[string]int64)}
 		ctx := context.WithValue(r.Context(), dispatchedCallsKey{}, dispatched)
 		r = r.WithContext(ctx)
 		r.Body = &replayBody{bytes.NewReader(body), r.Body, err}
 		next.ServeHTTP(w, r)
-		if err != nil {
-			return
-		}
+		// Even on read errors the bounded prefix can hold a complete envelope.
 		// The stateless transport finishes dispatch before returning. Legacy
 		// batch members may execute concurrently and report distinct clients.
 		dispatched.mu.Lock()
 		defer dispatched.mu.Unlock()
 		for _, req := range toolAttempts(body, len(dispatched.counts) != 0) {
-			client, source := toolClient(ctx, req)
-			key := toolAttribution{client, source}
+			key := messageFamily(req)
 			if dispatched.counts[key] > 0 {
 				dispatched.counts[key]--
 				continue
 			}
+			client, source := toolClient(ctx, req)
 			calls.Add(ctx, 1, metric.WithAttributes(
 				attribute.String("mcp.client.name", client),
 				attribute.String("mcp.client.source", source),
@@ -187,7 +197,7 @@ func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind)
 				client, source := toolClient(ctx, req)
 				if dispatched, ok := ctx.Value(dispatchedCallsKey{}).(*dispatchedCalls); ok {
 					dispatched.mu.Lock()
-					dispatched.counts[toolAttribution{client, source}]++
+					dispatched.counts[messageFamily(req)]++
 					dispatched.mu.Unlock()
 				}
 				clientAttr := attribute.String("mcp.client.name", client)

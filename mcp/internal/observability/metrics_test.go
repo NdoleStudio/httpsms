@@ -24,30 +24,47 @@ import (
 )
 
 func TestToolMetricsPreserveBodyReadErrors(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previous := otel.GetMeterProvider()
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_phones"}}`
 	readErr := errors.New("interrupted")
 	for _, tc := range []struct {
 		name string
 		body io.Reader
 	}{
-		{"interrupted", io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(readErr))},
-		{"oversized", strings.NewReader("abcd")},
+		{"interrupted", io.MultiReader(strings.NewReader(call), iotest.ErrReader(readErr))},
+		{"oversized", strings.NewReader(call + " ")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/mcp", tc.body)
 			handler := WithRejectedToolCalls(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 				var body strings.Builder
 				_, err := io.Copy(&body, r.Body)
-				require.Equal(t, "abc", body.String())
+				require.Equal(t, call, body.String())
 				if tc.name == "interrupted" {
 					require.ErrorIs(t, err, readErr)
 				} else {
 					var tooLarge *http.MaxBytesError
 					require.ErrorAs(t, err, &tooLarge)
 				}
-			}), 3)
+			}), int64(len(call)))
 			handler.ServeHTTP(httptest.NewRecorder(), req)
 		})
 	}
+	var data metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &data))
+	require.Len(t, data.ScopeMetrics, 1)
+	points := data.ScopeMetrics[0].Metrics[0].Data.(metricdata.Sum[int64]).DataPoints
+	require.Len(t, points, 1)
+	require.EqualValues(t, 2, points[0].Value)
+	outcome, _ := points[0].Attributes.Value("mcp.outcome")
+	require.Equal(t, "error", outcome.AsString())
 }
 
 func TestInboundToolCallMetrics(t *testing.T) {
