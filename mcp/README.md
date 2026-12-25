@@ -24,7 +24,7 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | `REDIS_URL` | Connection string for OAuth, rate limits, and confirmations. For Redis Cluster, use a seed node and set `REDIS_CLUSTER=true` (see [Redis](#redis)). |
 | `FIREBASE_PROJECT_ID` | Firebase project used to verify ID tokens during login. |
 | `HTTPSMS_WEB_URL` | Trusted web app origin, e.g. `https://httpsms.com`. Required in production; defaults to `http://localhost:3000` locally. |
-| `AXIOM_TOKEN` | Required on Cloud Run or with `ENV=production`. The deploy job binds the `axiom-token` secret. |
+| `AXIOM_TOKEN` | Required on Cloud Run or with `ENV=production`. Set it directly on the Cloud Run service. |
 | `AXIOM_DATASET_EVENTS` | Required on Cloud Run or with `ENV=production`. The deploy job reads the GitHub Actions repository variable of the same name. |
 | `MCP_SIGNING_KEY_ID` | The `kid` this instance signs with and publishes at `/.well-known/jwks.json`. |
 | `MCP_SIGNING_PRIVATE_KEY` **or** `MCP_SIGNING_PRIVATE_KEY_FILE` | PEM-encoded RSA private key (>=2048 bits, PKCS#1) used to sign MCP access tokens and API delegation tokens. Exactly one of these two must be set. |
@@ -168,46 +168,58 @@ The runner compiles the binary and supplies it to `mcp/Dockerfile` as the
 `builder` context. Compose runs `http-sms-mcp:test`. After tests pass on
 `main`, [CI/CD](../.github/workflows/ci.yaml) transfers that same image to
 `Deploy MCP` as an artifact. The job pushes it to
-`us.gcr.io/httpsms-86c51/http-sms-mcp` and deploys the pushed digest to
-Cloud Run in `us-east1`. There is no Cloud Build trigger or second build.
+`us.gcr.io/httpsms-86c51/http-sms-mcp` and normally deploys the pushed digest
+to the Cloud Run service `httpsms-mcp` in `us-east1`. There is no Cloud Build
+trigger or second build.
 On pushes to `main`, MCP deployment also waits for API deployment.
 To deploy MCP alone, choose **Actions → CI/CD → Run workflow → main**;
 the integration suite still runs and must pass.
 
-Create the Cloud Run runtime service account `http-sms-mcp-runtime` in
-`httpsms-86c51`. Reuse the API's `GCP_WORKLOAD_IDENTITY_PROVIDER` and
-`GCP_SERVICE_ACCOUNT` GitHub secrets. The federated deploy identity needs
-Artifact Registry write access, permission to deploy a public Cloud Run
-service and permission to act as the runtime account. Only the runtime
-account needs access to application secrets.
+### First deployment
 
-Before the first deployment, set the `AXIOM_DATASET_EVENTS` repository
-variable under **Settings → Secrets and variables → Actions → Variables**
-to the API's events dataset name. The workflow passes it and
-`REDIS_CLUSTER=true` alongside `ENV`, `MCP_BASE_URL`, `HTTPSMS_API_URL`,
-`FIREBASE_PROJECT_ID`, and `HTTPSMS_WEB_URL` using `--update-env-vars`.
-No placeholder Cloud Run service is needed for these settings.
-Secret values are not supplied to GitHub Actions. They are
-referenced from Google Secret Manager with `--update-secrets`:
+1. In `httpsms-86c51`, create `http-sms-mcp-runtime` and grant the existing
+   GitHub deployer Service Account User on that identity and Artifact Registry
+   Writer on `us.gcr.io`. Reuse the API's `GCP_WORKLOAD_IDENTITY_PROVIDER`
+   and `GCP_SERVICE_ACCOUNT` GitHub secrets.
+2. Under **Settings → Secrets and variables → Actions → Variables**, set
+   `AXIOM_DATASET_EVENTS` to the API's events dataset name and
+   `MCP_PUBLISH_ONLY=true` before merging. The `main` workflow still tests
+   and publishes MCP, but skips its Cloud Run deployment. API and web
+   deployments are unaffected.
+3. After merge, copy the full `@sha256:` image reference from the successful
+   CI/CD run summary. In **Cloud Run → Create service**, choose that existing
+   image, service `httpsms-mcp`, region `us-east1`, port `8080`, and runtime
+   identity `http-sms-mcp-runtime@httpsms-86c51.iam.gserviceaccount.com`.
+   Set the variables below in **Containers → Variables & Secrets** as direct
+   environment variables before creating the first revision. Use the actual
+   tested image, not a placeholder.
 
-| Cloud Run env var | Secret Manager secret |
+| Set directly on Cloud Run and preserved on redeploy | Value |
 | --- | --- |
-| `MCP_SIGNING_PRIVATE_KEY` | `mcp-signing-private-key` |
-| `MCP_SIGNING_KEY_ID` | `mcp-signing-key-id` |
-| `REDIS_URL` | `mcp-redis-url` |
-| `AXIOM_TOKEN` | `axiom-token` |
+| `MCP_SIGNING_PRIVATE_KEY` | Fresh production RSA private key, at least 2048 bits, with real PEM line breaks |
+| `MCP_SIGNING_KEY_ID` | Unique key ID, e.g. `prod-mcp-key-1` |
+| `REDIS_URL` | Production Redis Cluster seed URL, database 0 |
+| `AXIOM_TOKEN` | Axiom ingest token for the events dataset |
 
-Create/update these once with, e.g.:
+Also set these non-secret values for the first revision. Subsequent deployments
+refresh only these values with `--update-env-vars`:
 
-```bash
-printf '%s' "$PRIVATE_KEY_PEM" | gcloud secrets create mcp-signing-private-key --data-file=-
-printf '%s' "prod-mcp-key-1"   | gcloud secrets create mcp-signing-key-id --data-file=-
-printf '%s' "$REDIS_URL"       | gcloud secrets create mcp-redis-url --data-file=-
-printf '%s' "$AXIOM_TOKEN"      | gcloud secrets create axiom-token --data-file=-
+```dotenv
+ENV=production
+MCP_BASE_URL=https://mcp.httpsms.com
+HTTPSMS_API_URL=https://api.httpsms.com
+HTTPSMS_WEB_URL=https://httpsms.com
+FIREBASE_PROJECT_ID=httpsms-86c51
+REDIS_CLUSTER=true
+AXIOM_DATASET_EVENTS=<same dataset name as the GitHub variable>
 ```
 
-The Cloud Run service's runtime service account needs
-`roles/secretmanager.secretAccessor` on each secret.
+4. Allow public invocation for OAuth discovery and sign-in. The `/mcp` route
+   still requires a bearer token. Grant the GitHub deployer Cloud Run Developer
+   on `httpsms-mcp`, then configure the domain below. Verify `/healthz`, OAuth
+   discovery, and a signed-in `list_phones` call.
+5. Delete `MCP_PUBLISH_ONLY` from the repository variables to enable normal
+   updates. If `main` advanced during setup, run CI/CD on `main` again.
 
 ## One-time custom-domain mapping
 
@@ -219,8 +231,8 @@ is already satisfied.
 `mcp.httpsms.com` is mapped once, not on every deploy:
 
 ```bash
-gcloud run domain-mappings create \
-  --service=http-sms-mcp \
+gcloud beta run domain-mappings create \
+  --service=httpsms-mcp \
   --domain=mcp.httpsms.com \
   --region=us-east1
 ```
@@ -230,7 +242,7 @@ Then add the DNS records the command prints (typically a `CNAME` to
 provider for `httpsms.com`. Verify with:
 
 ```bash
-gcloud run domain-mappings describe \
+gcloud beta run domain-mappings describe \
   --domain=mcp.httpsms.com --region=us-east1 \
   --format="value(status.conditions)"
 dig +short mcp.httpsms.com
@@ -287,20 +299,13 @@ JWKS. Rotation therefore works like this, in order:
 
 1. Generate a new RSA private key (>=2048 bits) and choose a **new, never
    reused** `kid` (e.g. append an incrementing suffix: `prod-mcp-key-2`).
-2. Update the `mcp-signing-private-key` and `mcp-signing-key-id` secrets in
-   Secret Manager with the new values (add new versions; do not delete the
-   old versions until the rollout below is confirmed healthy, so you can roll
-   back).
-3. Set the GitHub Actions repository variables `MCP_SIGNING_KEY_VERSION`
-   and `MCP_SIGNING_KID_VERSION` together to matching numeric Secret Manager
-   versions (both default to `1`). Run the workflow on `main`. Do not bind the
-   signing pair to `latest`: Cloud Run resolves secret environment values at
-   instance startup, not once per revision. Avoid traffic splitting between
+2. Update `MCP_SIGNING_PRIVATE_KEY` and `MCP_SIGNING_KEY_ID` together on
+   `httpsms-mcp` in one Cloud Run revision. Avoid splitting traffic between
    revisions using different signing keys.
-4. Confirm `/.well-known/jwks.json` now serves the new `kid` and that the API
+3. Confirm `/.well-known/jwks.json` now serves the new `kid` and that the API
    picks it up (its cache self-heals; see above). Watch API logs for
    delegated-auth failures during the rollout window.
-5. **Expected, safe side effect:** every previously issued MCP access token
+4. **Expected, safe side effect:** every previously issued MCP access token
    (`MCP_ACCESS_TOKEN_TTL`, default 15 minutes) can no longer be verified
    once the old key is gone from this service's in-memory `KeySet`, because
    verification here has no fallback to an old key. Connected MCP clients see
@@ -308,9 +313,6 @@ JWKS. Rotation therefore works like this, in order:
    access token signed with the new key — refresh tokens are opaque, hashed,
    Redis-stored values unrelated to the signing key, so they are **not**
    invalidated by rotation.
-6. Once you've confirmed the new revision is healthy and no client-visible
-   regressions appear, destroy the old secret versions (`gcloud secrets
-   versions destroy`) if you want to fully retire the old key material.
 
 Rotate on a schedule and immediately, out of band, if the private key or its
 `.pem`/`.env` file is ever suspected compromised.
@@ -364,23 +366,22 @@ Each deploy publishes both `:<github-run-id>` and `:latest` image tags. To roll
 back to a previously known-good commit's image without rebuilding:
 
 ```bash
-gcloud run deploy http-sms-mcp \
+gcloud run deploy httpsms-mcp \
   --image=us.gcr.io/$PROJECT_ID/http-sms-mcp:<previous-run-id> \
-  --region=us-east1 --platform=managed --allow-unauthenticated --port=8080
+  --region=us-east1 --platform=managed --port=8080
 ```
 
 Cloud Run also keeps prior revisions: you can shift traffic back instantly
 without a new image, without touching secrets, via:
 
 ```bash
-gcloud run services update-traffic http-sms-mcp \
+gcloud run services update-traffic httpsms-mcp \
   --region=us-east1 --to-revisions=<previous-revision-name>=100
 ```
 
-Prefer `update-traffic` to restore the prior revision and its pinned signing
-key bindings. Redeploying only an older image retains the current service
-configuration; explicitly supply the prior numeric key and `kid` versions
-if you need to restore those bindings too.
+`update-traffic` restores the prior revision's environment, including its
+signing key. Redeploy an older image instead if you need to retain the
+current credentials.
 
 ## Secrets and redaction
 
@@ -388,8 +389,8 @@ if you need to restore those bindings too.
   into `ci.yaml`, `Dockerfile`, or any other tracked file (enforced
   by `mcp/.dockerignore` for image layers; enforce it for source control with
   your usual pre-commit/secret-scanning tooling).
-- Secrets are injected only via Cloud Run `--update-secrets` from Google Secret
-  Manager, per the [GitHub Actions deployment](#github-actions-deployment) table.
+- Configure runtime credentials directly in Cloud Run, not GitHub Actions.
+  Restrict access to revision configuration because it contains those values.
 - The following must never appear in logs, traces, metrics, or error
   messages: MCP and downstream bearer tokens, Firebase ID tokens,
   authorization codes and refresh tokens, PKCE verifiers, primary and phone
