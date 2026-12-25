@@ -25,7 +25,7 @@ absent. In `production` (`ENV=production`), every URL-valued setting must use
 | `FIREBASE_PROJECT_ID` | Firebase project used to verify ID tokens during login. |
 | `HTTPSMS_WEB_URL` | Trusted web app origin, e.g. `https://httpsms.com`. Required in production; defaults to `http://localhost:3000` locally. |
 | `AXIOM_TOKEN` | Required on Cloud Run or with `ENV=production`. The deploy job binds the `axiom-token` secret. |
-| `AXIOM_DATASET_EVENTS` | Required on Cloud Run or with `ENV=production`. Set the dataset on the MCP Cloud Run service before deploying; `--update-env-vars` preserves it. |
+| `AXIOM_DATASET_EVENTS` | Required on Cloud Run or with `ENV=production`. The deploy job reads the GitHub Actions repository variable of the same name. |
 | `MCP_SIGNING_KEY_ID` | The `kid` this instance signs with and publishes at `/.well-known/jwks.json`. |
 | `MCP_SIGNING_PRIVATE_KEY` **or** `MCP_SIGNING_PRIVATE_KEY_FILE` | PEM-encoded RSA private key (>=2048 bits, PKCS#1) used to sign MCP access tokens and API delegation tokens. Exactly one of these two must be set. |
 
@@ -181,10 +181,13 @@ Artifact Registry write access, permission to deploy a public Cloud Run
 service and permission to act as the runtime account. Only the runtime
 account needs access to application secrets.
 
-Non-sensitive configuration (`ENV`, `MCP_BASE_URL`, `HTTPSMS_API_URL`,
-`FIREBASE_PROJECT_ID`, `HTTPSMS_WEB_URL`) is passed with
-`--update-env-vars` so manually configured values such as `AXIOM_DATASET_EVENTS`
-are preserved. Secret values are not supplied to GitHub Actions. They are
+Before the first deployment, set the `AXIOM_DATASET_EVENTS` repository
+variable under **Settings → Secrets and variables → Actions → Variables**
+to the API's events dataset name. The workflow passes it and
+`REDIS_CLUSTER=true` alongside `ENV`, `MCP_BASE_URL`, `HTTPSMS_API_URL`,
+`FIREBASE_PROJECT_ID`, and `HTTPSMS_WEB_URL` using `--update-env-vars`.
+No placeholder Cloud Run service is needed for these settings.
+Secret values are not supplied to GitHub Actions. They are
 referenced from Google Secret Manager with `--update-secrets`:
 
 | Cloud Run env var | Secret Manager secret |
@@ -315,8 +318,9 @@ Rotate on a schedule and immediately, out of band, if the private key or its
 ## Redis
 
 Use Redis **6.2 or newer** with `GETDEL` and Lua scripting enabled.
-Standalone Redis is the default. For Redis Cluster, set `REDIS_CLUSTER=true`
-in `mcp/.env` or the Cloud Run service environment. Use database 0 and
+GitHub Actions deploys with `REDIS_CLUSTER=true`. Standalone Redis remains
+the default for local and self-hosted runs unless you set `REDIS_CLUSTER=true`.
+For Redis Cluster, use database 0 and
 make sure the advertised primary nodes are reachable. Use `rediss://` for TLS.
 Cluster mode places refresh records, family pointers and replay markers
 in one hash slot so rotation and revocation remain atomic. Other records

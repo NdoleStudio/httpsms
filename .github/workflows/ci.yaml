@@ -330,9 +330,14 @@ jobs:
       - name: Deploy MCP to Cloud Run
         env:
           DIGEST: ${{ steps.push.outputs.image }}
+          AXIOM_DATASET_EVENTS: ${{ vars.AXIOM_DATASET_EVENTS }}
           KEY_VERSION: ${{ vars.MCP_SIGNING_KEY_VERSION || '1' }}
           KID_VERSION: ${{ vars.MCP_SIGNING_KID_VERSION || '1' }}
         run: |
+          if [[ ! "$AXIOM_DATASET_EVENTS" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "::error::Set the AXIOM_DATASET_EVENTS repository variable to the Axiom events dataset name"
+            exit 1
+          fi
           if [[ ! "$KEY_VERSION" =~ ^[1-9][0-9]*$ || ! "$KID_VERSION" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::MCP signing secret versions must be positive integers"
             exit 1
@@ -344,7 +349,7 @@ jobs:
             --allow-unauthenticated \
             --service-account=http-sms-mcp-runtime@httpsms-86c51.iam.gserviceaccount.com \
             --port=8080 \
-            --update-env-vars="ENV=production,MCP_BASE_URL=https://mcp.httpsms.com,HTTPSMS_API_URL=https://api.httpsms.com,FIREBASE_PROJECT_ID=httpsms-86c51,HTTPSMS_WEB_URL=https://httpsms.com" \
+            --update-env-vars="ENV=production,MCP_BASE_URL=https://mcp.httpsms.com,HTTPSMS_API_URL=https://api.httpsms.com,FIREBASE_PROJECT_ID=httpsms-86c51,HTTPSMS_WEB_URL=https://httpsms.com,REDIS_CLUSTER=true,AXIOM_DATASET_EVENTS=$AXIOM_DATASET_EVENTS" \
             --update-secrets="MCP_SIGNING_PRIVATE_KEY=mcp-signing-private-key:$KEY_VERSION,MCP_SIGNING_KEY_ID=mcp-signing-key-id:$KID_VERSION,REDIS_URL=mcp-redis-url:latest,AXIOM_TOKEN=axiom-token:latest" \
             --quiet
 
