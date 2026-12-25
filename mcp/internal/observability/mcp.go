@@ -19,8 +19,8 @@ const mcpInstrumentationName = "github.com/NdoleStudio/httpsms/mcp"
 
 // MCPMiddleware counts inbound tool calls and traces and logs MCP methods. It
 // deliberately records only bounded protocol metadata: method, direction,
-// outcome, and tool/prompt name. Arguments, prompt text, sampled messages,
-// resource URIs, response content, tokens, and request metadata are never
+// outcome, client family and source, and tool/prompt name. Arguments, prompt text,
+// sampled messages, resource URIs, response content, tokens, and raw metadata are never
 // recorded.
 func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind) mcp.Middleware {
 	tracer := otel.Tracer(mcpInstrumentationName)
@@ -76,22 +76,19 @@ func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind)
 			} else {
 				span.SetStatus(codes.Ok, "")
 			}
-			span.SetAttributes(attribute.String("mcp.outcome", outcome))
+			outcomeAttr := attribute.String("mcp.outcome", outcome)
+			span.SetAttributes(outcomeAttr)
 			if direction == "receive" && method == "tools/call" {
 				client, source := toolClient(ctx, req)
-				labels := []attribute.KeyValue{
-					attribute.String("mcp.client.name", client),
-					attribute.String("mcp.client.source", source),
-				}
-				span.SetAttributes(labels...)
-				attributes = append(attributes, labels...)
+				clientAttr := attribute.String("mcp.client.name", client)
+				sourceAttr := attribute.String("mcp.client.source", source)
+				span.SetAttributes(clientAttr, sourceAttr)
+				attributes = append(attributes, clientAttr, sourceAttr)
 				if calls != nil {
-					calls.Add(ctx, 1, metric.WithAttributes(labels...), metric.WithAttributes(attribute.String("mcp.outcome", outcome)))
+					calls.Add(ctx, 1, metric.WithAttributes(clientAttr, sourceAttr, outcomeAttr))
 				}
 			}
-			span.AddEvent("mcp.response", trace.WithAttributes(
-				attribute.String("mcp.outcome", outcome),
-			))
+			span.AddEvent("mcp.response", trace.WithAttributes(outcomeAttr))
 
 			event := logger.WithLevel(level)
 			if errorType != "" {
