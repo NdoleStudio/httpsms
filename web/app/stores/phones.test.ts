@@ -30,12 +30,12 @@ function setupStore(activePhoneId?: string) {
   return { store: usePhonesStore(), phones, calls }
 }
 
-test('loading phones requests 50 and selects the active phone', async () => {
+test('loading phones requests 20 and selects the active phone', async () => {
   const { store, phones, calls } = setupStore('active')
 
   await store.loadPhones()
 
-  assert.deepEqual(calls, [{ path: '/v1/phones', params: { limit: 50 } }])
+  assert.deepEqual(calls, [{ path: '/v1/phones', params: { limit: 20 } }])
   assert.deepEqual(store.phones, phones)
   assert.equal(store.owner, '+18005550100')
 })
@@ -51,6 +51,6 @@ test('cached phones skip a reload unless forced', async () => {
   await store.loadPhones(true)
   assert.deepEqual(calls[1], {
     path: '/v1/phones',
-    params: { limit: 50 },
+    params: { limit: 20 },
   })
 })
