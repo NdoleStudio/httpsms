@@ -146,6 +146,22 @@ test('Unread requests server-side filtering within the API limit', async () => {
   assert.equal(calls[0]?.params?.limit, 20)
 })
 
+void test('opening a conversation requests fifty messages', async () => {
+  const { store, calls } = setupStore()
+  await store.loadThreads()
+
+  await store.loadThreadMessages('unread')
+
+  assert.deepEqual(calls.at(-1), {
+    path: '/v1/messages',
+    params: {
+      contact: '+18005550100',
+      owner: '+18005550199',
+      limit: 50,
+    },
+  })
+})
+
 test('marking a thread read hides it from Unread without closing it', async () => {
   const { store, calls, respondWith } = setupStore()
   await store.loadThreads()

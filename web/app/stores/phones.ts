@@ -21,7 +21,7 @@ export const usePhonesStore = defineStore('phones', () => {
     if (phones.value.length > 0 && !force) return
 
     const response = await apiFetch<{ data: EntitiesPhone[] }>('/v1/phones', {
-      params: { limit: 20 },
+      params: { limit: 100 },
     })
     phones.value = response.data
 

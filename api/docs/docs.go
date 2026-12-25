@@ -1457,7 +1457,7 @@ const docTemplate = `{
                         "in": "query"
                     },
                     {
-                        "maximum": 20,
+                        "maximum": 50,
                         "minimum": 1,
                         "type": "integer",
                         "description": "number of messages to return",
@@ -2556,10 +2556,10 @@ const docTemplate = `{
                         "in": "query"
                     },
                     {
-                        "maximum": 20,
+                        "maximum": 100,
                         "minimum": 1,
                         "type": "integer",
-                        "description": "number of phones to return",
+                        "description": "number of phones to return (values above 100 are capped at 100)",
                         "name": "limit",
                         "in": "query"
                     }

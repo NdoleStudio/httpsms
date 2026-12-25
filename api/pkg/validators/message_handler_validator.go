@@ -266,7 +266,7 @@ func (validator MessageHandlerValidator) ValidateMessageIndex(_ context.Context,
 			},
 		},
 	})
-	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 20)
+	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 50)
 }
 
 // ValidateMessageSearch validates the requests.MessageSearch request
