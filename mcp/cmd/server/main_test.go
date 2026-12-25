@@ -55,7 +55,7 @@ func setTestEnv(t *testing.T, mr *miniredis.Miniredis) {
 		t.Setenv(key, value)
 	}
 	t.Setenv("MCP_SIGNING_PRIVATE_KEY_FILE", "")
-	for _, key := range []string{"AXIOM_TOKEN", "AXIOM_DATASET_EVENTS", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"} {
+	for _, key := range []string{"AXIOM_TOKEN", "AXIOM_DATASET_EVENTS", "AXIOM_DATASET_METRICS", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"} {
 		t.Setenv(key, "")
 	}
 }

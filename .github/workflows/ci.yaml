@@ -343,9 +343,14 @@ jobs:
         env:
           DIGEST: ${{ steps.push.outputs.image }}
           AXIOM_DATASET_EVENTS: ${{ vars.AXIOM_DATASET_EVENTS }}
+          AXIOM_DATASET_METRICS: ${{ vars.AXIOM_DATASET_METRICS || 'metrics' }}
         run: |
           if [[ ! "$AXIOM_DATASET_EVENTS" =~ ^[a-zA-Z0-9_-]+$ ]]; then
             echo "::error::Set the AXIOM_DATASET_EVENTS repository variable to the Axiom events dataset name"
+            exit 1
+          fi
+          if [[ ! "$AXIOM_DATASET_METRICS" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "::error::Invalid AXIOM_DATASET_METRICS repository variable"
             exit 1
           fi
           gcloud run deploy httpsms-mcp \
@@ -354,7 +359,7 @@ jobs:
             --region=us-east1 \
             --service-account=http-sms-mcp-runtime@httpsms-86c51.iam.gserviceaccount.com \
             --port=8080 \
-            --update-env-vars="ENV=production,MCP_BASE_URL=https://mcp.httpsms.com,HTTPSMS_API_URL=https://api.httpsms.com,FIREBASE_PROJECT_ID=httpsms-86c51,HTTPSMS_WEB_URL=https://httpsms.com,REDIS_CLUSTER=true,AXIOM_DATASET_EVENTS=$AXIOM_DATASET_EVENTS" \
+            --update-env-vars="ENV=production,MCP_BASE_URL=https://mcp.httpsms.com,HTTPSMS_API_URL=https://api.httpsms.com,FIREBASE_PROJECT_ID=httpsms-86c51,HTTPSMS_WEB_URL=https://httpsms.com,REDIS_CLUSTER=true,AXIOM_DATASET_EVENTS=$AXIOM_DATASET_EVENTS,AXIOM_DATASET_METRICS=$AXIOM_DATASET_METRICS" \
             --quiet
 
   build-web:

@@ -431,6 +431,7 @@ func (s *Server) HandleFirebaseComplete(w http.ResponseWriter, r *http.Request) 
 	authorizationCode := AuthorizationCode{
 		Code:                code,
 		ClientID:            transaction.ClientID,
+		ClientFamily:        auth.ClientFamily(transaction.ClientName),
 		RedirectURI:         transaction.RedirectURI,
 		Scopes:              approvedScopes,
 		UserID:              principal.UserID,

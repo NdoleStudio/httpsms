@@ -67,7 +67,7 @@ func (v *Verifier) VerifyMCPToken(_ context.Context, raw string, _ *http.Request
 		Scopes:     claims.Scopes,
 		Expiration: expiration,
 		Extra: map[string]any{
-			tokenInfoPrincipalKey: Principal{UserID: claims.Subject},
+			tokenInfoPrincipalKey: Principal{UserID: claims.Subject, ClientFamily: claims.ClientFamily},
 			tokenInfoClientIDKey:  claims.ClientID,
 		},
 	}, nil

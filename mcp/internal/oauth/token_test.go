@@ -249,6 +249,27 @@ func TestTokenEndpointMintsAudienceBoundAccessTokenWithGrantedScopes(t *testing.
 	assert.Equal(t, testClientID, claims.ClientID)
 }
 
+func TestClientFamilySurvivesRefreshWithoutRawRegistrationName(t *testing.T) {
+	store := newClientsTestStore(t)
+	client := validTestClient(testClientID, []string{testRedirect})
+	client.Name = "Claude Desktop (private-machine)"
+	require.NoError(t, store.PutDynamicClient(t.Context(), client, dynamicClientTTL))
+	server := newTestOAuthServer(t, store, approvingVerifier())
+	code := issueTestAuthorizationCode(t, server, "verifier", nil)
+	values := authorizationCodeGrantValues(code, "verifier")
+	for range 2 {
+		response := postToken(t, server, values)
+		require.Equal(t, http.StatusOK, response.Code)
+		body := decodeTokenResponse(t, response)
+		claims := jwt.MapClaims{}
+		_, _, err := jwt.NewParser().ParseUnverified(body.AccessToken, claims)
+		require.NoError(t, err)
+		require.Equal(t, "Claude", claims["client_family"])
+		require.NotContains(t, claims, "client_name")
+		values = url.Values{"grant_type": {"refresh_token"}, "refresh_token": {body.RefreshToken}, "client_id": {client.ID}}
+	}
+}
+
 func TestTokenEndpointRefreshRotatesTokenAndRejectsReplayOfOldToken(t *testing.T) {
 	store := newClientsTestStore(t)
 	registerTestClient(t, store, testClientID, []string{testRedirect})

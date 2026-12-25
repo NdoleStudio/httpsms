@@ -16,6 +16,9 @@ type Principal struct {
 
 	// Email is available at Firebase sign-in only, not in issued JWTs.
 	Email string
+
+	// ClientFamily is an optional analytics hint, never a permission.
+	ClientFamily string
 }
 
 // AccessClaims are the claims embedded in every JWT minted by this service,
@@ -33,7 +36,8 @@ type Principal struct {
 type AccessClaims struct {
 	// ClientID is the OAuth client this MCP access token was issued to. It
 	// is empty for API delegation tokens.
-	ClientID string `json:"client_id,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	ClientFamily string `json:"client_family,omitempty"`
 
 	// Scopes are the scopes granted to this token.
 	Scopes []string `json:"scopes"`

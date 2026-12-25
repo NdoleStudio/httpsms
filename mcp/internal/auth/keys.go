@@ -177,6 +177,7 @@ func (keys *KeySet) SignMCPAccessToken(principal Principal, clientID string, sco
 		return "", err
 	}
 	claims.ClientID = clientID
+	claims.ClientFamily = principal.ClientFamily
 
 	return keys.sign(claims)
 }

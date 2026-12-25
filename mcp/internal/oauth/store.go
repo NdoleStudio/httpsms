@@ -99,6 +99,7 @@ type AuthorizationCode struct {
 	// endpoint. It is never persisted in the stored JSON value.
 	Code                string    `json:"-"`
 	ClientID            string    `json:"client_id"`
+	ClientFamily        string    `json:"client_family,omitempty"`
 	RedirectURI         string    `json:"redirect_uri"`
 	Scopes              []string  `json:"scopes"`
 	UserID              string    `json:"user_id"`
@@ -116,14 +117,15 @@ type AuthorizationCode struct {
 type RefreshGrant struct {
 	// Token is the random public refresh-token value. It is never
 	// persisted in the stored JSON value.
-	Token     string    `json:"-"`
-	UserID    string    `json:"user_id"`
-	Email     string    `json:"email"`
-	ClientID  string    `json:"client_id"`
-	Scopes    []string  `json:"scopes"`
-	Resource  string    `json:"resource"`
-	FamilyID  string    `json:"family_id"`
-	CreatedAt time.Time `json:"created_at"`
+	Token        string    `json:"-"`
+	UserID       string    `json:"user_id"`
+	Email        string    `json:"email"`
+	ClientID     string    `json:"client_id"`
+	ClientFamily string    `json:"client_family,omitempty"`
+	Scopes       []string  `json:"scopes"`
+	Resource     string    `json:"resource"`
+	FamilyID     string    `json:"family_id"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // Client is an OAuth client identity resolved either from a Client ID
