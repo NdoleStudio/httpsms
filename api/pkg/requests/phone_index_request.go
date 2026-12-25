@@ -1,6 +1,7 @@
 package requests
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
@@ -18,6 +19,9 @@ type PhoneIndex struct {
 func (input *PhoneIndex) Sanitize() PhoneIndex {
 	if strings.TrimSpace(input.Limit) == "" {
 		input.Limit = "10"
+	}
+	if limit, err := strconv.Atoi(input.Limit); err == nil && limit > 20 {
+		input.Limit = "20"
 	}
 	input.Query = strings.TrimSpace(input.Query)
 	input.Skip = strings.TrimSpace(input.Skip)

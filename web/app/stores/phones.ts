@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import type { EntitiesPhone, EntitiesHeartbeat } from '~~/shared/types/api'
-import { getApiErrorMessage } from '~/utils/api-error'
+import { getApiErrorMessage } from '../utils/api-error'
 
 export const usePhonesStore = defineStore('phones', () => {
   const phones = ref<EntitiesPhone[]>([])
@@ -21,7 +21,7 @@ export const usePhonesStore = defineStore('phones', () => {
     if (phones.value.length > 0 && !force) return
 
     const response = await apiFetch<{ data: EntitiesPhone[] }>('/v1/phones', {
-      params: { limit: 100 },
+      params: { limit: 50 },
     })
     phones.value = response.data
 
