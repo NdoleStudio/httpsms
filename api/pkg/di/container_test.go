@@ -28,6 +28,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMCPUsersShareAuthCacheWithoutSharingCredentialKeys(t *testing.T) {
+	t.Setenv("MCP_AUTH_ISSUER", "https://mcp.example.test")
+	container, _, _, _ := newUserLookupTestContainers(t)
+	db := container.db
+	require.NoError(t, db.AutoMigrate(&entities.PhoneAPIKey{}))
+
+	ctx := t.Context()
+	// A stale Redis snapshot must not extend the lifetime of an MCP identity.
+	_, err := container.UserRepository().Load(ctx, "owner")
+	require.NoError(t, err)
+	users := container.MCPUserCache()
+	identity, err := users.Load(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, entities.UserID("owner"), identity.ID)
+	_, err = container.UserRepository().LoadAuthContext(ctx, "mcp:owner")
+	require.Error(t, err)
+	_, err = container.PhoneAPIKeyRepository().LoadAuthContext(ctx, "mcp:owner")
+	require.Error(t, err)
+
+	require.NoError(t, db.Model(&entities.User{}).Where("id = ?", "owner").Update("email", "updated@example.test").Error)
+	container.UserRistrettoCache().Clear()
+	identity, err = users.Load(ctx, "owner")
+	require.NoError(t, err)
+	require.Equal(t, "updated@example.test", identity.Email)
+}
+
 func TestAxiomFatalFlushesBeforeExit(t *testing.T) {
 	type record struct {
 		Level string `json:"level"`

@@ -966,10 +966,10 @@ func (service *MessageService) SearchMessages(ctx context.Context, params *Messa
 
 	messages, err := service.repository.Search(ctx, params.UserID, params.Owners, params.Types, params.Statuses, params.IndexParams)
 	if err != nil {
-		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not search messages with parms [%+#v]", params))
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "could not search messages"))
 	}
 
-	ctxLogger.Info(fmt.Sprintf("fetched [%d] messages with prams [%+#v]", len(messages), params))
+	ctxLogger.Info(fmt.Sprintf("fetched [%d] messages", len(messages)))
 	return messages, nil
 }
 

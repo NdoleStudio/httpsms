@@ -128,11 +128,16 @@ func (repository *gormPhoneAPIKeyRepository) Create(ctx context.Context, phoneAP
 	return nil
 }
 
+func phoneAPIKeyCacheKey(apiKey string) string {
+	return "phone-key:" + apiKey
+}
+
 func (repository *gormPhoneAPIKeyRepository) LoadAuthContext(ctx context.Context, apiKey string) (entities.AuthContext, error) {
 	ctx, span, ctxLogger := repository.tracer.StartWithLogger(ctx, repository.logger)
 	defer span.End()
 
-	if authContext, found := repository.cache.Get(apiKey); found {
+	key := phoneAPIKeyCacheKey(apiKey)
+	if authContext, found := repository.cache.Get(key); found {
 		return authContext, nil
 	}
 
@@ -153,7 +158,7 @@ func (repository *gormPhoneAPIKeyRepository) LoadAuthContext(ctx context.Context
 		PhoneNumbers:  phoneAPIKey.PhoneNumbers,
 	}
 
-	if result := repository.cache.SetWithTTL(apiKey, authUser, 1, 15*time.Second); !result {
+	if result := repository.cache.SetWithTTL(key, authUser, 1, 15*time.Second); !result {
 		ctxLogger.Error(repository.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("cannot cache [%T] with ID [%s] and result [%t]", authUser, phoneAPIKey.ID, result)))
 	}
 
@@ -186,7 +191,7 @@ func (repository *gormPhoneAPIKeyRepository) Delete(ctx context.Context, phoneAP
 	if err != nil {
 		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot delete phone API key with ID [%s] and userID [%s]", phoneAPIKey.ID, phoneAPIKey.UserID))
 	}
-	repository.cache.Del(phoneAPIKey.APIKey)
+	repository.cache.Del(phoneAPIKeyCacheKey(phoneAPIKey.APIKey))
 
 	return nil
 }

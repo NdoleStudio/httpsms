@@ -297,7 +297,7 @@ func TestUserLookupCacheKeepsMutationReadsFresh(t *testing.T) {
 	require.Equal(t, entities.SubscriptionName5KMonthly, user.SubscriptionName)
 
 	service := services.NewUserService(first.Logger(), first.Tracer(), first.UserRepository(),
-		nil, nil, nil, nil, nil, nil, nil, nil)
+		nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	user, err = service.UpdateNotificationSettings(t.Context(), "owner", &services.UserNotificationUpdateParams{})
 	require.NoError(t, err)
 	require.Equal(t, entities.SubscriptionName5KMonthly, user.SubscriptionName)

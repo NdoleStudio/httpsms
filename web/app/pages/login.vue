@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import { useOAuthConsent } from '~/composables/useOAuthConsent'
+
 definePageMeta({
   middleware: ['guest'],
   layout: 'blank',
+  key: (route) => route.fullPath,
 })
 
 useSeoMeta({
@@ -12,6 +15,8 @@ useSeoMeta({
 
 const route = useRoute()
 const to = computed(() => (route.query.to as string) || '/threads')
+const isConsent = to.value === '/oauth/consent'
+const { details, error, pending, decide } = useOAuthConsent(isConsent)
 </script>
 
 <template>
@@ -24,12 +29,36 @@ const to = computed(() => (route.query.to as string) || '/threads')
           </VAvatar>
           <span class="text-display-small">Welcome</span>
         </div>
-        <p class="text-body-large text-center text-medium-emphasis mt-1 mb-4">
+        <p
+          v-if="isConsent"
+          class="text-body-large text-center text-medium-emphasis mt-1 mb-4 text-break"
+        >
+          <template v-if="details">
+            Sign in to review access for <bdi>{{ details.client_name }}</bdi>.
+            Signing in does not grant access.
+          </template>
+          <VProgressLinear
+            v-else-if="!error"
+            indeterminate
+            aria-label="Loading request"
+          />
+        </p>
+        <p
+          v-else
+          class="text-body-large text-center text-medium-emphasis mt-1 mb-4"
+        >
           Join <b>23,273+</b> users who send/receive more than
           <br />
           <b>500,000</b> messages per month
         </p>
-        <VCard max-width="500" class="mx-auto pa-4">
+        <VAlert v-if="error" type="error" variant="tonal" role="alert">{{
+          error
+        }}</VAlert>
+        <VCard
+          v-if="!isConsent || details"
+          max-width="500"
+          class="mx-auto pa-4"
+        >
           <VCardText class="px-4 pt-2 pb-0">
             <ClientOnly>
               <FirebaseAuth :to="to" />
@@ -37,7 +66,23 @@ const to = computed(() => (route.query.to as string) || '/threads')
           </VCardText>
         </VCard>
         <div class="text-center mt-4">
-          <BackButton />
+          <template v-if="details">
+            <p class="text-body-medium text-medium-emphasis mb-2 text-break">
+              Return to
+              <bdi dir="ltr">
+                <code>{{ details.redirect_uri }}</code>
+              </bdi>
+            </p>
+            <VBtn
+              color="error"
+              variant="text"
+              :loading="!!pending"
+              @click="decide('deny')"
+            >
+              Deny
+            </VBtn>
+          </template>
+          <BackButton v-else-if="!isConsent" />
         </div>
       </VCol>
     </VRow>

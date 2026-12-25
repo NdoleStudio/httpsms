@@ -158,12 +158,13 @@ func (repository *gormMessageRepository) Search(ctx context.Context, userID enti
 
 	messages := make([]*entities.Message, 0, params.Limit)
 	err := query.Order(repository.order(params, "created_at")).
+		Order("id ASC").
 		Limit(params.Limit).
 		Offset(params.Skip).
 		Find(&messages).
 		Error
 	if err != nil {
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot search messages with for user [%s] params [%+#v]", userID, params))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot search messages"))
 	}
 
 	return messages, nil

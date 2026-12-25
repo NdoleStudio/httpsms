@@ -272,10 +272,11 @@ The project includes end-to-end integration tests that validate the complete SMS
 ```bash
 cd tests
 bash generate-firebase-credentials.sh
+bash generate-adapter-certificates.sh certs
 export FIREBASE_CREDENTIALS=$(jq -c . firebase-credentials.json)
-docker compose up -d --build --wait
-docker compose wait seed && sleep 2
-go test -v -timeout 120s ./...
+docker compose up -d --build --wait mcp
+docker compose up -d seed && docker compose wait seed
+go test -v -timeout 900s ./...
 docker compose down -v
 ```
 

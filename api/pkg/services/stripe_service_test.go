@@ -285,7 +285,13 @@ func TestStripeDeletionAfterStoppingRenewal(t *testing.T) {
 				repository: repositories.NewGormUserRepository(logger, f.tracer, nil, f.db, nil),
 				dispatcher: NewEventDispatcher(logger, f.tracer, nil, queue, PushQueueConfig{}),
 			}
+			users.mcpUsers = newTestMCPUserCache(t, users.repository)
+			identity, err := users.mcpUsers.Load(t.Context(), "owner")
+			require.NoError(t, err)
+			require.False(t, identity.IsNoop())
 			require.NoError(t, users.Delete(t.Context(), "/v1/users/me", "owner"))
+			_, err = users.mcpUsers.Load(t.Context(), "owner")
+			require.Error(t, err)
 			require.True(t, f.customerDeleted)
 			require.Len(t, queue.events, 1)
 			require.Equal(t, events.UserAccountDeleted, queue.events[0].Type())

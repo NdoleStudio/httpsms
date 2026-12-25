@@ -17,20 +17,7 @@ import type { EntitiesMessage, EntitiesPhone } from '~~/shared/types/api'
 import type { SearchMessagesRequest } from '~~/shared/types/message'
 import { ErrorMessages } from '~/utils/errors'
 import { getApiErrorMessage, toApiError } from '~/utils/api-error'
-
-interface Turnstile {
-  ready(callback: () => void): void
-  render(
-    container: string | HTMLElement,
-    params?: {
-      sitekey: string
-      action: string
-      callback?: (token: string) => void
-      'error-callback'?: (error: string) => void
-    },
-  ): string | null | undefined
-  remove(widgetId?: string): void
-}
+import { loadTurnstile } from '~/utils/turnstile'
 
 definePageMeta({
   middleware: ['auth'],
@@ -65,7 +52,8 @@ const formQuery = ref('')
 const messages = ref<EntitiesMessage[]>([])
 const totalMessages = ref(0)
 const selectedIds = ref<string[]>([])
-let turnstileWidgetId: string | null = null
+let removeWidget: (() => void) | undefined
+let active = true
 
 const page = ref(1)
 const itemsPerPage = ref(100)
@@ -125,26 +113,27 @@ const messageStatusSelectItems = [
   { value: 'received', title: 'Received' },
 ]
 
-function getCaptcha(): Promise<string> {
+async function getCaptcha(): Promise<string> {
+  const turnstile = await loadTurnstile()
+  await new Promise<void>((resolve) => {
+    turnstile.ready(resolve)
+  })
+  if (!active) throw new Error('Search page closed')
+  removeWidget?.()
   return new Promise<string>((resolve, reject) => {
-    const turnstile: Turnstile = (
-      window as unknown as { turnstile?: Turnstile }
-    ).turnstile!
-    turnstile.ready(() => {
-      if (turnstileWidgetId) {
-        turnstile.remove(turnstileWidgetId)
-        turnstileWidgetId = null
-      }
-
-      turnstileWidgetId =
-        turnstile.render('#cloudflare-turnstile', {
-          sitekey: (config.public as Record<string, string>)
-            .cloudflareTurnstileSiteKey!,
-          action: 'search_messages',
-          callback: (token) => resolve(token),
-          'error-callback': (error: string) => reject(error),
-        }) ?? null
+    const id = turnstile.render('#cloudflare-turnstile', {
+      sitekey: config.public.cloudflareTurnstileSiteKey,
+      action: 'search_messages',
+      callback: resolve,
+      'error-callback': (error) => {
+        reject(new Error(error))
+      },
     })
+    removeWidget = id
+      ? () => {
+          turnstile.remove(id)
+        }
+      : undefined
   })
 }
 
@@ -348,11 +337,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
-  const turnstile = (window as unknown as { turnstile?: Turnstile }).turnstile
-  if (turnstile && turnstileWidgetId) {
-    turnstile.remove(turnstileWidgetId)
-    turnstileWidgetId = null
-  }
+  active = false
+  removeWidget?.()
 })
 </script>
 

@@ -32,7 +32,7 @@ func TestStripePendingDeletionConflict(t *testing.T) {
 	repo := repositories.NewStripeBillingRepository(logger, tracer, db, nil)
 	stripe, err := services.NewStripeService(logger, tracer, repo, services.StripeConfig{})
 	require.NoError(t, err)
-	users := services.NewUserService(logger, tracer, repositories.NewGormUserRepository(logger, tracer, nil, db, nil), nil, nil, nil, nil, nil, nil, nil, stripe)
+	users := services.NewUserService(logger, tracer, repositories.NewGormUserRepository(logger, tracer, nil, db, nil), nil, nil, nil, nil, nil, nil, nil, stripe, nil)
 	app := fiber.New()
 	NewUserHandler(logger, tracer, nil, users).RegisterRoutes(app, func(c fiber.Ctx) error {
 		c.Locals(middlewares.ContextKeyAuthUserID, entities.AuthContext{ID: "user", Email: "user@example.org"})

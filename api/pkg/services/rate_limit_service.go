@@ -42,6 +42,15 @@ func NewRateLimitService(tracer telemetry.Tracer, logger telemetry.Logger, clien
 // Failures are returned with allowed=true so callers can log and fail open.
 // An oversized request without an active window is denied with a zero TTL.
 func (service *RateLimitService) Allow(ctx context.Context, userID entities.UserID, plan entities.SubscriptionName, cost int) (allowed bool, retryAfter time.Duration, err error) {
+	return service.allow(ctx, userID, rateLimitKeyPrefix, max(minHourlyAPIBudget, plan.Limit()), cost, rateLimitWindow)
+}
+
+// AllowIncomingSearch limits automated searches independently of the optional plan budget.
+func (service *RateLimitService) AllowIncomingSearch(ctx context.Context, userID entities.UserID) (bool, time.Duration, error) {
+	return service.allow(ctx, userID, "user_rate_limit:incoming:", 120, 1, time.Minute)
+}
+
+func (service *RateLimitService) allow(ctx context.Context, userID entities.UserID, prefix string, limit uint, cost int, window time.Duration) (bool, time.Duration, error) {
 	ctx, span, _ := service.tracer.StartWithLogger(ctx, service.logger)
 	defer span.End()
 	if cost <= 0 {
@@ -52,13 +61,13 @@ func (service *RateLimitService) Allow(ctx context.Context, userID entities.User
 	}
 	ctx, cancel := context.WithTimeout(ctx, rateLimitRedisTimeout)
 	defer cancel()
-	result, err := service.client.Eval(ctx, rateLimitAllowScript, []string{rateLimitKeyPrefix + string(userID)},
-		max(minHourlyAPIBudget, plan.Limit()), cost, rateLimitWindow.Milliseconds()).Int64Slice()
+	result, err := service.client.Eval(ctx, rateLimitAllowScript, []string{prefix + string(userID)},
+		limit, cost, window.Milliseconds()).Int64Slice()
 	if err != nil {
-		return true, 0, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot check hourly rate limit for user [%s]", userID))
+		return true, 0, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot check rate limit for user [%s]", userID))
 	}
-	if len(result) != 2 || (result[0] != 0 && result[0] != 1) || result[1] < 0 || result[1] > rateLimitWindow.Milliseconds() {
-		return true, 0, service.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("invalid hourly rate limit result for user [%s]: %v", userID, result))
+	if len(result) != 2 || (result[0] != 0 && result[0] != 1) || result[1] < 0 || result[1] > window.Milliseconds() {
+		return true, 0, service.tracer.WrapErrorSpan(span, stacktrace.NewErrorf("invalid rate limit result for user [%s]: %v", userID, result))
 	}
 	return result[0] == 1, time.Duration(result[1]) * time.Millisecond, nil
 }

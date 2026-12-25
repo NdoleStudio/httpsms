@@ -25,6 +25,7 @@ import (
 	otelfiber "github.com/gofiber/contrib/v3/otel"
 	"gorm.io/plugin/opentelemetry/tracing"
 
+	mcpauth "github.com/NdoleStudio/httpsms/pkg/auth"
 	"github.com/NdoleStudio/httpsms/pkg/discord"
 
 	"cloud.google.com/go/storage"
@@ -99,6 +100,7 @@ type Container struct {
 	contactService        *services.ContactService
 	stripeService         *services.StripeService
 	userRistrettoCache    *ristretto.Cache[string, entities.AuthContext]
+	mcpUserCache          *services.MCPUserCache
 	userLookupCache       *repositories.UserLookupCache
 	phoneRistrettoCache   *ristretto.Cache[string, *entities.Phone]
 	contactRistrettoCache *ristretto.Cache[string, services.ContactCacheEntry]
@@ -227,7 +229,7 @@ func (container *Container) App() (app *fiber.App) {
 	}
 
 	rateLimitEnabled := os.Getenv("RATE_LIMIT_ENABLED") == "true"
-	var metricOptions []otelfiber.Option
+	metricOptions := []otelfiber.Option{otelfiber.WithRedactedQueryParams("query", "owners", "owner", "contact", "x-api-key")}
 	if rateLimitEnabled {
 		metricOptions = append(metricOptions, otelfiber.WithCustomResponseMetricAttributes(middlewares.SubscriptionPlanMetricAttributes))
 	}
@@ -248,6 +250,9 @@ func (container *Container) App() (app *fiber.App) {
 		container.StripeHandler().RegisterEventRoute(app)
 	}
 	app.Use(middlewares.HTTPRequestLogger(container.Tracer(), container.Logger()))
+	if verifier := container.MCPTokenVerifier(); verifier != nil {
+		app.Use(middlewares.MCPDelegationAuth(container.Logger(), container.Tracer(), verifier, container.MCPUserCache()))
+	}
 	app.Use(middlewares.BearerAuth(container.Logger(), container.Tracer(), container.FirebaseAuthClient()))
 	app.Use(middlewares.APIKeyAuth(container.Logger(), container.Tracer(), container.UserRepository()))
 
@@ -338,7 +343,7 @@ func (container *Container) DedicatedDB() (db *gorm.DB) {
 		container.logger.Fatal(err)
 	}
 
-	if err = db.Use(tracing.NewPlugin()); err != nil {
+	if err = db.Use(tracing.NewPlugin(tracing.WithoutQueryVariables())); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 
@@ -397,7 +402,7 @@ func (container *Container) DBWithoutMigration() (db *gorm.DB) {
 	}
 	container.db = db
 
-	if err = db.Use(tracing.NewPlugin()); err != nil {
+	if err = db.Use(tracing.NewPlugin(tracing.WithoutQueryVariables())); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 	return container.db
@@ -422,7 +427,7 @@ func (container *Container) DB() (db *gorm.DB) {
 	}
 	container.db = db
 
-	if err = db.Use(tracing.NewPlugin()); err != nil {
+	if err = db.Use(tracing.NewPlugin(tracing.WithoutQueryVariables())); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 
@@ -627,6 +632,31 @@ func (container *Container) FirebaseAuthClient() (client *auth.Client) {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot initialize firebase auth client"))
 	}
 	return authClient
+}
+
+// MCPTokenVerifier creates a new instance of *auth.MCPTokenVerifier used to validate delegated
+// MCP API JWTs, configured from MCP_AUTH_ISSUER, MCP_AUTH_AUDIENCE, and MCP_AUTH_JWKS_URL.
+//
+// It returns nil when all three environment variables are empty, which disables delegated MCP
+// authentication entirely. A partially configured issuer, audience, or JWKS URL is treated as a
+// misconfiguration and stops container construction.
+func (container *Container) MCPTokenVerifier() *mcpauth.MCPTokenVerifier {
+	config, enabled, err := mcpTokenVerifierConfigFromEnv(os.Getenv)
+	if err != nil {
+		container.logger.Fatal(stacktrace.Propagate(err, "invalid MCP delegated authentication configuration"))
+		return nil
+	}
+	if !enabled {
+		return nil
+	}
+
+	verifier, err := mcpauth.NewMCPTokenVerifier(config)
+	if err != nil {
+		container.logger.Fatal(stacktrace.Propagate(err, "cannot create MCP token verifier"))
+		return nil
+	}
+
+	return verifier
 }
 
 // CloudTasksClient creates a new instance of cloudtasks.Client
@@ -1315,6 +1345,7 @@ func (container *Container) UserService() (service *services.UserService) {
 		container.FirebaseAuthClient(),
 		container.HTTPClient("lemonsqueezy"),
 		container.StripeService(),
+		container.MCPUserCache(),
 	)
 }
 
@@ -1404,6 +1435,7 @@ func (container *Container) MessageHandler() (handler *handlers.MessageHandler) 
 		container.MessageHandlerValidator(),
 		container.BillingService(),
 		container.MessageService(),
+		container.RateLimitService(),
 	)
 }
 
@@ -2120,6 +2152,14 @@ func (container *Container) ContactRistrettoCache() *ristretto.Cache[string, ser
 	}
 	container.contactRistrettoCache = ristrettoCache
 	return container.contactRistrettoCache
+}
+
+// MCPUserCache shares delegated identities between authentication and account deletion.
+func (container *Container) MCPUserCache() *services.MCPUserCache {
+	if container.mcpUserCache == nil && os.Getenv("MCP_AUTH_ISSUER") != "" {
+		container.mcpUserCache = services.NewMCPUserCache(container.UserRepository(), container.UserRistrettoCache())
+	}
+	return container.mcpUserCache
 }
 
 // UserRistrettoCache creates an in-memory *ristretto.Cache[string, entities.AuthContext]

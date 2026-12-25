@@ -1,6 +1,6 @@
 import { useAuthStore } from '../stores/auth'
 
-export default defineNuxtRouteMiddleware(async (to: { path: string }) => {
+export default defineNuxtRouteMiddleware(async (to) => {
   const authStore = useAuthStore()
 
   if (!authStore.authStateChanged) {
@@ -19,6 +19,12 @@ export default defineNuxtRouteMiddleware(async (to: { path: string }) => {
   }
 
   if (authStore.authUser === null) {
-    return navigateTo({ path: '/login', query: { to: to.path } })
+    const consent =
+      to.path === '/oauth/consent' || to.path === '/oauth/consent/'
+    return navigateTo({
+      path: '/login',
+      query: { to: consent ? '/oauth/consent' : to.path },
+      hash: consent ? to.hash : '',
+    })
   }
 })

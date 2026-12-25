@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto'
+import { defaultTreeAdapter as tree, parse, serialize } from 'parse5'
+
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   compatibilityDate: '2025-01-01',
@@ -34,6 +37,7 @@ export default defineNuxtConfig({
   // sitemap. The marketing/blog/legal pages remain public and indexable.
   robots: {
     disallow: [
+      '/oauth/consent',
       '/messages',
       '/threads',
       '/settings',
@@ -47,6 +51,7 @@ export default defineNuxtConfig({
 
   sitemap: {
     exclude: [
+      '/oauth/consent',
       '/messages',
       '/threads',
       '/threads/**',
@@ -121,6 +126,7 @@ export default defineNuxtConfig({
         discountPercent: 40,
       },
       apiBaseUrl: process.env.API_BASE_URL || 'http://localhost:8000',
+      mcpBaseUrl: process.env.MCP_BASE_URL ?? 'http://localhost:8082',
       clientVersion: process.env.GITHUB_RUN_ID || 'dev',
       appUrl: process.env.APP_URL || 'https://httpsms.com',
       appName: process.env.APP_NAME || 'HTTP SMS',
@@ -147,15 +153,55 @@ export default defineNuxtConfig({
   },
 
   nitro: {
+    hooks: {
+      'prerender:generate'(page) {
+        if (page.route !== '/oauth/consent' || !page.contents) return
+        // Keep third-party analytics off the consent document. Only Nuxt's
+        // build-specific inline bootstrap and Firebase popup scripts may run.
+        const document = parse(page.contents)
+        const root = document.childNodes.find(tree.isElementNode)
+        const sections = root?.childNodes.filter(tree.isElementNode) ?? []
+        const head = sections.find((section) => section.tagName === 'head')
+        if (!head) throw new Error('Missing consent document head')
+        const hashes = []
+        for (const section of sections) {
+          for (const element of section.childNodes.filter(tree.isElementNode)) {
+            if (
+              element.tagName !== 'script' ||
+              element.attrs.some((attr) => attr.name === 'src')
+            )
+              continue
+            const digest = createHash('sha256')
+              .update(serialize(element))
+              .digest('base64')
+            hashes.push(`'sha256-${digest}'`)
+          }
+        }
+        const policy = `script-src 'self' https://apis.google.com ${hashes.join(' ')}; object-src 'none'; base-uri 'none'; form-action 'none'`
+        head.childNodes.unshift(
+          tree.createElement('meta', head.namespaceURI, [
+            { name: 'http-equiv', value: 'Content-Security-Policy' },
+            { name: 'content', value: policy },
+          ]),
+          tree.createElement('meta', head.namespaceURI, [
+            { name: 'name', value: 'referrer' },
+            { name: 'content', value: 'no-referrer' },
+          ]),
+        )
+        page.contents = serialize(document)
+      },
+    },
     prerender: {
-      // Both routes write index.html. Generate it from the homepage, not the SPA fallback.
-      routes: ['/'],
+      // Consent needs its own document for the per-build script policy.
+      routes: ['/', '/oauth/consent'],
+      // Generate index.html from the homepage, not the SPA fallback.
       ignore: ['/index.html'],
       failOnError: false,
     },
   },
 
   routeRules: {
+    '/oauth/consent': { robots: false },
     '/messages': { robots: false },
     '/threads': { robots: false },
     '/threads/**': { robots: false },
@@ -172,17 +218,6 @@ export default defineNuxtConfig({
       titleTemplate: '%s',
       title: 'Convert your android phone into an SMS gateway - httpSMS',
       htmlAttrs: { lang: 'en' },
-      script: [
-        { src: '/integrations.js', async: true, defer: true },
-        {
-          src: 'https://lmsqueezy.com/affiliate.js',
-          async: true,
-          defer: true,
-        },
-        {
-          src: 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
-        },
-      ],
       meta: [
         { charset: 'utf-8' },
         { name: 'viewport', content: 'width=device-width, initial-scale=1' },

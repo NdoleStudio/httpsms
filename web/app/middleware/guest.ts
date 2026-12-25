@@ -1,4 +1,4 @@
-export default defineNuxtRouteMiddleware(async () => {
+export default defineNuxtRouteMiddleware(async (to) => {
   const authStore = useAuthStore()
 
   if (!authStore.authStateChanged) {
@@ -17,6 +17,9 @@ export default defineNuxtRouteMiddleware(async () => {
   }
 
   if (authStore.authUser !== null) {
+    if (to.query.to === '/oauth/consent' && to.hash) {
+      return navigateTo({ path: '/oauth/consent', hash: to.hash })
+    }
     return navigateTo('/threads')
   }
 })

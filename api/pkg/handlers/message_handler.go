@@ -29,6 +29,7 @@ type MessageHandler struct {
 	billingService *services.BillingService
 	validator      *validators.MessageHandlerValidator
 	service        *services.MessageService
+	rateLimits     *services.RateLimitService
 }
 
 // NewMessageHandler creates a new MessageHandler
@@ -38,6 +39,7 @@ func NewMessageHandler(
 	validator *validators.MessageHandlerValidator,
 	billingService *services.BillingService,
 	service *services.MessageService,
+	rateLimits *services.RateLimitService,
 ) (h *MessageHandler) {
 	return &MessageHandler{
 		logger:         logger.WithService(fmt.Sprintf("%T", h)),
@@ -45,6 +47,7 @@ func NewMessageHandler(
 		validator:      validator,
 		billingService: billingService,
 		service:        service,
+		rateLimits:     rateLimits,
 	}
 }
 
@@ -54,6 +57,7 @@ func (h *MessageHandler) RegisterRoutes(router fiber.Router, middlewares ...fibe
 	h.register(router, fiber.MethodPost, "/v1/messages/bulk-send", middlewares, h.BulkSend)
 	h.register(router, fiber.MethodGet, "/v1/messages", middlewares, h.Index)
 	h.register(router, fiber.MethodGet, "/v1/messages/search", middlewares, h.Search)
+	h.register(router, fiber.MethodGet, "/v1/messages/incoming", middlewares, h.Incoming)
 	h.register(router, fiber.MethodGet, "/v1/messages/:messageID", middlewares, h.Get)
 	h.register(router, fiber.MethodDelete, "/v1/messages/:messageID", middlewares, h.Delete)
 }
@@ -543,6 +547,65 @@ func (h *MessageHandler) Search(c fiber.Ctx) error {
 	messages, err := h.service.SearchMessages(ctx, request.ToSearchParams(h.userIDFomContext(c)))
 	if err != nil {
 		ctxLogger.Error(stacktrace.Propagatef(err, "cannot search messages with params [%+#v]", request))
+		return h.responseInternalServerError(c)
+	}
+
+	return h.responseOK(c, fmt.Sprintf("found %d %s", len(messages), h.pluralize("message", len(messages))), messages)
+}
+
+// Incoming returns a filtered list of mobile-originated messages of a user
+// @Summary      Search incoming messages of a user
+// @Description  Returns only the authenticated user's mobile-originated messages. Accepts the usual API credentials or an operation-bound MCP delegation bearer token with the messages:read scope.
+// @Security	 ApiKeyAuth
+// @Tags         Messages
+// @Accept       json
+// @Produce      json
+// @Param        owners		query  []string	false 	"owner phone numbers; omit for all of the user's phones" collectionFormat(multi)
+// @Param        statuses		query  []string	false 	"message statuses (received only)" collectionFormat(multi)
+// @Param        skip		query  int  	false	"number of messages to skip"		minimum(0)
+// @Param        query		query  string  	false 	"filter messages containing query"
+// @Param        sort_by		query  string  	false 	"field used to sort the messages; defaults to created_at" Enums(created_at,owner,contact,status)
+// @Param        sort_descending	query  bool  	false 	"sort messages in descending order"
+// @Param        limit		query  int  	false	"number of messages to return"		minimum(1)	maximum(200) default(100)
+// @Success      200 		{object}	responses.MessagesResponse
+// @Failure      400		{object}	responses.BadRequest
+// @Failure 	 401    	{object}	responses.Unauthorized
+// @Failure      403    	"MCP token cannot access this API operation"
+// @Failure      422		{object}	responses.UnprocessableEntity
+// @Failure      429      "Incoming message search limit exceeded (120 requests per minute per user)"
+// @Failure      500		{object}	responses.InternalServerError
+// @Router       /messages/incoming [get]
+func (h *MessageHandler) Incoming(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	var request requests.MessageIncoming
+	if err := c.Bind().Query(&request); err != nil {
+		ctxLogger.Warn(stacktrace.NewErrorf("cannot bind incoming message query (%T)", err))
+		return h.responseBadRequest(c, err)
+	}
+
+	if errors := h.validator.ValidateMessageIncoming(ctx, request.Sanitize()); len(errors) != 0 {
+		ctxLogger.Warn(stacktrace.NewError("invalid incoming message filters"))
+		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching incoming messages")
+	}
+
+	userID := h.userIDFomContext(c)
+	allowed, retryAfter, err := h.rateLimits.AllowIncomingSearch(ctx, userID)
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot check incoming message search limit"))
+		return h.responseInternalServerError(c)
+	}
+	if !allowed {
+		c.Set(fiber.HeaderRetryAfter, fmt.Sprint(max(1, int((retryAfter+time.Second-1)/time.Second))))
+		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+			"status":  "error",
+			"message": "Incoming message search limit exceeded. Try again after the time indicated by Retry-After.",
+		})
+	}
+	messages, err := h.service.SearchMessages(ctx, request.ToSearchParams(userID))
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot fetch incoming messages"))
 		return h.responseInternalServerError(c)
 	}
 

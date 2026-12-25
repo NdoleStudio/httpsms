@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useRoute } from '#imports'
 import {
   getAuth,
   signInWithPopup,
@@ -22,6 +23,7 @@ const props = withDefaults(
 )
 
 const router = useRouter()
+const route = useRoute()
 const authStore = useAuthStore()
 const notificationsStore = useNotificationsStore()
 const appStore = useAppStore()
@@ -100,7 +102,7 @@ async function signInWithGoogle() {
   try {
     const auth = getAuth()
     const result = await signInWithPopup(auth, new GoogleAuthProvider())
-    onSuccess(result.user, 'google')
+    await onSuccess(result.user, 'google')
   } catch (error: unknown) {
     handleError(error, true)
   } finally {
@@ -113,7 +115,7 @@ async function signInWithGithub() {
   try {
     const auth = getAuth()
     const result = await signInWithPopup(auth, new GithubAuthProvider())
-    onSuccess(result.user, 'github')
+    await onSuccess(result.user, 'github')
   } catch (error: unknown) {
     handleError(error, true)
   } finally {
@@ -152,7 +154,7 @@ async function submitEmail() {
         password.value,
       )
     }
-    onSuccess(result.user, 'email')
+    await onSuccess(result.user, 'email')
   } catch (error: unknown) {
     handleError(error)
   } finally {
@@ -191,7 +193,8 @@ function toggleAuthMode() {
   isSignUp.value = !isSignUp.value
 }
 
-function onSuccess(user: FirebaseUser, method: LoginMethod) {
+async function onSuccess(user: FirebaseUser, method: LoginMethod) {
+  await authStore.onAuthStateChanged(user)
   try {
     localStorage.setItem(LAST_LOGIN_METHOD_KEY, method)
   } catch (error) {
@@ -201,8 +204,11 @@ function onSuccess(user: FirebaseUser, method: LoginMethod) {
     message: 'Login successful!',
     type: 'success',
   })
-  authStore.onAuthStateChanged(user)
-  router.push({ path: props.to })
+  if (props.to === '/oauth/consent') {
+    await router.replace({ path: props.to, hash: route.hash })
+    return
+  }
+  await router.push({ path: props.to })
 }
 
 function handleError(error: unknown, isSocial = false) {

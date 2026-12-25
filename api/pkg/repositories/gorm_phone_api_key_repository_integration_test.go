@@ -79,7 +79,7 @@ func TestPhoneAPIKeyRepositoryPhoneBinding(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{phone.PhoneNumber}, authUser.PhoneNumbers)
 	cache.Wait()
-	_, cached := cache.Get(owner.APIKey)
+	_, cached := cache.Get(phoneAPIKeyCacheKey(owner.APIKey))
 	require.True(t, cached)
 
 	require.NoError(t, repository.RemovePhone(t.Context(), owner, phone))

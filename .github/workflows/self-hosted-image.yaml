@@ -1,7 +1,6 @@
 name: Self-Hosted Image
 
-# Self-hosters build api/Dockerfile on its own, so check that it still works without our prebuilt binary.
-# CI/CD already compiles the API on every pull request, so this only runs when the Docker build inputs change.
+# Check both standalone Dockerfiles without CI's prebuilt binaries.
 on:
   pull_request:
     branches:
@@ -13,6 +12,10 @@ on:
       - api/go.mod
       - api/go.sum
       - api/root.crt
+      - mcp/.dockerignore
+      - mcp/Dockerfile
+      - mcp/go.mod
+      - mcp/go.sum
 
 permissions:
   contents: read
@@ -32,3 +35,6 @@ jobs:
 
       - name: Build API Image
         run: docker build ./api
+
+      - name: Build MCP Image
+        run: docker build ./mcp

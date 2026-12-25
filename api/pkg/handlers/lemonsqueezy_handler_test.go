@@ -21,7 +21,7 @@ func TestLemonsqueezySubscriptionMigratedEvent(t *testing.T) {
 	logger := &messageThreadHandlerNoopLogger{}
 	tracer := telemetry.NewOtelLogger("test", logger)
 	client := lemonsqueezy.New(lemonsqueezy.WithSigningSecret(secret))
-	users := services.NewUserService(logger, tracer, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	users := services.NewUserService(logger, tracer, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	app := fiber.New()
 	NewLemonsqueezyHandler(
 		logger, tracer,
