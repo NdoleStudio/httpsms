@@ -217,7 +217,7 @@ export const useThreadsStore = defineStore('threads', () => {
         params: {
           contact: thread.contact,
           owner: thread.owner,
-          limit: 50,
+          limit: PAGE_SIZE,
         },
       },
     )

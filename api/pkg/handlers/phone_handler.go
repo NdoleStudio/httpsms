@@ -62,7 +62,7 @@ func (h *PhoneHandler) RegisterPhoneAPIKeyRoutes(router fiber.Router, middleware
 // @Produce      json
 // @Param        skip		query  int  	false	"number of heartbeats to skip"		minimum(0)
 // @Param        query		query  string  	false 	"filter phones containing query"
-// @Param        limit		query  int  	false	"number of phones to return"		minimum(1)	maximum(20)
+// @Param        limit		query  int  	false	"number of phones to return (values above 100 are capped at 100)"		minimum(1)	maximum(100)
 // @Success      200 		{object}	responses.PhonesResponse
 // @Failure      400		{object}	responses.BadRequest
 // @Failure 	 401    	{object}	responses.Unauthorized

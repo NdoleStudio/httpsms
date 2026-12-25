@@ -45,7 +45,7 @@ func (validator *PhoneHandlerValidator) ValidateIndex(_ context.Context, request
 			},
 		},
 	})
-	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 20)
+	return validatePagination(v.ValidateStruct(), request.Limit, request.Skip, 100)
 }
 
 // ValidateUpsert validates requests.PhoneUpsert

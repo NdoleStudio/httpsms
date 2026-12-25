@@ -3461,9 +3461,9 @@ paths:
         in: query
         name: query
         type: string
-      - description: number of phones to return
+      - description: number of phones to return (values above 100 are capped at 100)
         in: query
-        maximum: 20
+        maximum: 100
         minimum: 1
         name: limit
         type: integer
