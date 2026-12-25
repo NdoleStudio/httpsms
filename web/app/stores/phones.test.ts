@@ -34,7 +34,7 @@ function setupStore(activePhoneId?: string, count = 2) {
   return { store: usePhonesStore(), phones, calls }
 }
 
-test('loading phones requests 100 and selects an active phone beyond the first 20', async () => {
+void test('loading phones requests 100 and selects an active phone beyond the first 20', async () => {
   const { store, phones, calls } = setupStore('active', 100)
 
   await store.loadPhones()
