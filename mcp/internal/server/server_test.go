@@ -555,6 +555,21 @@ func TestStatelessToolMetricsUseOAuthClientNamesNotUserAgents(t *testing.T) {
 	denied := postMCP(t, h, "invalid", body, nil)
 	require.NoError(t, denied.Body.Close())
 	require.Equal(t, http.StatusUnauthorized, denied.StatusCode)
+	token, err := h.keys.SignMCPAccessToken(auth.Principal{UserID: testFirebaseUID, ClientFamily: "Cursor"}, "opaque", allScopes, time.Minute)
+	require.NoError(t, err)
+	badCall := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":123}}`
+	invalid := postMCP(t, h, token, badCall, nil)
+	payload, err := io.ReadAll(invalid.Body)
+	require.NoError(t, invalid.Body.Close())
+	require.NoError(t, err)
+	require.Contains(t, string(payload), `-32602`)
+	list := postMCP(t, h, token, `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`, nil)
+	require.NoError(t, list.Body.Close())
+	withInfo := postMCP(t, h, token, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":123,"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"Codex"}}}}`, nil)
+	require.NoError(t, withInfo.Body.Close())
+	batch := postMCP(t, h, token, `[`+body+`,`+badCall+`]`, nil)
+	require.NoError(t, batch.Body.Close())
+	require.Equal(t, http.StatusOK, batch.StatusCode)
 	var result metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &result))
 	counts := map[string]int64{}
@@ -563,12 +578,16 @@ func TestStatelessToolMetricsUseOAuthClientNamesNotUserAgents(t *testing.T) {
 			if m.Name == "mcp.tool.calls" {
 				for _, p := range m.Data.(metricdata.Sum[int64]).DataPoints {
 					client, _ := p.Attributes.Value("mcp.client.name")
-					counts[client.AsString()] += p.Value
+					outcome, _ := p.Attributes.Value("mcp.outcome")
+					counts[client.AsString()+":"+outcome.AsString()] += p.Value
 				}
 			}
 		}
 	}
-	require.Equal(t, map[string]int64{"Copilot": 1, "Claude": 1, "Other": 1}, counts)
+	require.Equal(t, map[string]int64{
+		"Copilot:success": 1, "Claude:success": 1, "Other:success": 1,
+		"Cursor:error": 2, "Cursor:success": 1, "Codex:error": 1,
+	}, counts)
 }
 
 func TestToolRateLimitIsEnforcedBeforeToolExecution(t *testing.T) {

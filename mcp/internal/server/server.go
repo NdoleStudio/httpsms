@@ -302,7 +302,7 @@ func protectedMCPHandler(deps Dependencies) http.Handler {
 		ResourceMetadataURL: resourceMetadataURL,
 	})
 
-	return bearer(mcpHandler)
+	return bearer(observability.WithRejectedToolCalls(mcpHandler, maxMCPRequestBodyBytes))
 }
 
 // SDK messages and attributes can include request data. Forward only severity

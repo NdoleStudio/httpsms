@@ -1,11 +1,17 @@
 package observability
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/NdoleStudio/httpsms/mcp/internal/auth"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
@@ -17,6 +23,88 @@ import (
 
 const mcpInstrumentationName = "github.com/NdoleStudio/httpsms/mcp"
 
+func toolCallCounter() metric.Int64Counter {
+	calls, err := otel.Meter(mcpInstrumentationName).Int64Counter("mcp.tool.calls",
+		metric.WithDescription("Authenticated inbound MCP tools/call attempts"),
+		metric.WithUnit("{call}"))
+	if err != nil {
+		otel.Handle(err)
+	}
+	return calls
+}
+
+type dispatchedCallsKey struct{}
+
+// WithRejectedToolCalls runs inside bearer authentication. The stateless SDK
+// reads a size-limited body and finishes dispatch before returning, but rejects
+// invalid parameters before invoking receiving middleware.
+func WithRejectedToolCalls(next http.Handler, maxBytes int64) http.Handler {
+	calls := toolCallCounter()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls == nil || r.Method != http.MethodPost || r.Body == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		var dispatched atomic.Int64
+		ctx := context.WithValue(r.Context(), dispatchedCallsKey{}, &dispatched)
+		var body bytes.Buffer
+		r = r.WithContext(ctx)
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.TeeReader(r.Body, &body), r.Body}
+		next.ServeHTTP(w, r)
+		if int64(body.Len()) > maxBytes {
+			return
+		}
+		if missed, req := rejectedToolCalls(body.Bytes(), dispatched.Load()); missed > 0 {
+			client, source := toolClient(ctx, req)
+			calls.Add(ctx, missed, metric.WithAttributes(
+				attribute.String("mcp.client.name", client),
+				attribute.String("mcp.client.source", source),
+				attribute.String("mcp.outcome", "error"),
+			))
+		}
+	})
+}
+
+func rejectedToolCalls(body []byte, dispatched int64) (int64, *mcp.CallToolRequest) {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return 0, nil
+	}
+	var messages []json.RawMessage
+	if body[0] == '[' {
+		// Legacy batches share one OAuth identity. Subtract all dispatched
+		// calls rather than attributing failures to a sibling's client info.
+		if json.Unmarshal(body, &messages) != nil {
+			return 0, nil
+		}
+	} else if dispatched != 0 {
+		return 0, nil
+	} else {
+		messages = []json.RawMessage{body}
+	}
+	var attempts int64
+	for _, raw := range messages {
+		msg, err := jsonrpc.DecodeMessage(raw)
+		call, ok := msg.(*jsonrpc.Request)
+		if err != nil || !ok || !call.IsCall() || call.Method != "tools/call" {
+			continue
+		}
+		attempts++
+		if len(messages) == 1 {
+			var params struct {
+				Meta mcp.Meta `json:"_meta"`
+			}
+			if json.Unmarshal(call.Params, &params) == nil {
+				return 1 - dispatched, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Meta: params.Meta}}
+			}
+		}
+	}
+	return attempts - dispatched, nil
+}
+
 // MCPMiddleware counts inbound tool calls and traces and logs MCP methods. It
 // deliberately records only bounded protocol metadata: method, direction,
 // outcome, client family and source, and tool/prompt name. Arguments, prompt text,
@@ -24,12 +112,7 @@ const mcpInstrumentationName = "github.com/NdoleStudio/httpsms/mcp"
 // recorded.
 func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind) mcp.Middleware {
 	tracer := otel.Tracer(mcpInstrumentationName)
-	calls, err := otel.Meter(mcpInstrumentationName).Int64Counter("mcp.tool.calls",
-		metric.WithDescription("Authenticated inbound MCP tools/call attempts"),
-		metric.WithUnit("{call}"))
-	if err != nil {
-		otel.Handle(err)
-	}
+	calls := toolCallCounter()
 
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (result mcp.Result, err error) {
@@ -79,6 +162,9 @@ func MCPMiddleware(logger zerolog.Logger, direction string, kind trace.SpanKind)
 			outcomeAttr := attribute.String("mcp.outcome", outcome)
 			span.SetAttributes(outcomeAttr)
 			if direction == "receive" && method == "tools/call" {
+				if dispatched, ok := ctx.Value(dispatchedCallsKey{}).(*atomic.Int64); ok {
+					dispatched.Add(1)
+				}
 				client, source := toolClient(ctx, req)
 				clientAttr := attribute.String("mcp.client.name", client)
 				sourceAttr := attribute.String("mcp.client.source", source)
