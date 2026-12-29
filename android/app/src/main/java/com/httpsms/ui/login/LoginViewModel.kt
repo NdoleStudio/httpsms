@@ -6,7 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.httpsms.AccessPolicy
 import com.httpsms.CloudConfig
-import com.httpsms.CloudSession
+import com.httpsms.CloudRegistration
 import com.httpsms.Settings
 import com.httpsms.SmsAccess
 import com.httpsms.validators.PhoneNumberValidator
@@ -39,19 +39,19 @@ class LoginViewModel : ViewModel() {
     val uiState = state.asStateFlow()
     private var ticket: String? = null
 
-    fun initialize(context: Context) {
+    internal fun initialize(context: Context) {
         if (state.value.serverUrl.isNotEmpty()) return
         state.value = LoginUiState(
             serverUrl = Settings.getServerUrlOrDefault(context).toString(),
             phoneNumberSIM1 = Settings.getSIM1PhoneNumber(context),
             phoneNumberSIM2 = Settings.getSIM2PhoneNumber(context),
-            legacyDirect = CloudSession.legacyDirect(context),
+            legacyDirect = CloudRegistration.legacyDirect(context),
             reconnect = Settings.reconnectRequired(context)
         )
     }
 
     @Suppress("DEPRECATION")
-    fun detect(context: Context): Boolean {
+    internal fun detect(context: Context): Boolean {
         val active = if (SmsAccess.gatewayAllowed(context)) SmsAccess.subscriptions(context) else null
         val before = state.value
         if (active.orEmpty() == before.subscriptions) return false
@@ -88,7 +88,7 @@ class LoginViewModel : ViewModel() {
         state.value = state.value.copy(phoneNumberSIM2 = value, phoneNumberSIM2Error = null, confirmedSubscriptions = null)
     }
 
-    fun confirmSubscriptions(confirmed: Boolean) {
+    internal fun confirmSubscriptions(confirmed: Boolean) {
         state.value = state.value.copy(confirmedSubscriptions = if (confirmed) state.value.subscriptions else null)
     }
 
@@ -96,7 +96,7 @@ class LoginViewModel : ViewModel() {
         state.value = state.value.copy(serverUrl = value, serverUrlError = null)
     }
 
-    fun login(context: Context, countryCode: String) {
+    internal fun login(context: Context, countryCode: String) {
         val form = state.value
         if (form.isLoading) return
         val server = runCatching { URI(form.serverUrl.trim()) }.getOrNull()
@@ -120,21 +120,21 @@ class LoginViewModel : ViewModel() {
                 val config = CloudConfig(key, server,
                     numbers.mapValues { PhoneNumberValidator.formatE164(it.value, countryCode) }, form.subscriptions)
                 state.value = form.copy(isLoading = true, apiKeyError = null, serverUrlError = null)
-                val attempt = CloudSession.beginLogin()
+                val attempt = CloudRegistration.beginLogin()
                 ticket = attempt
                 viewModelScope.launch {
                     val result = withContext(Dispatchers.IO) {
-                        CloudSession.login(context, attempt, config, form.confirmedSubscriptions)
+                        CloudRegistration.login(context, attempt, config, form.confirmedSubscriptions)
                     }
-                    CloudSession.cancelLogin(attempt)
+                    CloudRegistration.cancelLogin(attempt)
                     state.value = state.value.copy(
                         isLoading = false,
-                        loginSuccess = result == CloudSession.LoginResult.CONNECTED,
+                        loginSuccess = result == CloudRegistration.LoginResult.CONNECTED,
                         serverUrlError = when (result) {
-                            CloudSession.LoginResult.CONNECTED -> null
-                            CloudSession.LoginResult.REJECTED -> "Registration rejected. Check your API key and numbers."
-                            CloudSession.LoginResult.RETRY -> "Can't connect. Check your network, server and Google Play Services."
-                            CloudSession.LoginResult.INVALID -> "Check the server, SIM numbers and permissions, then try again."
+                            CloudRegistration.LoginResult.CONNECTED -> null
+                            CloudRegistration.LoginResult.REJECTED -> "Registration rejected. Check your API key and numbers."
+                            CloudRegistration.LoginResult.RETRY -> "Can't connect. Check your network, server and Google Play Services."
+                            CloudRegistration.LoginResult.INVALID -> "Check the server, SIM numbers and permissions, then try again."
                         }
                     )
                 }
@@ -143,6 +143,6 @@ class LoginViewModel : ViewModel() {
     }
 
     override fun onCleared() {
-        CloudSession.cancelLogin(ticket)
+        CloudRegistration.cancelLogin(ticket)
     }
 }

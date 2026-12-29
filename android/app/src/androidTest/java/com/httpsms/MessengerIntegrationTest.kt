@@ -24,7 +24,7 @@ import java.net.URI
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
-class MessengerIntegrationTest {
+internal class MessengerIntegrationTest {
     private val app = InstrumentationRegistry.getInstrumentation().targetContext
 
     private fun disconnected() {
@@ -106,7 +106,8 @@ class MessengerIntegrationTest {
         assumeTrue(app.localAccess())
         val body = "httpSMS test ${UUID.randomUUID()}"
         val now = System.currentTimeMillis()
-        fun insert() = MessageStore.insertSms(app, -1, "+12025550100", body, now, now)
+        val text = IncomingText("+12025550100", body, now)
+        fun insert() = MessageStore.insertSms(app, -1, text, now)
         val ids = mutableSetOf<Long>()
         try {
             val id = insert().also { ids.add(it) }
@@ -128,17 +129,18 @@ class MessengerIntegrationTest {
 
     @Test fun scopedTogglesAndLogoutCannotTransferWorkToAnotherAccount() {
         disposable()
-        val config = CloudConfig("fixture", URI("https://example.invalid"),
+        val config = CloudConfig("test-api-key", URI("https://example.invalid"),
             mapOf(0 to "+12025550100", 1 to "+12025550101"), mapOf(0 to 91, 1 to 92))
         val old = SessionStamp("first", 100)
+        val deviceToken = "test-fcm-token"
         val role = SmsAccess.isDefault(app)
         try {
-            Settings.saveCloud(app, config, "one", "fixture", old)
+            Settings.saveCloud(app, config, "one", deviceToken, old)
             val model = SettingsViewModel()
             model.setIncomingSIM1Enabled(app, false)
             model.setIncomingSIM1Enabled(app, true)
             model.setIncomingCallEventsSIM2Enabled(app, true)
-            assertEquals("first", Settings.session(app)?.id)
+            assertEquals(old.id, Settings.session(app)?.id)
             assertEquals(100L, Settings.session(app)?.startedAt)
             assertTrue(Settings.since(app, Constants.SIM1, GatewayFeature.INCOMING) > 100)
             assertEquals(0L, Settings.since(app, Constants.SIM1, GatewayFeature.ACTIVE))
@@ -152,7 +154,7 @@ class MessengerIntegrationTest {
             assertTrue(Settings.registered(app).isEmpty())
             assertTrue(Settings.getApiKeyOrDefault(app).isEmpty())
             assertEquals(role, SmsAccess.isDefault(app))
-            Settings.saveCloud(app, config, "two", "fixture", SessionStamp("second", 200))
+            Settings.saveCloud(app, config, "two", deviceToken, SessionStamp("second", 200))
             CloudSession.reject(app, old.id)
             assertEquals("second", Settings.session(app)?.id)
             assertEquals("two", Settings.getUserID(app))

@@ -1,19 +1,17 @@
 package com.httpsms
 
 import android.Manifest
-import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
-import android.database.Cursor
-import android.net.Uri
-import android.os.Bundle
 import android.provider.Telephony
 import android.provider.Telephony.Mms
 import android.provider.Telephony.Sms
 import androidx.core.content.contentValuesOf
 import com.google.android.mms.pdu_alt.PduHeaders
+
+private const val BY_ID = "_id = ?"
 
 internal fun Context.localAccess() = SmsAccess.isDefault(this) &&
     checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
@@ -39,50 +37,19 @@ internal fun threadPreviews(
     }.take(limit).sortedByDescending { it.date }.toList()
 }
 
-object MessageStore {
+internal data class IncomingText(val sender: String, val body: String, val sent: Long)
+
+internal object MessageStore {
     internal const val DOWNLOAD_FAILED = 0x87
     internal const val DOWNLOAD_PENDING = 0x83
-    private val smsFields = arrayOf("_id", "thread_id", "date", "date_sent", "read", "sub_id", "type", "address", "body")
-    private val mmsFields = arrayOf("_id", "thread_id", "date", "date_sent", "read", "sub_id", "msg_box",
-        "m_type", "st", "tr_id", "ct_l", "m_id", "sub")
-
-    private fun Cursor.text(field: String) = getString(getColumnIndexOrThrow(field)).orEmpty()
-    private fun Cursor.number(field: String) = getLong(getColumnIndexOrThrow(field))
-    private fun Cursor.box(mms: Boolean) = number(if (mms) "msg_box" else "type").toInt()
-
-    private fun Cursor.stamp(mms: Boolean, update: ContentValues? = null): String {
-        val fields = if (mms) mmsFields else smsFields
-        // Folder, read state and delivery status can change while a callback is in flight.
-        val data = fields.filterNot { it in listOf("read", "type", "msg_box", "st") }
-            .map { field ->
-                val value = if (update != null && update.containsKey(field)) update.getAsString(field).orEmpty()
-                    else text(field)
-                value.toByteArray()
-            } + (box(mms) == 1).toString().toByteArray()
-        return receipt(mms, number("sub_id").toInt(), data)
-    }
-
-    private fun rows(context: Context, mms: Boolean, where: String, args: Array<String>, limit: Int = 1): Cursor {
-        check(context.localAccess())
-        val query = Bundle().apply {
-            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, where)
-            putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
-            putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "date DESC, _id DESC")
-            putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
-        }
-        return checkNotNull(context.contentResolver.query(
-            if (mms) Mms.CONTENT_URI else Sms.CONTENT_URI, if (mms) mmsFields else smsFields,
-            query, null
-        ))
-    }
 
     internal fun identity(context: Context, mms: Boolean, id: Long): String? =
-        rows(context, mms, "_id = ?", arrayOf(id.toString())).use {
+        rows(context, mms, BY_ID, arrayOf(id.toString())).use {
             if (it.moveToFirst()) it.stamp(mms) else null
         }
 
     internal fun completionStamp(context: Context, request: Download, update: ContentValues): String =
-        rows(context, true, "_id = ?", arrayOf(request.id.toString())).use {
+        rows(context, true, BY_ID, arrayOf(request.id.toString())).use {
             check(it.moveToFirst() && it.stamp(true) == request.stamp)
             it.stamp(true, update)
         }
@@ -98,7 +65,7 @@ object MessageStore {
     }
 
     internal fun get(context: Context, mms: Boolean, id: Long, stamp: String? = null): LocalMessage? =
-        rows(context, mms, "_id = ?", arrayOf(id.toString())).use {
+        rows(context, mms, BY_ID, arrayOf(id.toString())).use {
             if (it.moveToFirst() && (stamp == null || stamp == it.stamp(mms))) it.message(context, mms) else null
         }
 
@@ -114,6 +81,7 @@ object MessageStore {
         }.orEmpty()
     }
 
+    /** Returns the newest [limit] SMS and MMS rows in chronological display order. */
     fun messages(context: Context, threadId: Long, limit: Int): List<LocalMessage> {
         if (limit <= 0 || !context.localAccess()) return emptyList()
         IncomingMms.reconcile(context)
@@ -134,57 +102,6 @@ object MessageStore {
         }
     }
 
-    private fun Cursor.message(context: Context, mms: Boolean): LocalMessage {
-        val id = number("_id")
-        val box = box(mms)
-        val outgoing = box != 1
-        val notification = mms && number("m_type").toInt() == PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND
-        val failed = box == 5 || notification && number("st").toInt() == DOWNLOAD_FAILED
-        val pending = box == 4 || box == 6 || notification && !failed
-        val ledger = MessageLedger.get(context)
-        val stamp = stamp(mms)
-        val cloud = ledger.badge(key(mms, id), stamp)
-        val retryable = failed && if (outgoing) ledger.failedPhoneSend(mms, id, stamp)
-            else notification && ledger.download(id)?.stamp == stamp
-        val row = LocalMessage(id, mms, number("thread_id"), if (mms) "" else text("address"),
-            if (mms) "" else text("body"), number("date") * if (mms) 1000 else 1, outgoing,
-            number("read") == 1L, text("sub_id").toIntOrNull() ?: -1, cloud, failed, pending,
-            emptyList(), retryable = retryable)
-        if (!mms) return row
-
-        val addresses = mutableMapOf<Int, MutableList<String>>()
-        val resolver = context.contentResolver
-        resolver.query(Uri.parse("content://mms/$id/addr"), arrayOf("type", "address"), null, null, null)?.use {
-            while (it.moveToNext()) {
-                val address = MmsParser.cleanAddress(it.getString(1))
-                if (address.isNotBlank()) addresses.getOrPut(it.getInt(0)) { mutableListOf() }.add(address)
-            }
-        }
-        val to = addresses[PduHeaders.TO].orEmpty()
-        val cc = addresses[PduHeaders.CC].orEmpty()
-        val sender = if (outgoing) to.firstOrNull() else addresses[PduHeaders.FROM]?.firstOrNull()
-        val pictures = mutableListOf<Uri>()
-        val lines = mutableListOf<String>()
-        if (notification) {
-            lines += if (failed) "Picture message download failed" else "Downloading picture message…"
-        } else {
-            resolver.query(Uri.parse("content://mms/$id/part"), arrayOf("_id", "ct", "text"),
-                null, null, "seq ASC")?.use {
-                while (it.moveToNext()) {
-                    val type = MmsParser.normalizeContentType(it.getString(1))
-                    when {
-                        type == "text/plain" -> it.getString(2)?.let(lines::add)
-                        type.startsWith("image/") -> pictures += Uri.parse("content://mms/part/${it.getLong(0)}")
-                        type != "application/smil" -> lines += "Unsupported attachment ($type)"
-                    }
-                }
-            }
-            if (lines.isEmpty() && pictures.isEmpty()) lines += text("sub").ifBlank { "Unsupported multimedia message" }
-        }
-        return row.copy(address = sender.orEmpty(), text = lines.joinToString("\n"), pictures = pictures,
-            group = groupRecipients(outgoing, to, cc))
-    }
-
     fun markRead(context: Context, rows: List<LocalMessage>) {
         // A late arrival may be backdated, so even a timestamp cutoff can acknowledge unseen rows.
         for (row in rows) {
@@ -197,7 +114,8 @@ object MessageStore {
         }
     }
 
-    internal fun insertSms(context: Context, sub: Int, sender: String, body: String, sent: Long, now: Long): Long {
+    internal fun insertSms(context: Context, sub: Int, text: IncomingText, now: Long): Long {
+        val (sender, body, sent) = text
         check(context.localAccess())
         // The provider may have committed even if the process died before receiving the URI.
         rows(context, false, "creator = ? AND type = 1 AND sub_id = ? AND date = ? AND date_sent = ? AND address = ? AND body = ?",

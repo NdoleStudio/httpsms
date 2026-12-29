@@ -7,7 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.URI
 
-class AccessPolicyTest {
+internal class AccessPolicyTest {
     @Test fun playCannotUseResidualPermissionsAfterRoleLoss() {
         assertFalse(AccessPolicy.allowed(play=true, default=false, granted=true))
         assertTrue(AccessPolicy.allowed(play=true, default=true, granted=true))
@@ -45,30 +45,6 @@ class AccessPolicyTest {
         assertTrue(AccessPolicy.verified(listOf("user", "user"), 2))
     }
 
-    @Test fun malformedScannedKeyCannotThrowDuringRequestConstruction() {
-        val config = CloudConfig("bad\r\nkey", URI("https://example.invalid"), mapOf(0 to "+18005550100"), mapOf(0 to 3))
-        val api = HttpSmsApiService.registration(config) { false }
-        val (phone, rejected, _) = api.updateFcmToken("+18005550100", "SIM1", "token")
-        assertNull(phone)
-        assertNotNull(rejected)
-    }
-
-    @Test fun invalidRegistrationUrlCannotThrowDuringRequestConstruction() {
-        val config = CloudConfig("key", URI("https://example.invalid:99999"), mapOf(0 to "+18005550100"), mapOf(0 to 3))
-        val api = HttpSmsApiService.registration(config) { false }
-        val (phone, rejected, _) = api.updateFcmToken("+18005550100", "SIM1", "token")
-        assertNull(phone)
-        assertNotNull(rejected)
-    }
-
-    @Test fun legacySettingsAreOfferedOnlyForTheOriginalDirectInstall() {
-        assertTrue(AccessPolicy.legacyDirect("direct", null, "key", "number"))
-        assertFalse(AccessPolicy.legacyDirect("play", null, "key", "number"))
-        assertFalse(AccessPolicy.legacyDirect("play", "direct", "key", "number"))
-        assertFalse(AccessPolicy.legacyDirect("direct", "play", "key", "number"))
-        assertFalse(AccessPolicy.legacyDirect("direct", null, "key", ""))
-    }
-
     @Test fun legacyNumbersRequireConfirmationOfTheExactCurrentSimMapping() {
         val active = mapOf(0 to 5, 1 to 7)
         assertFalse(AccessPolicy.confirmed(null, active))
@@ -76,6 +52,43 @@ class AccessPolicyTest {
         assertFalse(AccessPolicy.confirmed(mapOf(0 to 5), active))
         assertFalse(AccessPolicy.confirmed(mapOf(0 to 3, 1 to 7), active))
         assertTrue(AccessPolicy.confirmed(mapOf(0 to 5, 1 to 7), active))
+    }
+
+    @Test fun changedSubscriptionRequiresReconnectButUnavailableMappingOnlyPauses() {
+        assertTrue(AccessPolicy.changed(mapOf(0 to 3), mapOf(0 to 7)))
+        assertTrue(AccessPolicy.changed(mapOf(0 to 3), mapOf(1 to 3)))
+        assertFalse(AccessPolicy.changed(mapOf(0 to 3, 1 to 7), mapOf(0 to 3)))
+        assertFalse(AccessPolicy.changed(mapOf(0 to 3), null))
+    }
+}
+
+internal class CloudRegistrationTest {
+    private val registeredNumber = "+18005550100"
+
+    @Test fun malformedScannedKeyCannotThrowDuringRequestConstruction() {
+        val config = CloudConfig("bad\r\nkey", URI("https://example.invalid"), mapOf(0 to registeredNumber), mapOf(0 to 3))
+        val api = HttpSmsApiService.registration(config) { false }
+        val (phone, rejected, _) = api.updateFcmToken(registeredNumber, "SIM1", "token")
+        assertNull(phone)
+        assertNotNull(rejected)
+    }
+
+    @Test fun invalidRegistrationUrlCannotThrowDuringRequestConstruction() {
+        val config = CloudConfig("key", URI("https://example.invalid:99999"), mapOf(0 to registeredNumber), mapOf(0 to 3))
+        val api = HttpSmsApiService.registration(config) { false }
+        val (phone, rejected, _) = api.updateFcmToken(registeredNumber, "SIM1", "token")
+        assertNull(phone)
+        assertNotNull(rejected)
+    }
+
+    @Test fun legacySettingsAreOfferedOnlyForTheOriginalDirectInstall() {
+        val owner = "number"
+        val directFlavor = "direct"
+        assertTrue(AccessPolicy.legacyDirect(directFlavor, null, "key", owner))
+        assertFalse(AccessPolicy.legacyDirect("play", null, "key", owner))
+        assertFalse(AccessPolicy.legacyDirect("play", directFlavor, "key", owner))
+        assertFalse(AccessPolicy.legacyDirect(directFlavor, "play", "key", owner))
+        assertFalse(AccessPolicy.legacyDirect(directFlavor, null, "key", ""))
     }
 
     @Test fun rejectEmptyControlAndNonAsciiScannedKeysBeforeFetchingToken() {
@@ -86,17 +99,11 @@ class AccessPolicyTest {
     }
 
     @Test fun tokenRefreshCannotChangeOwnerOrResumeAfterLogout() {
-        val original = SessionStamp("login", 1234)
-        assertTrue(original.acceptsRefresh("login", "a", listOf("a", "a")))
-        assertFalse(original.acceptsRefresh("login", "a", listOf("b")))
+        val session = "login"
+        val original = SessionStamp(session, 1234)
+        assertTrue(original.acceptsRefresh(session, "a", listOf("a", "a")))
+        assertFalse(original.acceptsRefresh(session, "a", listOf("b")))
         assertFalse(original.acceptsRefresh("next", "a", listOf("a")))
         assertFalse(original.acceptsRefresh(null, "a", listOf("a")))
-    }
-
-    @Test fun changedSubscriptionRequiresReconnectButUnavailableMappingOnlyPauses() {
-        assertTrue(AccessPolicy.changed(mapOf(0 to 3), mapOf(0 to 7)))
-        assertTrue(AccessPolicy.changed(mapOf(0 to 3), mapOf(1 to 3)))
-        assertFalse(AccessPolicy.changed(mapOf(0 to 3, 1 to 7), mapOf(0 to 3)))
-        assertFalse(AccessPolicy.changed(mapOf(0 to 3), null))
     }
 }

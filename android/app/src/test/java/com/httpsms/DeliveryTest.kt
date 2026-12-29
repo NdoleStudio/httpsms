@@ -5,37 +5,18 @@ import org.junit.Test
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
-class DeliveryTest {
-    @Test fun completionOnlyResumesForTheOriginalCompletedMms() {
-        val download = Download(1, "pending", "attempt", "account", 25)
-        assertFalse(download.completed("complete"))
-        val completing = download.copy(completion = "complete")
-        assertTrue(completing.completed("complete"))
-        assertFalse(completing.completed(null))
-        assertFalse(completing.completed("replacement"))
-        assertTrue(completing.matches("attempt", "pending"))
+private val incoming = LocalMessage(3, true, 4, "123", "", 1000, false, false, 7,
+    false, false, false, emptyList())
+
+internal class DeliveryTest {
+    private class Receipts : ReceiptBook {
+        val entries = mutableMapOf<String, DeliveryReceipt>()
+        override fun reserve(digest: String, fresh: DeliveryReceipt) = entries.putIfAbsent(digest, fresh)
+        override fun inserted(digest: String) {
+            entries[digest] = entries.getValue(digest).copy(needsInsert = false, session = null)
+        }
     }
 
-    @Test fun carrierLocationOnlyAppendsTransactionWhenConfiguredAndTrailingEquals() {
-        val url = "https://mmsc.example/m?id="
-        assertEquals(url + "token", downloadLocation(url, "token", true))
-        assertEquals(url, downloadLocation(url, "token", false))
-        assertEquals(url + "old", downloadLocation(url + "old", "token", true))
-        assertNull(responseTarget(false, url))
-        assertEquals(url, responseTarget(true, url))
-    }
-
-    @Test fun automaticRetrievalAndDeferralRespondToNotificationButManualRetrievalAcknowledgesResponse() {
-        val tx = "notification".toByteArray()
-        val response = "retrieval".toByteArray()
-        assertEquals("notification", carrierReply(tx, response, false, true)!!.transaction.toString(Charsets.UTF_8))
-        assertEquals(ReplyType.RETRIEVED, carrierReply(tx, response, false, true)?.type)
-        assertEquals(ReplyType.DEFERRED, carrierReply(tx, null, false, false)?.type)
-        assertEquals(ReplyType.ACKNOWLEDGE, carrierReply(tx, response, true, true)?.type)
-        assertEquals("retrieval", carrierReply(tx, response, true, true)!!.transaction.toString(Charsets.UTF_8))
-        assertNull(carrierReply(tx, null, true, false))
-        assertNull(carrierReply(null, response, false, true))
-    }
     @Test fun failedForwardHandoffKeepsTheOriginalTicketUntilWorkIsDurable() {
         val pending = mutableListOf<PendingForward>()
         val request = PendingForward(ForwardTicket("first", 9, false), 100, true, 8, "stamp")
@@ -73,13 +54,6 @@ class DeliveryTest {
             folder.deleteRecursively()
         }
     }
-    private class Receipts : ReceiptBook {
-        val entries = mutableMapOf<String, DeliveryReceipt>()
-        override fun reserve(digest: String, fresh: DeliveryReceipt) = entries.putIfAbsent(digest, fresh)
-        override fun inserted(digest: String) {
-            entries[digest] = entries.getValue(digest).copy(needsInsert = false, session = null)
-        }
-    }
 
     @Test fun failedProviderInsertCanRetryLocallyButCannotAcquireALaterLogin() {
         for (mms in listOf(false, true)) {
@@ -88,7 +62,7 @@ class DeliveryTest {
             val inserted = mutableListOf<String?>()
             var attempts = 0
             fun deliver(ticket: ForwardTicket?) {
-                routeDelivery(digest, false, ticket, if (ticket == null) 10 else 20, seen, { fail() }, { received ->
+                routeDelivery(Delivery(digest, false, ticket, if (ticket == null) 10 else 20), seen, { fail() }, { received ->
                     assertEquals(10L, received)
                     if (++attempts == 1) error("provider unavailable")
                     7L
@@ -104,19 +78,20 @@ class DeliveryTest {
     }
 
     @Test fun retriedInsertKeepsOnlyTheOriginalStillEligibleSession() {
-        for (session in listOf("first", "other")) {
+        val originalSession = "first"
+        for (session in listOf(originalSession, "later-login")) {
             val receipts = Receipts()
-            val first = ForwardTicket("first", 7, false)
+            val first = ForwardTicket(originalSession, 7, false)
             assertThrows(IllegalStateException::class.java) {
-                routeDelivery("sms", false, first, 10, receipts, { fail() }, { error("unavailable") }) { _, _, _ -> fail() }
+                routeDelivery(Delivery("sms", false, first, 10), receipts, { fail() }, { error("unavailable") }) { _, _, _ -> fail() }
             }
-            routeDelivery("sms", true, first.copy(observer = true), 15, receipts, { fail("observer replay") },
+            routeDelivery(Delivery("sms", true, first.copy(observer = true), 15), receipts, { fail("observer replay") },
                 { error("observer insert") }) { _, _, _ -> fail() }
             val saved = mutableListOf<String?>()
-            routeDelivery("sms", false, first.copy(session = session), 20, receipts, { fail() }, { 9L }) { _, _, authorized ->
+            routeDelivery(Delivery("sms", false, first.copy(session = session), 20), receipts, { fail() }, { 9L }) { _, _, authorized ->
                 saved.add(authorized)
             }
-            assertEquals(listOf("first".takeIf { it == session }), saved)
+            assertEquals(listOf(originalSession.takeIf { it == session }), saved)
         }
     }
 
@@ -124,13 +99,13 @@ class DeliveryTest {
         val receipts = Receipts()
         var existing: Long? = null
         assertThrows(IllegalStateException::class.java) {
-            routeDelivery("mms", false, null, 10, receipts, { fail() }, { 1L.also { existing = it } }) {
+            routeDelivery(Delivery("mms", false, null, 10), receipts, { fail() }, { 1L.also { existing = it } }) {
                 _, _, _ -> error("download registration interrupted")
             }
         }
         val recovered = mutableListOf<Long>()
         repeat(2) {
-            routeDelivery("mms", false, null, 20, receipts, { fail() }, { existing ?: error("duplicate insert") }) {
+            routeDelivery(Delivery("mms", false, null, 20), receipts, { fail() }, { existing ?: error("duplicate insert") }) {
                 id, received, session ->
                 assertEquals(10L, received)
                 assertNull(session)
@@ -140,14 +115,96 @@ class DeliveryTest {
         assertEquals(listOf(1L), recovered)
     }
 
-    @Test fun draftOnlyThreadsDoNotHideOlderHistory() {
-        val read = sequenceOf(1L to true, 2L to true, 3L to false, 4L to true)
-        val page = threadPreviews(read, 1) { id, mms, _ ->
-            check(id < 4)
-            if (id == 3L && !mms) listOf(incoming.copy(threadId = id, read = true)) else emptyList()
+    @Test fun observerReplayAfterLoginCannotForwardAnUnauthorizedDelivery() {
+        val receipts = Receipts()
+        val forwarded = mutableListOf<ForwardTicket>()
+        val login = ForwardTicket("new", 5, true)
+        for (mms in listOf(false, true)) {
+            val digest = receipt(mms, 5, listOf(byteArrayOf(1, 2)))
+            for (ticket in listOf(null, login)) {
+                routeDelivery(Delivery(digest, true, ticket, 10), receipts, { forwarded.add(it) },
+                    { error("observer wrote locally") }) { _, _, _ -> fail() }
+            }
         }
-        assertEquals(listOf(3L), page.map { it.threadId })
-        assertFalse(page.single().read)
+        assertEquals(2, receipts.entries.size)
+        assertTrue(forwarded.isEmpty())
+        routeDelivery(Delivery("new delivery", true, login, 20), receipts, { forwarded.add(it) },
+            { error("observer wrote locally") }) { _, _, _ -> fail() }
+        assertEquals(listOf(login), forwarded)
+    }
+
+    @Test fun failedSchedulingKeepsOriginalDownloadAndReplayCannotInsertAnotherRow() {
+        val receipts = Receipts()
+        val rows = mutableListOf<Download>()
+        val scheduled = mutableListOf<Download>()
+        fun deliver(ticket: ForwardTicket?) {
+            routeDelivery(Delivery("same", false, ticket, 123), receipts, { fail() }, { 7L }) { id, received, session ->
+                val request = Download(id, "row", "scheduled-attempt", session, received)
+                assertFalse(scheduleDownload(request, { rows.add(it) }, {
+                    assertEquals(request, rows.single())
+                    error("scheduler unavailable")
+                }, { fail() }))
+            }
+        }
+        deliver(null)
+        deliver(ForwardTicket("new", 5, false))
+        assertEquals(1, rows.size)
+        assertNull(rows.single().session)
+        val outstanding = rows.toMutableList()
+        assertTrue(scheduleDownload(outstanding.single(), null, { scheduled.add(it) }, { outstanding.remove(it) }))
+        assertTrue(outstanding.isEmpty())
+        assertEquals(rows, scheduled)
+    }
+
+    @Test fun multipartReplayOnlyInsertsOnceAndPreservesPartBoundaries() {
+        val seen = Receipts()
+        val rows = mutableListOf<String?>()
+        val pdus = listOf(byteArrayOf(1, 2), byteArrayOf(3))
+        fun deliver(sub: Int, parts: List<ByteArray>, ticket: ForwardTicket? = null) =
+            routeDelivery(Delivery(receipt(false, sub, parts), false, ticket, 100), seen, { fail() }, { 1L }) { _, _, session ->
+                rows.add(session)
+            }
+        deliver(5, pdus)
+        deliver(5, pdus.map { it.clone() }, ForwardTicket("new", 5, false))
+        deliver(6, pdus)
+        deliver(5, listOf(byteArrayOf(1), byteArrayOf(2, 3)))
+        assertEquals(listOf<String?>(null, null, null), rows)
+    }
+}
+
+internal class MmsDownloadTest {
+    @Test fun completionOnlyResumesForTheOriginalCompletedMms() {
+        val completedStamp = "complete"
+        val token = "initial-attempt"
+        val download = Download(1, "pending", token, "account", 25)
+        assertFalse(download.completed(completedStamp))
+        val completing = download.copy(completion = completedStamp)
+        assertTrue(completing.completed(completedStamp))
+        assertFalse(completing.completed(null))
+        assertFalse(completing.completed("replacement"))
+        assertTrue(completing.matches(token, "pending"))
+    }
+
+    @Test fun carrierLocationOnlyAppendsTransactionWhenConfiguredAndTrailingEquals() {
+        val transaction = "token"
+        val url = "https://mmsc.example/m?id="
+        assertEquals(url + transaction, downloadLocation(url, transaction, true))
+        assertEquals(url, downloadLocation(url, transaction, false))
+        assertEquals(url + "old", downloadLocation(url + "old", transaction, true))
+        assertNull(responseTarget(false, url))
+        assertEquals(url, responseTarget(true, url))
+    }
+
+    @Test fun automaticRetrievalAndDeferralRespondToNotificationButManualRetrievalAcknowledgesResponse() {
+        val tx = "notification".toByteArray()
+        val response = "retrieval".toByteArray()
+        assertEquals("notification", carrierReply(tx, response, false, true)!!.transaction.toString(Charsets.UTF_8))
+        assertEquals(ReplyType.RETRIEVED, carrierReply(tx, response, false, true)?.type)
+        assertEquals(ReplyType.DEFERRED, carrierReply(tx, null, false, false)?.type)
+        assertEquals(ReplyType.ACKNOWLEDGE, carrierReply(tx, response, true, true)?.type)
+        assertEquals("retrieval", carrierReply(tx, response, true, true)!!.transaction.toString(Charsets.UTF_8))
+        assertNull(carrierReply(tx, null, true, false))
+        assertNull(carrierReply(null, response, false, true))
     }
 
     @Test fun roleLossPausesWorkAndRecoveryUsesSavedFileInsteadOfRedownloading() {
@@ -158,28 +215,46 @@ class DeliveryTest {
         assertEquals(DownloadStep.FAIL, downloadStep(true, false, "timeout"))
     }
 
-    @Test fun missingSimNeverDefaultsToFirstOfTwoOrSubstitutesForExplicitSlot() {
-        assertEquals(-1, receivingSubscription(-1, -1, mapOf(0 to 5, 1 to 7)))
-        assertEquals(-1, receivingSubscription(-1, 0, mapOf(1 to 7)))
-        assertEquals(7, receivingSubscription(-1, -1, mapOf(1 to 7)))
-        assertEquals(5, receivingSubscription(5, 1, mapOf(1 to 7)))
-    }
-
     @Test fun malformedCarrierResponseCanBeRefetchedButInlinePduIsNotDiscarded() {
         assertTrue(discardResponse(false, "https://carrier.example/mms/1"))
         assertFalse(discardResponse(true, "https://carrier.example/mms/1"))
         assertFalse(discardResponse(false, ""))
     }
 
+    @Test fun lateCallbackCannotOverwriteRetriedOrReplacedMessage() {
+        val currentToken = "attempt"
+        val request = Download(7, "row", currentToken, "login", 123)
+        assertTrue(request.matches(currentToken, "row"))
+        assertFalse(request.matches("old", "row"))
+        assertFalse(request.matches(currentToken, "other"))
+        assertFalse(request.matches(currentToken, null))
+    }
+
+    @Test fun repeatedCarrierNotificationUsesSubscriptionAndTransactionNotChangingHeaders() {
+        val location = "https://mmsc.example/1"
+        val first = notificationReceipt(7, "tx", location, byteArrayOf(1))
+        assertEquals(first, notificationReceipt(7, "tx", location, byteArrayOf(2)))
+        assertNotEquals(first, notificationReceipt(8, "tx", location, byteArrayOf(1)))
+        assertNotEquals(first, notificationReceipt(7, "tx", "https://mmsc.example/2", byteArrayOf(1)))
+        assertNotEquals(notificationReceipt(7, "", "", byteArrayOf(1)),
+            notificationReceipt(7, "", "", byteArrayOf(2)))
+    }
+
+    @Test fun onlySuccessfulBoundedCarrierFilesAreParsed() {
+        assertFalse(acceptDownload(false, 100))
+        assertFalse(acceptDownload(true, 0))
+        assertFalse(acceptDownload(true, Long.MAX_VALUE))
+        assertTrue(acceptDownload(true, 3_000_000))
+    }
+}
+
+internal class MessageAlertTest {
     @Test fun roleLossVisibleThreadAndDeniedNotificationsSuppressAlert() {
         assertTrue(shouldAlert(7, 8, true, true))
         assertFalse(shouldAlert(7, 7, true, true))
         assertFalse(shouldAlert(7, null, false, true))
         assertFalse(shouldAlert(7, null, true, false))
     }
-
-    private val incoming = LocalMessage(3, true, 4, "123", "", 1000, false, false, 7,
-        false, false, false, emptyList())
 
     @Test fun aBurstOfUnreadMessagesUsesOneNotificationPerThread() {
         val tags = (1L..100L).map { alertTag(incoming.copy(id = it, mms = it % 2 == 0L)) }.toSet()
@@ -218,6 +293,8 @@ class DeliveryTest {
     }
 
     @Test fun manyThreadsEvictLeastRecentlyUpdatedAlertsWithoutTouchingOtherChannels() {
+        val retainedTag = "conversation:81"
+        val messageChannel = "local.messages"
         val book = ThreadAlerts()
         val active = mutableSetOf<String>()
         fun post(thread: Long, order: Long) {
@@ -229,14 +306,14 @@ class DeliveryTest {
         assertEquals((81L..100L).map { "conversation:$it" }.toSet(), active)
         post(81, 101)
         post(101, 102)
-        assertTrue("conversation:81" in active)
+        assertTrue(retainedTag in active)
         assertFalse("conversation:82" in active)
-        assertTrue(messengerAlert("local.messages", "conversation:81", 0))
-        assertTrue(messengerAlert("local.messages", "conversation:81:mms:12:1000:false", 0))
-        assertFalse(messengerAlert("local.messages", "conversation:other", 0))
-        assertFalse(messengerAlert("listener", "conversation:81", 0))
-        assertFalse(messengerAlert("local.messages", null, 1))
-        assertFalse(messengerAlert("local.messages", "conversation:81", 1))
+        assertTrue(messengerAlert(messageChannel, retainedTag, 0))
+        assertTrue(messengerAlert(messageChannel, "conversation:81:mms:12:1000:false", 0))
+        assertFalse(messengerAlert(messageChannel, "conversation:other", 0))
+        assertFalse(messengerAlert("listener", retainedTag, 0))
+        assertFalse(messengerAlert(messageChannel, null, 1))
+        assertFalse(messengerAlert(messageChannel, retainedTag, 1))
     }
 
     @Test fun restoredAlertsKeepTheMostRecentThreadsAndReserveRoomForNewOnes() {
@@ -246,70 +323,24 @@ class DeliveryTest {
         book.publish(threadAlert(incoming.copy(threadId = 26), 1), { canceled += it }) {}
         assertEquals((1..6).map { "conversation:$it" }, canceled)
     }
+}
 
-    @Test fun lateCallbackCannotOverwriteRetriedOrReplacedMessage() {
-        val request = Download(7, "row", "attempt", "login", 123)
-        assertTrue(request.matches("attempt", "row"))
-        assertFalse(request.matches("old", "row"))
-        assertFalse(request.matches("attempt", "other"))
-        assertFalse(request.matches("attempt", null))
-    }
-
-    @Test fun repeatedCarrierNotificationUsesSubscriptionAndTransactionNotChangingHeaders() {
-        val first = notificationReceipt(7, "tx", "https://mmsc.example/1", byteArrayOf(1))
-        assertEquals(first, notificationReceipt(7, "tx", "https://mmsc.example/1", byteArrayOf(2)))
-        assertNotEquals(first, notificationReceipt(8, "tx", "https://mmsc.example/1", byteArrayOf(1)))
-        assertNotEquals(first, notificationReceipt(7, "tx", "https://mmsc.example/2", byteArrayOf(1)))
-        assertNotEquals(notificationReceipt(7, "", "", byteArrayOf(1)),
-            notificationReceipt(7, "", "", byteArrayOf(2)))
-    }
-
-    @Test fun onlySuccessfulBoundedCarrierFilesAreParsed() {
-        assertFalse(acceptDownload(false, 100))
-        assertFalse(acceptDownload(true, 0))
-        assertFalse(acceptDownload(true, Long.MAX_VALUE))
-        assertTrue(acceptDownload(true, 3_000_000))
-    }
-
-    @Test fun observerReplayAfterLoginCannotForwardAnUnauthorizedDelivery() {
-        val receipts = Receipts()
-        val forwarded = mutableListOf<ForwardTicket>()
-        val login = ForwardTicket("new", 5, true)
-        for (mms in listOf(false, true)) {
-            val digest = receipt(mms, 5, listOf(byteArrayOf(1, 2)))
-            for (ticket in listOf(null, login)) {
-                routeDelivery(digest, true, ticket, 10, receipts, { forwarded.add(it) },
-                    { error("observer wrote locally") }) { _, _, _ -> fail() }
-            }
+internal class InboxPolicyTest {
+    @Test fun draftOnlyThreadsDoNotHideOlderHistory() {
+        val read = sequenceOf(1L to true, 2L to true, 3L to false, 4L to true)
+        val page = threadPreviews(read, 1) { id, mms, _ ->
+            check(id < 4)
+            if (id == 3L && !mms) listOf(incoming.copy(threadId = id, read = true)) else emptyList()
         }
-        assertEquals(2, receipts.entries.size)
-        assertTrue(forwarded.isEmpty())
-        routeDelivery("new delivery", true, login, 20, receipts, { forwarded.add(it) },
-            { error("observer wrote locally") }) { _, _, _ -> fail() }
-        assertEquals(listOf(login), forwarded)
+        assertEquals(listOf(3L), page.map { it.threadId })
+        assertFalse(page.single().read)
     }
 
-    @Test fun failedSchedulingKeepsOriginalDownloadAndReplayCannotInsertAnotherRow() {
-        val receipts = Receipts()
-        val rows = mutableListOf<Download>()
-        val scheduled = mutableListOf<Download>()
-        fun deliver(ticket: ForwardTicket?) {
-            routeDelivery("same", false, ticket, 123, receipts, { fail() }, { 7L }) { id, received, session ->
-                val request = Download(id, "row", "attempt", session, received)
-                assertFalse(scheduleDownload(request, { rows.add(it) }, {
-                    assertEquals(request, rows.single())
-                    error("scheduler unavailable")
-                }, { fail() }))
-            }
-        }
-        deliver(null)
-        deliver(ForwardTicket("new", 5, false))
-        assertEquals(1, rows.size)
-        assertNull(rows.single().session)
-        val outstanding = rows.toMutableList()
-        assertTrue(scheduleDownload(outstanding.single(), null, { scheduled.add(it) }, { outstanding.remove(it) }))
-        assertTrue(outstanding.isEmpty())
-        assertEquals(rows, scheduled)
+    @Test fun missingSimNeverDefaultsToFirstOfTwoOrSubstitutesForExplicitSlot() {
+        assertEquals(-1, receivingSubscription(-1, -1, mapOf(0 to 5, 1 to 7)))
+        assertEquals(-1, receivingSubscription(-1, 0, mapOf(1 to 7)))
+        assertEquals(7, receivingSubscription(-1, -1, mapOf(1 to 7)))
+        assertEquals(5, receivingSubscription(5, 1, mapOf(1 to 7)))
     }
 
     @Test fun mixedTransportPreviewsOnlyRequestOnePerThreadAndTransport() {
@@ -331,43 +362,30 @@ class DeliveryTest {
         assertTrue(readSelection(true).contains("(m_type != 130 OR st = 135)"))
     }
 
-    @Test fun multipartReplayOnlyInsertsOnceAndPreservesPartBoundaries() {
-        val seen = Receipts()
-        val rows = mutableListOf<String?>()
-        val pdus = listOf(byteArrayOf(1, 2), byteArrayOf(3))
-        fun deliver(sub: Int, parts: List<ByteArray>, ticket: ForwardTicket? = null) =
-            routeDelivery(receipt(false, sub, parts), false, ticket, 100, seen, { fail() }, { 1L }) { _, _, session ->
-                rows.add(session)
-            }
-        deliver(5, pdus)
-        deliver(5, pdus.map { it.clone() }, ForwardTicket("new", 5, false))
-        deliver(6, pdus)
-        deliver(5, listOf(byteArrayOf(1), byteArrayOf(2, 3)))
-        assertEquals(listOf<String?>(null, null, null), rows)
-    }
-
     @Test fun onlyAcknowledgedOriginalRowShowsBadge() {
+        val stamp = "original"
         assertNotEquals(key(false, 1), key(true, 1))
-        val before = Origin("original")
-        assertFalse(before.badge("original"))
-        assertFalse(before.after(ReceiveResult.CLIENT_ERROR).badge("original"))
-        assertFalse(before.after(ReceiveResult.RETRYABLE_ERROR).badge("original"))
+        val before = Origin(stamp)
+        assertFalse(before.badge(stamp))
+        assertFalse(before.after(ReceiveResult.CLIENT_ERROR).badge(stamp))
+        assertFalse(before.after(ReceiveResult.RETRYABLE_ERROR).badge(stamp))
         val acknowledged = before.after(ReceiveResult.SUCCESS)
-        assertTrue(acknowledged.badge("original"))
+        assertTrue(acknowledged.badge(stamp))
         assertFalse(acknowledged.badge("replacement"))
     }
 
     @Test fun observerCannotFollowRoleChangeOrUseAnotherSubscriptionOrLogin() {
-        val observer = ForwardTicket("login", 7, true)
-        assertTrue(observer.valid("login", 7, false, false, true))
-        assertFalse(observer.valid("login", 7, true, false, true))
-        assertFalse(observer.valid("login", 7, false, true, true))
+        val session = "login"
+        val observer = ForwardTicket(session, 7, true)
+        assertTrue(observer.valid(session, 7, false, false, true))
+        assertFalse(observer.valid(session, 7, true, false, true))
+        assertFalse(observer.valid(session, 7, false, true, true))
         val local = observer.copy(observer = false)
-        assertTrue(local.valid("login", 7, true, true, true))
-        assertFalse(local.valid("login", 7, true, false, true))
+        assertTrue(local.valid(session, 7, true, true, true))
+        assertFalse(local.valid(session, 7, true, false, true))
         assertFalse(local.valid("new", 7, false, true, true))
-        assertFalse(local.valid("login", 8, false, true, true))
-        assertFalse(local.valid("login", 7, true, true, false))
+        assertFalse(local.valid(session, 8, false, true, true))
+        assertFalse(local.valid(session, 7, true, true, false))
         assertFalse(local.valid(null, 7, true, true, true))
     }
 

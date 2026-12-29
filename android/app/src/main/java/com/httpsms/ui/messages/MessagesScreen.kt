@@ -14,7 +14,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.*
@@ -39,7 +38,7 @@ import com.httpsms.SmsAccess
 import kotlinx.coroutines.launch
 import java.util.Date
 
-private val day = lightColorScheme(
+internal val day = lightColorScheme(
     primary = Color(0xFF145E9E), onPrimary = Color.White,
     primaryContainer = Color(0xFFD6EAFF), onPrimaryContainer = Color(0xFF003764),
     secondaryContainer = Color(0xFFE2EFFC), onSecondaryContainer = Color(0xFF154775),
@@ -47,7 +46,7 @@ private val day = lightColorScheme(
     surfaceContainerLow = Color.White, surfaceContainer = Color(0xFFEDF1F5),
     onSurfaceVariant = Color(0xFF59687A)
 )
-private val night = darkColorScheme(
+internal val night = darkColorScheme(
     primary = Color(0xFFA1CFFF), onPrimary = Color(0xFF062F53),
     primaryContainer = Color(0xFF154E80), onPrimaryContainer = Color(0xFFDAECFF),
     secondaryContainer = Color(0xFF243C53), onSecondaryContainer = Color(0xFFD7E9FF),
@@ -56,36 +55,24 @@ private val night = darkColorScheme(
     onSurfaceVariant = Color(0xFFB6C4D3)
 )
 
-@Composable
-internal fun CloudPage(back: () -> Unit, content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
-        Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.safeDrawingPadding().imePadding()) {
-                Row(Modifier.heightIn(min = 64.dp).padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(back) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back_to_inbox))
-                    }
-                    Text(stringResource(R.string.cloud), fontSize = 22.sp)
-                }
-                content()
-            }
-        }
-    }
-}
+internal data class MessengerAccess(
+    val connected: Boolean, val reconnect: Boolean, val offerAlerts: Boolean, val contacts: Boolean
+)
+
+internal class MessengerActions(
+    val onAccess: () -> Unit, val onSettings: () -> Unit, val onAlerts: () -> Unit,
+    val onContacts: () -> Unit, val onCloud: () -> Unit, val onAccessChanged: () -> Unit
+)
 
 @Composable
-internal fun MessagesScreen(
-    model: MessagesViewModel, connected: Boolean, reconnect: Boolean, offerAlerts: Boolean, contacts: Boolean,
-    onAccess: () -> Unit, onSettings: () -> Unit, onAlerts: () -> Unit, onContacts: () -> Unit,
-    onCloud: () -> Unit, onAccessChanged: () -> Unit
-) {
+internal fun MessagesScreen(model: MessagesViewModel, access: MessengerAccess, actions: MessengerActions) {
     MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
         Surface(Modifier.fillMaxSize()) {
-            val state = model.setup ?: return@Surface
+            val state = model.setup
             var dismissed by rememberSaveable { mutableStateOf(false) }
-            if (state != Setup.Ready) {
-                SetupScreen(state, connected, onAccess, onSettings, onCloud)
-            } else {
+            if (state != null && state != Setup.Ready) {
+                SetupScreen(state, access.connected, actions.onAccess, actions.onSettings, actions.onCloud)
+            } else if (state == Setup.Ready) {
                 if (model.pendingDraft != null) {
                     AlertDialog(
                         onDismissRequest = { model.resolveReplacement(false) },
@@ -101,12 +88,12 @@ internal fun MessagesScreen(
                 val editor = model.editor
                 key(editor, model.visit) {
                     if (editor == null) {
-                        Inbox(rememberHistory(model, null, contacts, onAccessChanged), connected, reconnect,
-                            offerAlerts && !dismissed, contacts, onAlerts, { dismissed = true }, onContacts,
-                            onCloud, { model.open(it) })
+                        val history = rememberHistory(model, null, access.contacts, actions.onAccessChanged)
+                        Inbox(history, access.copy(offerAlerts = access.offerAlerts && !dismissed), actions,
+                            dismiss = { dismissed = true }, open = { model.open(it) })
                     } else {
                         BackHandler { model.inbox() }
-                        val history = editor.thread?.let { rememberHistory(model, it, contacts, onAccessChanged) }
+                        val history = editor.thread?.let { rememberHistory(model, it, access.contacts, actions.onAccessChanged) }
                         Conversation(model, editor, history)
                     }
                 }
@@ -148,32 +135,36 @@ private fun SetupScreen(state: Setup, connected: Boolean, onAccess: () -> Unit, 
 }
 
 @Composable
+private fun InboxDrawer(contacts: Boolean, actions: MessengerActions, close: () -> Unit) {
+    ModalDrawerSheet(Modifier.fillMaxWidth(.84f)) {
+        Row(Modifier.padding(24.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Image(painterResource(R.drawable.logo_cropped), stringResource(R.string.img_http_sms_logo),
+                Modifier.size(32.dp))
+            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineSmall)
+        }
+        NavigationDrawerItem({ Text(stringResource(R.string.messages)) }, true, close,
+            Modifier.padding(horizontal = 12.dp), icon = { Icon(Icons.Outlined.ChatBubbleOutline, null) })
+        NavigationDrawerItem({ Text(stringResource(R.string.cloud)) }, false, { close(); actions.onCloud() },
+            Modifier.padding(horizontal = 12.dp), icon = { Icon(Icons.Outlined.Cloud, null) })
+        if (!contacts) {
+            Spacer(Modifier.weight(1f))
+            TextButton({ close(); actions.onContacts() }, Modifier.padding(16.dp)) {
+                Text(stringResource(R.string.show_contacts))
+            }
+        }
+    }
+}
+
+@Composable
 private fun Inbox(
-    history: Window, connected: Boolean, reconnect: Boolean, offerAlerts: Boolean, contacts: Boolean,
-    onAlerts: () -> Unit, dismiss: () -> Unit, onContacts: () -> Unit, onCloud: () -> Unit, open: (Long?) -> Unit
+    history: Window, access: MessengerAccess, actions: MessengerActions, dismiss: () -> Unit, open: (Long?) -> Unit
 ) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val close = { scope.launch { drawer.close() }; Unit }
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
-        ModalDrawerSheet(Modifier.fillMaxWidth(.84f)) {
-            Row(Modifier.padding(24.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Image(painterResource(R.drawable.logo_cropped), stringResource(R.string.img_http_sms_logo),
-                    Modifier.size(32.dp))
-                Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineSmall)
-            }
-            NavigationDrawerItem({ Text(stringResource(R.string.messages)) }, true, close,
-                Modifier.padding(horizontal = 12.dp), icon = { Icon(Icons.Outlined.ChatBubbleOutline, null) })
-            NavigationDrawerItem({ Text(stringResource(R.string.cloud)) }, false, { close(); onCloud() },
-                Modifier.padding(horizontal = 12.dp), icon = { Icon(Icons.Outlined.Cloud, null) })
-            if (!contacts) {
-                Spacer(Modifier.weight(1f))
-                TextButton({ close(); onContacts() }, Modifier.padding(16.dp)) {
-                    Text(stringResource(R.string.show_contacts))
-                }
-            }
-        }
+        InboxDrawer(access.contacts, actions, close)
     }) {
         Box(Modifier.fillMaxSize().safeDrawingPadding()) {
             Column {
@@ -183,18 +174,18 @@ private fun Inbox(
                         Icon(Icons.Default.Menu, stringResource(R.string.open_menu))
                     }
                     Text(stringResource(R.string.messages), Modifier.weight(1f), fontSize = 22.sp)
-                    if (!connected) IconButton(onCloud) {
+                    if (!access.connected) IconButton(actions.onCloud) {
                         Icon(Icons.Outlined.CloudOff, stringResource(R.string.connect_cloud))
                     }
                 }
-                if (reconnect && !connected) {
-                    TextButton(onCloud, Modifier.padding(horizontal = 12.dp)) {
+                if (access.reconnect && !access.connected) {
+                    TextButton(actions.onCloud, Modifier.padding(horizontal = 12.dp)) {
                         Text(stringResource(R.string.cloud_paused))
                     }
                 }
-                if (offerAlerts) {
+                if (access.offerAlerts) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onAlerts, Modifier.weight(1f)) {
+                        TextButton(actions.onAlerts, Modifier.weight(1f)) {
                             Icon(Icons.Outlined.Notifications, null)
                             Spacer(Modifier.width(8.dp))
                             Text(stringResource(R.string.enable_alerts))

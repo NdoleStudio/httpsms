@@ -62,49 +62,27 @@ internal fun Conversation(model: MessagesViewModel, editor: Editor, history: Win
     val sims = rememberSims(model.resumed)
     val sim = sendingSim(sims.slots.values, draft?.selected, latest?.subscriptionId, sims.preferred)
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 6.dp, end = 16.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            IconButton(model::inbox) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back_to_inbox))
-            }
-            if (history == null) {
-                Field(editor.draft.address, R.string.recipient, Modifier.weight(1f), enabled = !editor.busy, phone = true) {
-                    editor.draft = editor.draft.copy(address = it)
-                }
-            } else if (latest != null) {
-                val name = history.page.names[latest.address].orEmpty()
-                Column {
-                    Text(latest.title(name), fontSize = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!latest.group && name != latest.address) {
-                        Text(latest.address, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-        }
+        ConversationHeader(editor, history, latest, model::inbox)
         Box(Modifier.weight(1f)) {
             if (history != null) {
                 if (rows.isEmpty()) HistoryPlaceholder(history, R.string.empty_conversation)
-                else Timeline(model, history, expanded != null || replace != null || model.pendingDraft != null,
-                    !editor.busy, draft != null, { expanded = it }, { row ->
+                else Timeline(model, history, TimelineState(
+                    obscured = expanded != null || replace != null || model.pendingDraft != null,
+                    enabled = !editor.busy, canReply = draft != null
+                ), { expanded = it }) { row ->
                     if (row.canDownloadAgain()) model.retryDownload(context, editor, row)
                     else row.retryDraft()?.let {
                         if (editor.draft.text.isNotEmpty() || editor.draft.picture != null) replace = it else editor.draft = it
                     }
-                })
+                }
             }
         }
         if (draft != null) {
-            val hint = when {
-                editor.error != null -> editor.error
-                draft.address.isNotBlank() && destination(draft.address) == null -> R.string.invalid_recipient
-                sims.slots.isEmpty() -> R.string.no_sim
-                sim == null && draft.selected != null -> R.string.sim_gone
-                sim == null -> R.string.choose_sim
-                else -> null
-            }
+            val selection = SimSelection(sims, sim)
+            val hint = editor.error ?: selection.hint(draft)
             if (hint != null) Text(stringResource(hint), Modifier.padding(horizontal = 20.dp),
                 color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            Composer(editor, draft, sims, sim, { expanded = it }) {
+            Composer(editor, draft, selection, { expanded = it }) {
                 if (sim != null) model.send(context, editor, draft, sim)
             }
         } else if (latest != null) {
@@ -131,6 +109,29 @@ internal fun Conversation(model: MessagesViewModel, editor: Editor, history: Win
     }
 }
 
+@Composable
+private fun ConversationHeader(editor: Editor, history: Window?, latest: LocalMessage?, back: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 6.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        IconButton(back) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back_to_inbox))
+        }
+        if (history == null) {
+            editor.Field(editor.draft.address, R.string.recipient, Modifier.weight(1f), phone = true) {
+                editor.draft = editor.draft.copy(address = it)
+            }
+        } else if (latest != null) {
+            val name = history.page.names[latest.address].orEmpty()
+            Column {
+                Text(latest.title(name), fontSize = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!latest.group && name != latest.address) {
+                    Text(latest.address, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+}
+
 private fun LocalMessage.day() = Instant.ofEpochMilli(date).atZone(ZoneId.systemDefault()).toLocalDate()
 
 internal fun laidOutRows(rows: List<LocalMessage>, visible: Map<Int, Any>): List<LocalMessage> =
@@ -138,9 +139,11 @@ internal fun laidOutRows(rows: List<LocalMessage>, visible: Map<Int, Any>): List
         rows.getOrNull(index)?.takeIf { messageKey(it.mms, it.id) == key }
     }
 
+private data class TimelineState(val obscured: Boolean, val enabled: Boolean, val canReply: Boolean)
+
 @Composable
 private fun Timeline(
-    model: MessagesViewModel, history: Window, obscured: Boolean, enabled: Boolean, reply: Boolean,
+    model: MessagesViewModel, history: Window, state: TimelineState,
     show: (Uri) -> Unit, retry: (LocalMessage) -> Unit
 ) {
     val context = LocalContext.current.applicationContext
@@ -152,8 +155,8 @@ private fun Timeline(
     var previousKey by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(latestKey) {
         val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == list.firstVisibleItemIndex }
-        if (previousKey != null && !list.isScrollInProgress &&
-            (latest.outgoing || anchor?.key == previousKey && list.firstVisibleItemScrollOffset == 0)) {
+        val followLatest = latest.outgoing || (anchor?.key == previousKey && list.firstVisibleItemScrollOffset == 0)
+        if (previousKey != null && !list.isScrollInProgress && followLatest) {
             list.scrollToItem(0)
         }
         previousKey = latestKey
@@ -166,15 +169,16 @@ private fun Timeline(
             }.associate { it.index to it.key }
         }
     }
-    val displayed = if (model.resumed && !obscured) laidOutRows(rows, layout) else emptyList()
+    val displayed = if (model.resumed && !state.obscured) laidOutRows(rows, layout) else emptyList()
     DisposableEffect(latest, displayed) {
         model.viewport(latest, latestKey.takeIf { latest in displayed }, displayed)
         onDispose { model.viewport(null, null) }
     }
     LaunchedEffect(displayed) {
-        if (displayed.none { !it.read && !it.pending }) return@LaunchedEffect
-        withContext(Dispatchers.IO) {
-            runCatching { MessageStore.markRead(context, displayed) }
+        if (displayed.any { !it.read && !it.pending }) {
+            withContext(Dispatchers.IO) {
+                runCatching { MessageStore.markRead(context, displayed) }
+            }
         }
     }
     LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
@@ -187,9 +191,10 @@ private fun Timeline(
                     Text(label, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            val canRetry = row.canDownloadAgain() || (reply && row.retryDraft() != null &&
+            val canRetry = row.canDownloadAgain() || (state.canReply && row.retryDraft() != null &&
                 destination(latest.address) == destination(row.address))
-            Bubble(row, page.names[row.address].orEmpty(), show, canRetry, enabled) { retry(row) }
+            val retryAction: (() -> Unit)? = if (canRetry) ({ retry(row) }) else null
+            Bubble(row, page.names[row.address].orEmpty(), show, state.enabled, retryAction)
         }
         if (rows.size >= history.limit) item { More(history) }
     }
@@ -197,7 +202,7 @@ private fun Timeline(
 
 @Composable
 private fun Bubble(
-    row: LocalMessage, name: String, show: (Uri) -> Unit, canRetry: Boolean, enabled: Boolean, retry: () -> Unit
+    row: LocalMessage, name: String, show: (Uri) -> Unit, enabled: Boolean, retry: (() -> Unit)?
 ) {
     val mine = row.outgoing
     val colors = MaterialTheme.colorScheme
@@ -233,13 +238,24 @@ private fun Bubble(
                 else -> stringResource(R.string.sent_at, time)
             }
             Text(status, color = if (row.failed) colors.error else colors.onSurfaceVariant, fontSize = 12.sp)
-            if (canRetry) TextButton(retry, enabled = enabled) { Text(stringResource(R.string.retry)) }
+            if (retry != null) TextButton(retry, enabled = enabled) { Text(stringResource(R.string.retry)) }
         }
     }
 }
 
+private data class SimSelection(val sims: Sims, val selected: Int?) {
+    fun hint(draft: Draft) = when {
+        draft.address.isNotBlank() && destination(draft.address) == null -> R.string.invalid_recipient
+        sims.slots.isEmpty() -> R.string.no_sim
+        selected == null && draft.selected != null -> R.string.sim_gone
+        selected == null -> R.string.choose_sim
+        else -> null
+    }
+}
+
 @Composable
-private fun Composer(editor: Editor, draft: Draft, sims: Sims, sim: Int?, show: (Uri) -> Unit, send: () -> Unit) {
+private fun Composer(editor: Editor, draft: Draft, selection: SimSelection, show: (Uri) -> Unit, send: () -> Unit) {
+    val (sims, sim) = selection
     // AndroidX falls back to ACTION_OPEN_DOCUMENT when the system photo picker is unavailable.
     val picker = rememberLauncherForActivityResult(PickVisualMedia()) { uri ->
         if (uri != null && uri.scheme == "content") {
@@ -262,8 +278,8 @@ private fun Composer(editor: Editor, draft: Draft, sims: Sims, sim: Int?, show: 
         }, enabled = !editor.busy) { Icon(Icons.Outlined.Image, stringResource(R.string.attach_picture)) }
         Row(Modifier.weight(1f).background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(24.dp))
             .padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Field(draft.text, if (draft.picture == null) R.string.text_message else R.string.caption,
-                Modifier.weight(1f).padding(vertical = 10.dp), !editor.busy) {
+            editor.Field(draft.text, if (draft.picture == null) R.string.text_message else R.string.caption,
+                Modifier.weight(1f).padding(vertical = 10.dp)) {
                 editor.error = null
                 editor.draft = draft.copy(text = it, selected = draft.selected ?: sim)
             }
@@ -294,12 +310,12 @@ private fun Composer(editor: Editor, draft: Draft, sims: Sims, sim: Int?, show: 
 }
 
 @Composable
-private fun Field(
-    value: String, hint: Int, modifier: Modifier, enabled: Boolean, phone: Boolean = false, change: (String) -> Unit
+private fun Editor.Field(
+    value: String, hint: Int, modifier: Modifier, phone: Boolean = false, change: (String) -> Unit
 ) {
     val label = stringResource(hint)
     val colors = MaterialTheme.colorScheme
-    BasicTextField(value, change, modifier.semantics { contentDescription = label }, enabled = enabled,
+    BasicTextField(value, change, modifier.semantics { contentDescription = label }, enabled = !busy,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
         cursorBrush = SolidColor(colors.primary), singleLine = phone, maxLines = if (phone) 1 else 5,
         keyboardOptions = if (phone) KeyboardOptions(keyboardType = KeyboardType.Phone) else KeyboardOptions.Default,

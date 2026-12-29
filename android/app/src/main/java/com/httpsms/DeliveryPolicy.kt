@@ -10,7 +10,7 @@ internal val sendTimeout = TimeUnit.MINUTES.toMillis(30)
 
 internal fun LocalMessage.unconfirmedAt(now: Long) = outgoing && pending && now - date >= sendTimeout
 
-data class LocalMessage(
+internal data class LocalMessage(
     val id: Long,
     val mms: Boolean,
     val threadId: Long,

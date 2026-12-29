@@ -30,6 +30,7 @@ private fun enabled(context: Context, generation: String?, sim: String) =
         context.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED &&
         Settings.getActiveStatus(context, sim) && Settings.isIncomingCallEventsEnabled(context, sim)
 
+/** Schedules missed-call reporting only for the Direct gateway’s active subscriptions. */
 class PhoneStateReceiver : BroadcastReceiver() {
     @Suppress("DEPRECATION")
     override fun onReceive(context: Context, intent: Intent) {
@@ -90,6 +91,7 @@ class PhoneStateReceiver : BroadcastReceiver() {
             }
     }
 
+    /** Rechecks SIM and call-event consent before reporting a missed call. */
     class MissedCallWorker(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
         override fun doWork(): Result {
             val generation = inputData.getString(CloudSession.KEY) ?: return Result.failure()

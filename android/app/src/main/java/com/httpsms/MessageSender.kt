@@ -11,18 +11,22 @@ import com.google.android.mms.pdu_alt.PduHeaders
 import com.google.android.mms.pdu_alt.SendReq
 import java.util.UUID
 
-object MessageSender {
+private data class OutboxMessage(
+    val sub: Int, val address: String, val text: String, val parts: List<MediaPart>, val size: Int
+)
+
+internal object MessageSender {
     /** Call on IO. Returns the thread after handoff, not confirmation from the carrier. */
     fun send(context: Context, address: String, text: String, picture: Uri?, subscriptionId: Int): Long {
         check(allowed(context, true, subscriptionId, null))
         val carrier = SmsManagerService(context, subscriptionId)
         val content = SendContent(text, listOfNotNull(picture?.let { carrier.picture(it, text) }))
-        return dispatch(context, address, content, subscriptionId, null, carrier)
+        return dispatch(context, address, content, null, carrier)
     }
 
     internal fun sendApi(context: Context, ticket: SendTicket, address: String, content: SendContent) {
         check(ticket.allowed(context))
-        dispatch(context, address, content, ticket.sub, ticket, SmsManagerService(context, ticket.sub))
+        dispatch(context, address, content, ticket, SmsManagerService(context, ticket.sub))
     }
 
     private fun allowed(context: Context, local: Boolean, sub: Int, ticket: SendTicket?): Boolean {
@@ -33,8 +37,9 @@ object MessageSender {
     }
 
     private fun dispatch(
-        context: Context, rawAddress: String, content: SendContent, sub: Int, ticket: SendTicket?, carrier: SmsManagerService
+        context: Context, rawAddress: String, content: SendContent, ticket: SendTicket?, carrier: SmsManagerService
     ): Long {
+        val sub = carrier.sub
         val address = requireNotNull(destination(rawAddress))
         val local = ticket == null || SmsAccess.isDefault(context)
         val mms = content.media.isNotEmpty()
@@ -50,8 +55,8 @@ object MessageSender {
         val record = SendRecord(token, mms, ticket, SendProgress.start(segments?.size ?: 1))
         val ledger = MessageLedger.get(context)
         val handoff = if (segments == null) carrier.prepareMms(record) else carrier.prepareSms(record, address, segments)
-        try {
-            return dispatchSend(local, { allowed(context, local, sub, ticket) }, {
+        return runCatching {
+            dispatchSend(local, { allowed(context, local, sub, ticket) }, {
                 if (!ledger.reserveSend(context, record)) false else {
                     SendResultReceiver.scheduleRecovery(context, token)
                     if (pdu != null) {
@@ -62,21 +67,19 @@ object MessageSender {
                     true
                 }
             }, {
-                insert(context, record, sub, address, content.text, parts, pdu?.size ?: 0)
+                insert(context, record, OutboxMessage(sub, address, content.text, parts, pdu?.size ?: 0))
             }) {
                 // Beyond this checkpoint a crash may mean the carrier already accepted the send.
                 if (local) ledger.releaseToCarrier(token)
                 handoff()
             }
-        } catch (e: Exception) {
-            SendResultReceiver.result(context, token, 0, false, false, "SEND_FAILED")
-            throw e
-        }
+        }.onFailure {
+            if (it is Exception) SendResultReceiver.failed(context, token, "SEND_FAILED")
+        }.getOrThrow()
     }
 
-    private fun insert(
-        context: Context, record: SendRecord, sub: Int, address: String, text: String, parts: List<MediaPart>, size: Int
-    ): Long {
+    private fun insert(context: Context, record: SendRecord, message: OutboxMessage): Long {
+        val (sub, address, text, parts, size) = message
         check(context.localAccess())
         val thread = Telephony.Threads.getOrCreateThreadId(context, address)
         val now = System.currentTimeMillis()
@@ -104,22 +107,21 @@ object MessageSender {
             if (record.mms) record.token else outgoingStamp(sub, address, text)))
         val inserted = checkNotNull(resolver.insert(uri, values))
         val id = ContentUris.parseId(inserted)
-        try {
+        runCatching {
             if (record.mms) {
                 check(context.localAccess())
                 MmsStorage.address(context, id, PduHeaders.TO, address)
                 parts.forEachIndexed { index, part ->
-                    MmsStorage.part(context, id, index, part.type, part.data,
-                        name = part.name, contentId = part.name, location = part.name)
+                    MmsStorage.part(context, id, index, StoredPart(part.type, part.data,
+                        name = part.name, contentId = part.name, location = part.name))
                 }
             }
             val stamp = checkNotNull(MessageStore.identity(context, record.mms, id))
             ledger.bindSend(record.token, id, stamp)
             if (record.ticket != null) MessageStore.recordApiOrigin(context, record.mms, id)
-        } catch (e: Exception) {
-            if (context.localAccess()) resolver.delete(inserted, null, null)
-            throw e
-        }
+        }.onFailure {
+            if (it is Exception && context.localAccess()) resolver.delete(inserted, null, null)
+        }.getOrThrow()
         return thread
     }
 
@@ -162,8 +164,8 @@ object MessageSender {
         MmsStorage.address(context, id, PduHeaders.TO, address)
         for (index in 0 until body.partsNum) {
             val part = body.getPart(index)
-            MmsStorage.part(context, id, index, part.contentType.toString(Charsets.UTF_8),
-                part.data, part.charset, part.name?.toString(Charsets.UTF_8))
+            MmsStorage.part(context, id, index, StoredPart(part.contentType.toString(Charsets.UTF_8),
+                part.data, part.charset, part.name?.toString(Charsets.UTF_8)))
         }
     }
 }

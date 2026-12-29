@@ -35,13 +35,12 @@ internal class MessagesViewModel : ViewModel() {
         private set
     var visit by mutableIntStateOf(0)
         private set
-    val visibleThread get() = MessageAlerts.visibleThread?.takeIf {
-        resumed && setup == Setup.Ready && editor?.thread == it && pendingDraft == null
-    }
+    private val active get() = resumed && setup == Setup.Ready
+    private val unobscured get() = active && pendingDraft == null
+    val visibleThread get() = MessageAlerts.visibleThread?.takeIf { unobscured && editor?.thread == it }
 
     fun viewport(latest: LocalMessage?, visibleKey: Any?, displayed: List<LocalMessage> = emptyList()): Long? {
-        if (!resumed || setup != Setup.Ready || pendingDraft != null || latest == null ||
-            editor?.thread != latest.threadId) {
+        if (!unobscured || latest == null || editor?.thread != latest.threadId) {
             MessageAlerts.display(null)
             return null
         }
@@ -119,7 +118,7 @@ internal class MessagesViewModel : ViewModel() {
     }
 
     private fun submit(source: Editor, action: suspend () -> Unit) {
-        if (!resumed || setup != Setup.Ready || source !== editor || source.busy) return
+        if (!active || source !== editor || source.busy) return
         source.busy = true
         source.error = null
         viewModelScope.launch {

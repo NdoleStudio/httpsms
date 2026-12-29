@@ -18,7 +18,7 @@ import com.google.android.mms.pdu_alt.SendReq
 import java.io.ByteArrayOutputStream
 import java.io.File
 
-internal class SmsManagerService(private val context: Context, sub: Int) {
+internal class SmsManagerService(private val context: Context, val sub: Int) {
     @Suppress("DEPRECATION")
     private val manager = if (Build.VERSION.SDK_INT >= 31) {
         context.getSystemService(SmsManager::class.java).createForSubscriptionId(sub)
@@ -46,11 +46,7 @@ internal class SmsManagerService(private val context: Context, sub: Int) {
         }
         try {
             while (true) {
-                for (quality in listOf(90, 75, 60, 45)) {
-                    val out = ByteArrayOutputStream()
-                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out))
-                    if (out.size() <= budget) return MediaPart("image/jpeg", "picture.jpg", out.toByteArray())
-                }
+                bitmap.jpegWithin(budget)?.let { return it }
                 require(maxOf(bitmap.width, bitmap.height) > 32)
                 val previous = bitmap
                 bitmap = Bitmap.createScaledBitmap(previous, maxOf(1, previous.width / 2), maxOf(1, previous.height / 2), true)
@@ -59,6 +55,15 @@ internal class SmsManagerService(private val context: Context, sub: Int) {
         } finally {
             bitmap.recycle()
         }
+    }
+
+    private fun Bitmap.jpegWithin(budget: Int): MediaPart? {
+        for (quality in listOf(90, 75, 60, 45)) {
+            val out = ByteArrayOutputStream()
+            check(compress(Bitmap.CompressFormat.JPEG, quality, out))
+            if (out.size() <= budget) return MediaPart("image/jpeg", "picture.jpg", out.toByteArray())
+        }
+        return null
     }
 
     fun divide(text: String): ArrayList<String> = manager.divideMessage(text)

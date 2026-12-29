@@ -77,7 +77,9 @@ internal class InboundSpool(private val folder: File) {
     }
 }
 
+/** Replays a private spool entry after an interrupted default-app delivery. */
 class InboundWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    /** Stages new broadcasts and reschedules uncommitted spool entries after restart. */
     companion object {
         private fun spool(context: Context) = InboundSpool(File(context.noBackupFilesDir, "inbound"))
 
@@ -109,17 +111,19 @@ class InboundWorker(context: Context, params: WorkerParameters) : Worker(context
             check(context.localAccess())
             val ticket = item.session?.let { ForwardTicket(it, item.sub, false) }
             val pdu = if (item.mms) checkNotNull(MmsParser.decode(item.parts.single())) else null
-            routeDelivery(digest, false, ticket, item.received, MessageLedger.get(context), {}, { received ->
+            val delivery = Delivery(digest, false, ticket, item.received)
+            routeDelivery(delivery, MessageLedger.get(context), {}, { received ->
                 if (pdu != null) MmsStorage.pending(context, item.sub, received, pdu, digest)
                 else {
                     val sms = item.smsParts()
-                    MessageStore.insertSms(context, item.sub, sms.first().displayOriginatingAddress.orEmpty()
-                        .ifBlank { "Unknown" }, sms.joinToString("") { it.messageBody.orEmpty() },
-                        sms.first().timestampMillis, received)
+                    val text = IncomingText(sms.first().displayOriginatingAddress.orEmpty().ifBlank { "Unknown" },
+                        sms.joinToString("") { it.messageBody.orEmpty() }, sms.first().timestampMillis)
+                    MessageStore.insertSms(context, item.sub, text, received)
                 }
             }) { id, received, session ->
                 if (pdu != null) {
-                    IncomingMms.receive(context, digest, id, received, session, item.parts.single(), pdu)
+                    val original = item.copy(received = received, session = session)
+                    IncomingMms.receive(context, digest, id, original, pdu)
                 } else LocalDelivery.delivered(context, false, id, received, session)
             }
             if (item.mms) IncomingMms.reconcile(context)

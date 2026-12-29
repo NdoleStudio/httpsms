@@ -5,7 +5,6 @@ import com.httpsms.LocalMessage
 import com.httpsms.R
 import com.httpsms.destination
 import com.httpsms.outgoingSubscription
-import java.net.URLDecoder
 
 internal enum class Setup {
     Unsupported, Unavailable, Role, Permissions, Ready;
@@ -27,22 +26,6 @@ internal data class Draft(
     val selected: Int? = null
 ) {
     fun canSend(sim: Int?) = sim != null && destination(address) != null && (text.isNotBlank() || picture != null)
-}
-
-private fun decode(value: String) = runCatching {
-    URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
-}.getOrNull()
-
-internal fun recipient(uri: String): String? {
-    if (uri.substringBefore(':') !in listOf("sms", "smsto", "mms", "mmsto")) return null
-    val address = uri.substringAfter(':').substringBefore('?').substringBefore('#')
-    return decode(address)?.let(::destination)
-}
-
-internal fun externalDraft(uri: String, extra: String?): Draft {
-    val body = uri.substringBefore('#').substringAfter('?', "").split('&')
-        .firstOrNull { it.startsWith("body=") }?.substringAfter('=')?.let(::decode)
-    return Draft(recipient(uri).orEmpty(), extra ?: body.orEmpty())
 }
 
 internal fun sendingSim(active: Collection<Int>, selected: Int?, thread: Int?, system: Int) =
@@ -73,7 +56,9 @@ internal fun senderName(address: String, allowed: Boolean, lookup: () -> String?
 }
 
 internal fun LocalMessage.retryDraft(): Draft? {
-    if (!retryable || !failed || pending || !outgoing || cloud || group || destination(address) == null) return null
+    if (!retryable || !failed || pending) return null
+    if (!outgoing || cloud || group) return null
+    if (destination(address) == null) return null
     if (mms && pictures.size != 1) return null
     return Draft(address, text, pictures.singleOrNull(), subscriptionId)
 }

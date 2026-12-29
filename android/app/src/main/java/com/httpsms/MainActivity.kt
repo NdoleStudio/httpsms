@@ -10,13 +10,14 @@ import com.httpsms.ui.main.MainScreen
 import com.httpsms.ui.main.MainViewModel
 import com.httpsms.ui.messages.CloudPage
 
+/** Hosts the Cloud dashboard and redirects disconnected sessions to registration. */
 class MainActivity : CloudActivity() {
     private val viewModel: MainViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (!CloudSession.connected(this)) {
-            CloudSession.open(this)
+            openCloud()
             finish()
             return
         }
@@ -49,7 +50,7 @@ class MainActivity : CloudActivity() {
     }
 
     override fun accessGranted() {
-        CloudSession.resume(this)
+        CloudTasks.resume(this)
         sessionChanged()
     }
 
@@ -61,7 +62,7 @@ class MainActivity : CloudActivity() {
 
     private fun reconnect() {
         if (isFinishing) return
-        if (Settings.reconnectRequired(this)) CloudSession.open(this)
+        if (Settings.reconnectRequired(this)) openCloud()
         finish()
     }
 }

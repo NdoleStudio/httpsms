@@ -20,10 +20,11 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    flavorDimensions += "distribution"
+    val distribution = "distribution"
+    flavorDimensions += distribution
     productFlavors {
-        create("play") { dimension = "distribution" }
-        create("direct") { dimension = "distribution" }
+        create("play") { dimension = distribution }
+        create("direct") { dimension = distribution }
     }
 
     buildTypes {

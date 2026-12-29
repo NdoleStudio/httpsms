@@ -30,7 +30,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
             enabledSub(Constants.SIM1, time) ?: -1, enabledSub(Constants.SIM2, time) ?: -1)
         if (!push.allowed(this)) return
         if (remoteMessage.data.containsKey(Constants.KEY_HEARTBEAT_ID)) {
-            Thread { CloudSession.heartbeat(applicationContext, session) }.start()
+            Thread { CloudTasks.heartbeat(applicationContext, session) }.start()
             return
         }
         val id = remoteMessage.data[Constants.KEY_MESSAGE_ID] ?: return
@@ -46,9 +46,10 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         val session = CloudSession.id(applicationContext) ?: return
-        CloudSession.refresh(applicationContext, session, token)
+        CloudTasks.refresh(applicationContext, session, token)
     }
 
+    /** Fetches a pending API send only while its original session and subscription are valid. */
     class SendSmsWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
         override fun doWork(): Result {
             val context = applicationContext
@@ -65,9 +66,11 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 return if (push.allowed(context)) Result.retry() else Result.success()
             }
             val ticket = push.ticket(id, message.sim, context.enabledSub(message.sim, push.time)) ?: return Result.success()
-            if (!ticket.allowed(context) || message.id != id || message.owner != Settings.getPhoneNumber(context, message.sim) ||
-                !freshRequest(message.requestReceivedAt, maxOf(CloudSession.startedAt(context),
-                    Settings.since(context, message.sim, GatewayFeature.ACTIVE)))) return Result.success()
+            if (!ticket.allowed(context) || message.id != id) return Result.success()
+            if (message.owner != Settings.getPhoneNumber(context, message.sim)) return Result.success()
+            val activeSince = maxOf(CloudSession.startedAt(context),
+                Settings.since(context, message.sim, GatewayFeature.ACTIVE))
+            if (!freshRequest(message.requestReceivedAt, activeSince)) return Result.success()
             try {
                 val api = HttpSmsApiService.create(context, session) { ticket.allowed(context) }
                 val content = apiContent(message.content, message.encrypted, Settings.getEncryptionKey(context),

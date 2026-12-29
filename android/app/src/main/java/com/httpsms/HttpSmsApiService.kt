@@ -13,6 +13,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 import java.net.URL
+import java.time.Instant
 
 
 enum class ReceiveResult {
@@ -21,7 +22,7 @@ enum class ReceiveResult {
     RETRYABLE_ERROR
 }
 
-class HttpSmsApiService private constructor(
+internal class HttpSmsApiService private constructor(
     private val apiKey: String,
     private val baseURL: URI,
     allowed: () -> Boolean,
@@ -90,22 +91,6 @@ class HttpSmsApiService private constructor(
         Timber.e("invalid response with code [${response.code}]")
         response.close()
         return null
-    }
-
-    fun sendDeliveredEvent(messageId: String, timestamp: String): Boolean {
-        return sendEvent(messageId, "DELIVERED", timestamp)
-    }
-
-    fun sendSentEvent(messageId: String, timestamp: String): Boolean {
-        return sendEvent(messageId, "SENT", timestamp)
-    }
-
-    fun sendFailedEvent(messageId: String, timestamp: String, reason: String): Boolean {
-        return sendEvent(messageId, "FAILED", timestamp, reason)
-    }
-
-    fun receive(requestPayload: ReceivedMessageRequest): Boolean {
-        return receiveWithResult(requestPayload) != ReceiveResult.RETRYABLE_ERROR
     }
 
     fun receiveWithResult(requestPayload: ReceivedMessageRequest): ReceiveResult {
@@ -192,28 +177,6 @@ class HttpSmsApiService private constructor(
         return true
     }
 
-    fun InputStream.copyToWithLimit(
-        out: OutputStream,
-        limit: Long,
-        bufferSize: Int = DEFAULT_BUFFER_SIZE
-    ): Long {
-        var bytesCopied: Long = 0
-        val buffer = ByteArray(bufferSize)
-        var bytes = read(buffer)
-
-        while (bytes >= 0) {
-            bytesCopied += bytes
-
-            if (bytesCopied > limit) {
-                throw IOException("Download aborted: File exceeded maximum allowed size of $limit bytes.")
-            }
-
-            out.write(buffer, 0, bytes)
-            bytes = read(buffer)
-        }
-        return bytesCopied
-    }
-
     internal fun downloadAttachment(urlString: String): Pair<String, ByteArray> {
         val request = Request.Builder().url(urlString).build()
         return client.newCall(request).execute().use { response ->
@@ -226,11 +189,10 @@ class HttpSmsApiService private constructor(
         }
     }
 
-    private fun sendEvent(messageId: String, event: String, timestamp: String, reason: String? = null): Boolean {
-        var reasonString = "null"
-        if (reason != null) {
-            reasonString = "\"$reason\""
-        }
+    fun sendEvent(messageId: String, status: SendEvent): Boolean {
+        val event = status.name
+        val timestamp = Instant.ofEpochMilli(status.time).toString()
+        val reasonString = status.reason?.let { "\"$it\"" } ?: "null"
 
         val body = """
             {
@@ -283,12 +245,10 @@ class HttpSmsApiService private constructor(
                 .header(clientVersionHeader, BuildConfig.VERSION_NAME)
                 .build()
             client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    if (response.code in 400..499 && response.code !in setOf(408, 429)) {
-                        return Triple(null, "Registration rejected", null)
-                    }
-                    return Triple(null, null, "Registration unavailable")
+                if (response.code in 400..499 && response.code !in setOf(408, 429)) {
+                    return Triple(null, "Registration rejected", null)
                 }
+                if (!response.isSuccessful) return Triple(null, null, "Registration unavailable")
                 val payload = ResponsePhone.fromJson(response.body.string())?.data
                 return Triple(payload, null, null)
             }
@@ -302,4 +262,26 @@ class HttpSmsApiService private constructor(
     private fun resolveURL(path: String): URL {
         return baseURL.resolve(baseURL.path + path).toURL()
     }
+}
+
+private fun InputStream.copyToWithLimit(
+    out: OutputStream,
+    limit: Long,
+    bufferSize: Int = DEFAULT_BUFFER_SIZE
+): Long {
+    var bytesCopied: Long = 0
+    val buffer = ByteArray(bufferSize)
+    var bytes = read(buffer)
+
+    while (bytes >= 0) {
+        bytesCopied += bytes
+
+        if (bytesCopied > limit) {
+            throw IOException("Download aborted: File exceeded maximum allowed size of $limit bytes.")
+        }
+
+        out.write(buffer, 0, bytes)
+        bytes = read(buffer)
+    }
+    return bytesCopied
 }

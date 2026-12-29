@@ -78,7 +78,7 @@ object Settings {
         return SessionStamp(id, start).takeIf { start > 0 && id.isNotBlank() }
     }
 
-    fun reconnectRequired(context: Context) = prefs(context).getBoolean(RECONNECT, false)
+    internal fun reconnectRequired(context: Context) = prefs(context).getBoolean(RECONNECT, false)
 
     internal fun registered(context: Context): Map<Int, Int> = buildMap {
         for (slot in 0..1) {
@@ -133,14 +133,14 @@ object Settings {
         edit.putBoolean(RECONNECT, reconnect).putString(DISTRIBUTION, BuildConfig.FLAVOR).apply()
     }
 
-    fun getPhoneNumber(context: Context, sim: String) = when (sim) {
+    internal fun getPhoneNumber(context: Context, sim: String) = when (sim) {
         Constants.SIM1 -> getSIM1PhoneNumber(context)
         Constants.SIM2 -> getSIM2PhoneNumber(context)
         else -> ""
     }
 
-    fun getSIM1PhoneNumber(context: Context) = prefs(context).getString(SETTINGS_SIM1_PHONE_NUMBER, null).orEmpty()
-    fun getSIM2PhoneNumber(context: Context) = prefs(context).getString(SETTINGS_SIM2_PHONE_NUMBER, null).orEmpty()
+    internal fun getSIM1PhoneNumber(context: Context) = prefs(context).getString(SETTINGS_SIM1_PHONE_NUMBER, null).orEmpty()
+    internal fun getSIM2PhoneNumber(context: Context) = prefs(context).getString(SETTINGS_SIM2_PHONE_NUMBER, null).orEmpty()
 
     fun getFcmTokenLastUpdateTimestamp(context: Context): Long {
         Timber.d(Settings::getFcmTokenLastUpdateTimestamp.name)
@@ -255,7 +255,7 @@ object Settings {
         return getSIM1PhoneNumber(context) != "" && getSIM2PhoneNumber(context) != ""
     }
 
-    fun getApiKeyOrDefault(context:Context) = prefs(context).getString(SETTINGS_API_KEY, null).orEmpty()
+    internal fun getApiKeyOrDefault(context: Context) = prefs(context).getString(SETTINGS_API_KEY, null).orEmpty()
 
     fun isCharging(context: Context): Boolean {
         val myBatteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
@@ -274,7 +274,7 @@ object Settings {
         return URI(urlString)
     }
 
-    fun getFcmToken(context: Context) = prefs(context).getString(SETTINGS_FCM_TOKEN, null)
+    internal fun getFcmToken(context: Context) = prefs(context).getString(SETTINGS_FCM_TOKEN, null)
 
     fun getHeartbeatTimestamp(context: Context): Long {
         Timber.d(Settings::getHeartbeatTimestamp.name)

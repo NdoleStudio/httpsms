@@ -3,7 +3,7 @@ package com.httpsms.ui.settings
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import com.httpsms.Constants
-import com.httpsms.CloudSession
+import com.httpsms.CloudTasks
 import com.httpsms.GatewayFeature
 import com.httpsms.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,7 +57,7 @@ class SettingsViewModel : ViewModel() {
 
     fun setActiveSIM1(context: Context, enabled: Boolean) {
         Settings.setFeature(context, Constants.SIM1, GatewayFeature.ACTIVE, enabled)
-        CloudSession.resume(context)
+        CloudTasks.resume(context)
         _uiState.value = _uiState.value.copy(isActiveSIM1 = enabled)
     }
 
@@ -73,7 +73,7 @@ class SettingsViewModel : ViewModel() {
 
     fun setActiveSIM2(context: Context, enabled: Boolean) {
         Settings.setFeature(context, Constants.SIM2, GatewayFeature.ACTIVE, enabled)
-        CloudSession.resume(context)
+        CloudTasks.resume(context)
         _uiState.value = _uiState.value.copy(isActiveSIM2 = enabled)
     }
 

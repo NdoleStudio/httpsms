@@ -19,6 +19,7 @@ import com.httpsms.ui.messages.CloudPage
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
+/** Gates Cloud screens on role and permission changes independently of the local inbox. */
 abstract class CloudActivity : AppCompatActivity() {
     protected fun backToMessages() {
         if (isTaskRoot) startActivity(Intent(this, MessagesActivity::class.java))
@@ -67,6 +68,7 @@ abstract class CloudActivity : AppCompatActivity() {
     protected abstract fun sessionChanged()
 }
 
+/** Connects the optional Cloud gateway without changing local message history. */
 class LoginActivity : CloudActivity() {
     private val viewModel: LoginViewModel by viewModels()
     private val barcodeLauncher = registerForActivityResult(ScanContract()) {
@@ -75,7 +77,7 @@ class LoginActivity : CloudActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        CloudSession.resume(this)
+        CloudTasks.resume(this)
         viewModel.initialize(this)
         setContent {
             CloudPage(::backToMessages) {
@@ -103,7 +105,7 @@ class LoginActivity : CloudActivity() {
 
     private fun showDashboard() {
         if (isFinishing || !CloudSession.connected(this)) return
-        CloudSession.open(this)
+        openCloud()
         finish()
     }
 
@@ -112,7 +114,7 @@ class LoginActivity : CloudActivity() {
     override fun accessGranted() {
         if (CloudSession.connected(this)) return showDashboard()
         if (viewModel.detect(this)) {
-            CloudSession.resume(this)
+            CloudTasks.resume(this)
             notice("Check your SIM numbers before connecting.")
             return
         }

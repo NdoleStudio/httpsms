@@ -5,7 +5,7 @@ import android.util.Log
 import timber.log.Timber
 
 /** Never pass raw messages, tags or exceptions (which can include SMS content) to a sink. */
-class LogzTree private constructor(private val context: Context) : Timber.Tree() {
+internal class LogzTree private constructor(private val context: Context) : Timber.Tree() {
     companion object {
         @Synchronized
         fun install(context: Context) {

@@ -11,6 +11,11 @@ import com.google.android.mms.pdu_alt.NotificationInd
 import com.google.android.mms.pdu_alt.PduHeaders
 import com.google.android.mms.pdu_alt.RetrieveConf
 
+internal data class StoredPart(
+    val type: String, val bytes: ByteArray, val charset: Int = 106, val name: String? = null,
+    val contentId: String? = null, val location: String? = null
+)
+
 internal object MmsStorage {
     private fun row(id: Long) = ContentUris.withAppendedId(Mms.CONTENT_URI, id)
     private fun addresses(id: Long) = Uri.parse("content://mms/$id/addr")
@@ -60,10 +65,7 @@ internal object MmsStorage {
             contentValuesOf("address" to address, "type" to type, "charset" to 106)))
     }
 
-    internal fun part(
-        context: Context, id: Long, index: Int, type: String, bytes: ByteArray,
-        charset: Int = 106, name: String? = null, contentId: String? = null, location: String? = null
-    ) {
+    internal fun part(context: Context, id: Long, index: Int, source: StoredPart) = with(source) {
         check(context.localAccess())
         val inline = type == "text/plain" || type == "application/smil"
         val values = contentValuesOf("seq" to index, "ct" to type, "chset" to charset,
@@ -90,9 +92,9 @@ internal object MmsStorage {
         for (i in 0 until (body?.partsNum ?: 0)) {
             val item = body.getPart(i)
             val type = MmsParser.normalizeContentType(item.contentType?.toString(Charsets.UTF_8))
-            part(context, id, i, type.ifBlank { "application/octet-stream" }, item.data ?: byteArrayOf(),
+            part(context, id, i, StoredPart(type.ifBlank { "application/octet-stream" }, item.data ?: byteArrayOf(),
                 item.charset, (item.name ?: item.filename)?.toString(Charsets.UTF_8),
-                item.contentId?.toString(Charsets.UTF_8), item.contentLocation?.toString(Charsets.UTF_8))
+                item.contentId?.toString(Charsets.UTF_8), item.contentLocation?.toString(Charsets.UTF_8)))
         }
         resolver.delete(addresses(id), null, null)
         if (from.isNotBlank()) address(context, id, PduHeaders.FROM, from)

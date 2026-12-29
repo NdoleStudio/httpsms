@@ -1,29 +1,16 @@
 package com.httpsms
 
 import android.app.Activity
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
-import android.os.Build
-import android.telephony.SmsManager
-import androidx.core.content.FileProvider
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
-import androidx.work.workDataOf
-import com.google.android.mms.pdu_alt.AcknowledgeInd
 import com.google.android.mms.pdu_alt.GenericPdu
-import com.google.android.mms.pdu_alt.NotifyRespInd
-import com.google.android.mms.pdu_alt.PduComposer
 import com.google.android.mms.pdu_alt.PduHeaders
 import com.google.android.mms.pdu_alt.RetrieveConf
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 
 internal fun acceptDownload(success: Boolean, size: Long) = success && size in 1..8L * 1024 * 1024
 
@@ -75,11 +62,12 @@ internal fun scheduleDownload(
     }
 }
 
+/** Accepts carrier download callbacks only for the current attempt on a pending inbox row. */
 class IncomingMms : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val id = intent.getLongExtra("id", -1)
         val token = intent.data?.lastPathSegment ?: return
-        if (intent.action == "com.httpsms.MMS_RESPONSE") {
+        if (intent.action == MMS_RESPONSE) {
             replyFile(context, token).delete()
             return
         }
@@ -94,7 +82,10 @@ class IncomingMms : BroadcastReceiver() {
         }.start()
     }
 
+    /** Serializes retrieval, retry, and completion for each pending MMS. */
     companion object {
+        private const val READY_SUFFIX = ".ready"
+
         private fun file(context: Context, token: String, suffix: String = "") =
             File(File(context.filesDir, "mms_download").apply { mkdirs() }, token + suffix)
 
@@ -104,23 +95,23 @@ class IncomingMms : BroadcastReceiver() {
             val request = ledger.download(id) ?: return
             if (request.token != token) return
             val temp = file(context, token)
-            val ready = acceptDownload(success, temp.length()) && temp.renameTo(file(context, token, ".ready"))
+            val ready = acceptDownload(success, temp.length()) && temp.renameTo(file(context, token, READY_SUFFIX))
             val completion = request.copy(action = if (ready) "complete" else "fail")
             dispatch(context, completion)
         }
 
         @Synchronized
         internal fun receive(
-            context: Context, digest: String, id: Long, now: Long, session: String?, data: ByteArray, pdu: GenericPdu
+            context: Context, digest: String, id: Long, item: Inbound, pdu: GenericPdu
         ) {
             val request = Download(id, checkNotNull(MessageStore.identity(context, true, id)),
-                digest, session, now)
+                digest, item.session, item.received)
             val row = checkNotNull(MessageStore.get(context, true, id, request.stamp))
             check(!row.outgoing && row.pending)
             val from = MmsParser.cleanAddress(pdu.from?.string)
             if (from.isNotBlank() && row.address.isBlank()) MmsStorage.address(context, id, PduHeaders.FROM, from)
-            if (pdu is RetrieveConf) file(context, request.token, ".ready").outputStream().use {
-                it.write(data)
+            if (pdu is RetrieveConf) file(context, request.token, READY_SUFFIX).outputStream().use {
+                it.write(item.parts.single())
                 it.fd.sync()
             }
             MessageLedger.get(context).register(digest, request)
@@ -130,7 +121,7 @@ class IncomingMms : BroadcastReceiver() {
         private fun dispatch(context: Context, request: Download, persisted: Boolean = false): Boolean {
             val ledger = MessageLedger.get(context)
             return scheduleDownload(request, if (persisted) null else { item -> ledger.save(item) },
-                { enqueue(context, it, checkNotNull(it.action)) }, ledger::clearAction)
+                { enqueueMms(context, it, checkNotNull(it.action)) }, ledger::clearAction)
         }
 
         @Synchronized
@@ -143,7 +134,7 @@ class IncomingMms : BroadcastReceiver() {
                 val row = MessageStore.get(context, true, request.id, request.stamp)
                 if (row != null && row.pending && !row.outgoing) {
                     fail(context, request.id)
-                    respond(context, request, row.subscriptionId, null)
+                    respondToCarrier(context, request, row.subscriptionId, null)
                 }
                 ledger.clearAction(request)
             }
@@ -157,95 +148,26 @@ class IncomingMms : BroadcastReceiver() {
         internal fun cleanup(context: Context, request: Download) {
             MessageLedger.get(context).finish(request)
             file(context, request.token).delete()
-            file(context, request.token, ".ready").delete()
+            file(context, request.token, READY_SUFFIX).delete()
         }
 
         @Synchronized
-        fun retry(context: Context, id: Long) {
+        internal fun retry(context: Context, id: Long) {
             if (!context.localAccess()) return
             val ledger = MessageLedger.get(context)
             val old = ledger.download(id) ?: return
             val row = MessageStore.get(context, true, id, old.stamp) ?: return
             if (row.outgoing || !row.failed) return
-            val token = if (file(context, old.token, ".ready").exists()) old.token else UUID.randomUUID().toString()
+            val token = if (file(context, old.token, READY_SUFFIX).exists()) old.token else UUID.randomUUID().toString()
             val request = old.copy(token = token, action = "start", manual = true, completion = null)
             ledger.save(request)
             MmsStorage.status(context, id, false)
             if (!dispatch(context, request, persisted = true)) fail(context, id)
         }
 
-        private fun enqueue(context: Context, request: Download, action: String) {
-            val work = OneTimeWorkRequestBuilder<DownloadWorker>()
-                .setInputData(workDataOf("id" to request.id, "token" to request.token, "action" to action))
-            if (action == "timeout" || action == "replyCleanup") work.setInitialDelay(10, TimeUnit.MINUTES)
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                "mms.${request.token}.$action", ExistingWorkPolicy.KEEP, work.build()
-            ).result.get()
-        }
-
-        @Suppress("DEPRECATION")
-        private fun carrier(context: Context, sub: Int): SmsManager {
-            require(sub >= 0 && SmsAccess.subscriptions(context)?.containsValue(sub) == true)
-            return if (Build.VERSION.SDK_INT >= 31) {
-                context.getSystemService(SmsManager::class.java).createForSubscriptionId(sub)
-            } else SmsManager.getSmsManagerForSubscriptionId(sub)
-        }
-
-        private fun location(context: Context, id: Long, sms: SmsManager): String {
-            val location = checkNotNull(MmsStorage.location(context, id))
-            require(Uri.parse(location).scheme in listOf("http", "https"))
-            return downloadLocation(location, MmsStorage.transaction(context, id)?.toString(Charsets.ISO_8859_1).orEmpty(),
-                sms.carrierConfigValues.getBoolean(SmsManager.MMS_CONFIG_APPEND_TRANSACTION_ID))
-        }
-
-        private fun replyFile(context: Context, token: String) = File(context.cacheDir, "mms_attachments/$token")
-
-        private fun respond(context: Context, request: Download, sub: Int, response: RetrieveConf?) {
-            // Inline RetrieveConf has no notification to answer. A response failure must not undo delivery.
-            runCatching {
-                if (!context.localAccess() || MmsStorage.location(context, request.id).isNullOrBlank()) return
-                val reply = carrierReply(MmsStorage.transaction(context, request.id), response?.transactionId,
-                    request.manual, response != null) ?: return
-                val sms = carrier(context, sub)
-                val version = PduHeaders.CURRENT_MMS_VERSION
-                val pdu = when (reply.type) {
-                    ReplyType.RETRIEVED -> NotifyRespInd(version, reply.transaction, PduHeaders.STATUS_RETRIEVED)
-                    ReplyType.DEFERRED -> NotifyRespInd(version, reply.transaction, PduHeaders.STATUS_DEFERRED)
-                    ReplyType.ACKNOWLEDGE -> AcknowledgeInd(version, reply.transaction)
-                }
-                val target = responseTarget(sms.carrierConfigValues.getBoolean(SmsManager.MMS_CONFIG_NOTIFY_WAP_MMSC_ENABLED),
-                    location(context, request.id, sms))
-                val token = "reply_${UUID.randomUUID()}"
-                val temp = replyFile(context, token)
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", temp)
-                val callback = Intent(context, IncomingMms::class.java).setData(uri).setAction("com.httpsms.MMS_RESPONSE")
-                val sent = PendingIntent.getBroadcast(context, 0, callback,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
-                enqueue(context, request.copy(token = token), "replyCleanup")
-                temp.parentFile?.mkdirs()
-                temp.writeBytes(checkNotNull(PduComposer(context, pdu).make()))
-                check(context.localAccess())
-                sms.sendMultimediaMessage(context, uri, target, null, sent)
-            }
-        }
-
-        private fun start(context: Context, request: Download, sub: Int) {
-            val sms = carrier(context, sub)
-            val location = location(context, request.id, sms)
-            val file = file(context, request.token)
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val intent = Intent(context, IncomingMms::class.java).setData(uri).putExtra("id", request.id)
-            val callback = PendingIntent.getBroadcast(context, 0, intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
-            enqueue(context, request, "timeout")
-            if (!file.createNewFile()) return
-            check(context.localAccess())
-            sms.downloadMultimediaMessage(context, location, uri, null, callback)
-        }
-
         @Synchronized
         internal fun run(context: Context, id: Long, token: String, action: String): Boolean {
-            if (action == "replyCleanup") {
+            if (action == REPLY_CLEANUP) {
                 replyFile(context, token).delete()
                 return true
             }
@@ -253,7 +175,7 @@ class IncomingMms : BroadcastReceiver() {
             val request = ledger.download(id) ?: return true
             if (request.token != token) return true
             val temp = file(context, token)
-            val ready = file(context, token, ".ready")
+            val ready = file(context, token, READY_SUFFIX)
             val step = downloadStep(context.localAccess(), ready.exists(), action)
             if (step == DownloadStep.PAUSE) return false
             val current = MessageStore.identity(context, true, id)
@@ -261,7 +183,7 @@ class IncomingMms : BroadcastReceiver() {
                 val row = MessageStore.get(context, true, id, current) ?: return false
                 val pdu = if (acceptDownload(ready.exists(), ready.length()))
                     MmsParser.decode(ready.readBytes()) as? RetrieveConf else null
-                if (pdu != null) respond(context, request, row.subscriptionId, pdu)
+                if (pdu != null) respondToCarrier(context, request, row.subscriptionId, pdu)
                 LocalDelivery.delivered(context, true, id, request.received, request.session)
                 cleanup(context, request)
                 return true
@@ -275,7 +197,7 @@ class IncomingMms : BroadcastReceiver() {
             var valid = false
             try {
                 if (step == DownloadStep.DOWNLOAD) {
-                    start(context, request, row.subscriptionId)
+                    startDownload(context, request, row.subscriptionId, temp)
                     return true
                 }
                 check(acceptDownload(step == DownloadStep.STORE, ready.length()))
@@ -283,13 +205,13 @@ class IncomingMms : BroadcastReceiver() {
                 check(pdu.retrieveStatus == 0 || pdu.retrieveStatus == 128)
                 valid = true
                 MmsStorage.complete(context, row, request, pdu, ready.length())
-                respond(context, request, row.subscriptionId, pdu)
+                respondToCarrier(context, request, row.subscriptionId, pdu)
             } catch (_: Exception) {
                 if (!context.localAccess()) return false
                 temp.delete()
                 if (ready.exists() && discardResponse(valid, MmsStorage.location(context, id))) ready.delete()
                 fail(context, id)
-                respond(context, request, row.subscriptionId, null)
+                respondToCarrier(context, request, row.subscriptionId, null)
                 return true
             }
             LocalDelivery.delivered(context, true, id, request.received, request.session)
@@ -299,6 +221,7 @@ class IncomingMms : BroadcastReceiver() {
     }
 }
 
+/** Drives a persisted MMS attempt without replaying superseded callbacks. */
 class DownloadWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
         return try {

@@ -92,11 +92,7 @@ internal fun rememberHistory(
                     History(rows, names, loading = false)
                 }.getOrElse { History(loading = false, failed = true) }
             }
-            if (!context.localAccess()) {
-                onAccessChanged()
-                return@collect
-            }
-            window.page = result
+            if (context.localAccess()) window.page = result else onAccessChanged()
         }
     }
     return window

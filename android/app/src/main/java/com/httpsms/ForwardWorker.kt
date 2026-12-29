@@ -44,11 +44,13 @@ internal fun ForwardTicket.registeredSim(context: Context, received: Long): Stri
 internal fun ForwardTicket.sim(context: Context, received: Long) =
     registeredSim(context, received)?.takeIf { CloudSession.accepts(context, session) }
 
+/** Forwards a received message only under the original session and SIM authorization. */
 class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    /** Stages forwarding until WorkManager confirms durable scheduling. */
     companion object {
         private fun directory(context: Context) = File(context.noBackupFilesDir, "observed")
 
-        fun discardObservers(context: Context) {
+        internal fun discardObservers(context: Context) {
             directory(context).deleteRecursively()
         }
 
@@ -78,10 +80,7 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
         }
 
         @Synchronized
-        internal fun enqueue(
-            context: Context, ticket: ForwardTicket, now: Long, mms: Boolean, id: Long, stamp: String
-        ) {
-            val request = PendingForward(ticket, now, mms, id, stamp)
+        internal fun enqueue(context: Context, request: PendingForward) {
             val ledger = MessageLedger.get(context)
             check(ledger.stageForward(request) != -1L)
             handoffForward(request, { schedule(context, it) }, ledger::clearForward)
@@ -144,10 +143,9 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
             readObserved(sim, owner)
         } else {
             val row = MessageStore.get(context, mms, rowId, stamp) ?: return Result.success()
-            if (row.outgoing || row.cloud || row.subscriptionId != ticket.sub || row.pending || row.failed) {
-                return Result.success()
-            }
-            if (mms) lookup(sim, owner, row.address, "", "", rowId)
+            if (row.outgoing || row.cloud || row.subscriptionId != ticket.sub) return Result.success()
+            if (row.pending || row.failed) return Result.success()
+            if (mms) lookup(sim, owner, row.address, id = rowId)
             else DownloadedMms(rowId, row.address, row.text, emptyList())
         } ?: return Result.retry()
         if (payload.from.isBlank() || payload.content.isEmpty() && payload.attachments.isEmpty()) return Result.success()
@@ -181,14 +179,17 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
         }
         return when (val push = MmsParser.parsePushData(file.readBytes())) {
             is ParsedMmsPdu.Retrieved -> DownloadedMms(-1, push.from, push.content, push.attachments)
-            is ParsedMmsPdu.Notification -> lookup(sim, owner, push.from, push.transactionId, push.contentLocation, null)
+            is ParsedMmsPdu.Notification -> lookup(sim, owner, push.from, notification = push)
             else -> DownloadedMms(-1, "", "", emptyList())
         }
     }
 
-    private fun lookup(sim: String, owner: String, sender: String, tx: String, location: String, id: Long?): DownloadedMms? {
-        val record = PendingMmsRecord(sim, owner, sender, Instant.ofEpochMilli(now).toString(), tx,
-            location, ticket.sub, -1, now, matchedMmsId = id)
+    private fun lookup(
+        sim: String, owner: String, sender: String, id: Long? = null, notification: ParsedMmsPdu.Notification? = null
+    ): DownloadedMms? {
+        val record = PendingMmsRecord(sim, owner, sender, Instant.ofEpochMilli(now).toString(),
+            notification?.transactionId.orEmpty(), notification?.contentLocation.orEmpty(),
+            ticket.sub, -1, now, matchedMmsId = id)
         val result = MmsInboxReader.findDownloadedMms(context, record, emptySet(), allowSenderFallback = false)
         if (result !is MmsLookupResult.Found || !result.candidate.newDelivery(ticket.sub, now)) return null
         return result.mms

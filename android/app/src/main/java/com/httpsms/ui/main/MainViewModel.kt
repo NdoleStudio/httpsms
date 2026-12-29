@@ -5,6 +5,7 @@ import android.os.PowerManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.httpsms.Constants
+import com.httpsms.CloudTasks
 import com.httpsms.CloudSession
 import com.httpsms.Settings
 import com.httpsms.SmsAccess
@@ -77,7 +78,7 @@ class MainViewModel : ViewModel() {
         
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                if (CloudSession.heartbeat(context, generation)) null
+                if (CloudTasks.heartbeat(context, generation)) null
                 else "Could not send heartbeat. Check your connection and enabled SIMs."
             }
             

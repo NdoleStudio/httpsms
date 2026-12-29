@@ -20,12 +20,15 @@ import androidx.lifecycle.lifecycleScope
 import androidx.preference.PreferenceManager
 import com.httpsms.ui.messages.MessagesScreen
 import com.httpsms.ui.messages.MessagesViewModel
+import com.httpsms.ui.messages.MessengerAccess
+import com.httpsms.ui.messages.MessengerActions
 import com.httpsms.ui.messages.Setup
 import com.httpsms.ui.messages.externalDraft
 import com.httpsms.ui.messages.setup
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 
+/** Opens local history or a draft. External compose intents never authorize a send. */
 class MessagesActivity : ComponentActivity() {
     private val model: MessagesViewModel by viewModels()
     private var connected by mutableStateOf(false)
@@ -58,17 +61,19 @@ class MessagesActivity : ComponentActivity() {
         }
         setContent {
             MessagesScreen(
-                model, connected, reconnect, offerAlerts, contacts,
-                onAccess = ::requestAccess,
-                onSettings = {
-                    startActivity(Intent(ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
-                },
-                onAlerts = {
-                    if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-                },
-                onContacts = { contactRequest.launch(Manifest.permission.READ_CONTACTS) },
-                onCloud = { CloudSession.open(this) },
-                onAccessChanged = ::refreshAccess
+                model, MessengerAccess(connected, reconnect, offerAlerts, contacts),
+                MessengerActions(
+                    onAccess = ::requestAccess,
+                    onSettings = {
+                        startActivity(Intent(ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+                    },
+                    onAlerts = {
+                        if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    },
+                    onContacts = { contactRequest.launch(Manifest.permission.READ_CONTACTS) },
+                    onCloud = { openCloud() },
+                    onAccessChanged = ::refreshAccess
+                )
             )
         }
     }
@@ -98,7 +103,7 @@ class MessagesActivity : ComponentActivity() {
         refreshAccess()
         model.resumed = true
         PreferenceManager.getDefaultSharedPreferences(this).registerOnSharedPreferenceChangeListener(changes)
-        CloudSession.resume(this)
+        CloudTasks.resume(this)
         refreshCloud()
         contacts = checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
         offerAlerts = Build.VERSION.SDK_INT >= 33 &&
@@ -114,7 +119,7 @@ class MessagesActivity : ComponentActivity() {
 
     private fun refreshCloud() {
         connected = CloudSession.connected(this)
-        reconnect = Settings.reconnectRequired(this) || CloudSession.legacyDirect(this)
+        reconnect = Settings.reconnectRequired(this) || CloudRegistration.legacyDirect(this)
     }
 
     private fun refreshAccess() {

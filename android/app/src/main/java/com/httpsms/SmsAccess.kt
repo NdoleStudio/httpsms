@@ -38,7 +38,7 @@ internal object AccessPolicy {
     fun validKey(key: String) = key.isNotEmpty() && key.all { it in '!'..'~' }
 }
 
-object SmsAccess {
+internal object SmsAccess {
     val play = BuildConfig.FLAVOR == "play"
     internal val roleChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 

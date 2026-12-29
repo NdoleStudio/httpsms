@@ -69,7 +69,7 @@ internal class ThreadAlerts {
     }
 }
 
-object MessageAlerts {
+internal object MessageAlerts {
     private var book: ThreadAlerts? = null
 
     private fun owned(manager: NotificationManager) = manager.activeNotifications.filter {
