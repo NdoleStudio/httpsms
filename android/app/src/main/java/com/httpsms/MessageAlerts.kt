@@ -17,22 +17,27 @@ import kotlinx.coroutines.launch
 internal fun shouldAlert(thread: Long, visible: Long?, local: Boolean, allowed: Boolean) =
     local && allowed && visible != thread
 
+private const val TAG = "conversation:"
+
+internal fun alertTag(row: LocalMessage) =
+    "$TAG${row.threadId}:${key(row.mms, row.id)}:${row.date}:${row.failed}"
+
 object MessageAlerts {
     private const val CHANNEL = "local.messages"
-    private const val TAG = "conversation:"
     private data class VisibleRow(
         val thread: Long, val key: String, val date: Long, val pending: Boolean, val failed: Boolean
     )
 
     private fun LocalMessage.identity() = VisibleRow(threadId, key(mms, id), date, pending, failed)
-    @Volatile private var visible: VisibleRow? = null
-    val visibleThread get() = visible?.thread
+    private data class Viewport(val thread: Long?, val rows: Set<VisibleRow>)
+    @Volatile private var visible = Viewport(null, emptySet())
+    val visibleThread get() = visible.thread
 
-    internal fun display(message: LocalMessage?) {
-        visible = message?.identity()
+    internal fun display(message: LocalMessage?, rows: List<LocalMessage> = listOfNotNull(message)) {
+        visible = Viewport(message?.threadId, rows.mapTo(mutableSetOf()) { it.identity() })
     }
 
-    internal fun showing(message: LocalMessage) = visible == message.identity()
+    internal fun showing(message: LocalMessage) = message.identity() in visible.rows
 
     internal fun show(context: Context, message: LocalMessage) {
         if (message.read || !context.localAccess() || showing(message)) return
@@ -53,6 +58,7 @@ object MessageAlerts {
         }
     }
 
+    @Synchronized
     private fun post(context: Context, message: LocalMessage) {
         val thread = message.threadId
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -67,6 +73,7 @@ object MessageAlerts {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setGroup("$TAG$thread")
             .setContentTitle(message.address.ifBlank { "New message" })
             .setContentText(message.text.ifBlank { "Picture message" })
             .setContentIntent(open)
@@ -75,12 +82,16 @@ object MessageAlerts {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
         if (shouldAlert(thread, thread.takeIf { showing(message) }, context.localAccess(), manager.areNotificationsEnabled())) {
-            manager.notify("$TAG$thread", 0, notification)
+            val fresh = MessageStore.get(context, message.mms, message.id) ?: return
+            if (!fresh.read && fresh.identity() == message.identity() && !showing(fresh)) {
+                manager.notify(alertTag(fresh), 0, notification)
+            }
         }
     }
 
-    fun clear(context: Context, threadId: Long) {
-        context.getSystemService(NotificationManager::class.java).cancel("$TAG$threadId", 0)
+    @Synchronized
+    fun clear(context: Context, row: LocalMessage) {
+        context.getSystemService(NotificationManager::class.java).cancel(alertTag(row), 0)
     }
 
     fun clearAll(context: Context) {

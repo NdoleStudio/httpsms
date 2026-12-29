@@ -39,11 +39,15 @@ internal class MessagesViewModel : ViewModel() {
         resumed && setup == Setup.Ready && editor?.thread == it && pendingDraft == null
     }
 
-    fun viewport(latest: LocalMessage?, visibleKey: Any?): Long? {
-        MessageAlerts.display(latest?.takeIf {
-            resumed && setup == Setup.Ready && editor?.thread == it.threadId && pendingDraft == null &&
-                visibleKey == key(it.mms, it.id)
-        })
+    fun viewport(latest: LocalMessage?, visibleKey: Any?, displayed: List<LocalMessage> = emptyList()): Long? {
+        if (!resumed || setup != Setup.Ready || pendingDraft != null || latest == null ||
+            editor?.thread != latest.threadId) {
+            MessageAlerts.display(null)
+            return null
+        }
+        val tail = latest.takeIf { visibleKey == key(it.mms, it.id) }
+        val otherRows = displayed.filter { it.threadId == latest.threadId && it !== latest }
+        MessageAlerts.display(tail, otherRows + listOfNotNull(tail))
         return visibleThread
     }
 

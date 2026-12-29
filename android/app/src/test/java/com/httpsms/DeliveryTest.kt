@@ -89,6 +89,19 @@ class DeliveryTest {
         assertFalse(shouldAlert(7, null, true, false))
     }
 
+    @Test fun acknowledgingAnOlderRowCannotCancelAnotherArrivalInTheSameThread() {
+        val old = LocalMessage(3, true, 4, "123", "", 1000, false, false, 7,
+            false, false, false, emptyList())
+        val arrival = old.copy(id = 4, date = 0)
+        val posted = mutableSetOf(alertTag(arrival))
+        posted.remove(alertTag(old.copy(read = true)))
+        assertEquals(setOf(alertTag(arrival)), posted)
+        assertNotEquals(alertTag(arrival), alertTag(arrival.copy(mms = false)))
+        assertNotEquals(alertTag(arrival), alertTag(arrival.copy(date = 2000)))
+        assertNotEquals(alertTag(arrival), alertTag(arrival.copy(threadId = 5)))
+        assertTrue(posted.remove(alertTag(arrival.copy(read = true, cloud = true))))
+    }
+
     @Test fun lateCallbackCannotOverwriteRetriedOrReplacedMessage() {
         val request = Download(7, "row", "attempt", "login", 123)
         assertTrue(request.matches("attempt", "row"))

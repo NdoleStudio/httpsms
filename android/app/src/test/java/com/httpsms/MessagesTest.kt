@@ -172,12 +172,27 @@ class MessagesTest {
         assertFalse(MessageAlerts.showing(mms))
     }
 
-    @Test fun readBoundaryExcludesRowsInsertedAfterLayoutEvenInTheSameMmsSecond() {
-        val sms = message.copy(id = 8, date = 1456)
-        val picture = message.copy(mms = true, id = 3, date = 1000)
-        assertArrayEquals(arrayOf("4", "1456", "1456", "8"), readBoundary(listOf(picture, sms), false))
-        assertArrayEquals(arrayOf("4", "1", "1", "3"), readBoundary(listOf(picture, sms), true))
-        assertArrayEquals(arrayOf("4", "1", "1", "-1"), readBoundary(listOf(sms), true))
+    @Test fun backdatedPictureMustHaveItsOwnLayoutBeforeAcknowledgement() {
+        val sms = message.copy(id = 8, date = 1456, outgoing = false, read = false)
+        val picture = sms.copy(mms = true, id = 3, date = 1000)
+        val late = picture.copy(id = 8, date = 0)
+        val rows = listOf(sms, picture, late)
+        val model = MessagesViewModel()
+        model.access(Setup.Ready)
+        model.resumed = true
+        model.open(4)
+        model.viewport(sms, "sms:8", laidOutRows(rows, mapOf(0 to "sms:8", 1 to "mms:3")))
+        assertTrue(MessageAlerts.showing(picture))
+        assertFalse(MessageAlerts.showing(late))
+        model.viewport(sms, null, laidOutRows(rows, mapOf(2 to "mms:8")))
+        assertTrue(MessageAlerts.showing(late))
+        assertFalse(MessageAlerts.showing(sms))
+        assertNull(MessageAlerts.visibleThread)
+        model.inbox()
+        assertEquals(emptyList<LocalMessage>(), laidOutRows(rows, mapOf(2 to "sms:8")))
+        assertArrayEquals(arrayOf("4", "8", "1456"), readArguments(sms))
+        assertArrayEquals(arrayOf("4", "3", "1"), readArguments(picture))
+        assertArrayEquals(arrayOf("4", "8", "0"), readArguments(late))
     }
 
     @Test fun staleSendCompletionCannotReplaceNewDraftOrReopenAfterRoleLoss() {

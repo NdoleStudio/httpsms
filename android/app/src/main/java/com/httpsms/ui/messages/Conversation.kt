@@ -133,6 +133,11 @@ internal fun Conversation(model: MessagesViewModel, editor: Editor, history: Win
 
 private fun LocalMessage.day() = Instant.ofEpochMilli(date).atZone(ZoneId.systemDefault()).toLocalDate()
 
+internal fun laidOutRows(rows: List<LocalMessage>, visible: Map<Int, Any>): List<LocalMessage> =
+    visible.mapNotNull { (index, key) ->
+        rows.getOrNull(index)?.takeIf { messageKey(it.mms, it.id) == key }
+    }
+
 @Composable
 private fun Timeline(
     model: MessagesViewModel, history: Window, obscured: Boolean, enabled: Boolean, reply: Boolean,
@@ -153,22 +158,23 @@ private fun Timeline(
         }
         previousKey = latestKey
     }
-    val bottomKey by remember(list) {
+    val layout by remember(list) {
         derivedStateOf {
-            if (list.canScrollBackward || list.isScrollInProgress) null
-            else list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 && it.size > 0 }?.key
+            if (list.isScrollInProgress) emptyMap()
+            else list.layoutInfo.visibleItemsInfo.filter {
+                it.size > 0 && (it.index != 0 || !list.canScrollBackward)
+            }.associate { it.index to it.key }
         }
     }
-    val visibleKey = bottomKey.takeIf { model.resumed && !obscured }
-    DisposableEffect(latest, visibleKey) {
-        model.viewport(latest, visibleKey)
+    val displayed = if (model.resumed && !obscured) laidOutRows(rows, layout) else emptyList()
+    DisposableEffect(latest, displayed) {
+        model.viewport(latest, latestKey.takeIf { latest in displayed }, displayed)
         onDispose { model.viewport(null, null) }
     }
-    val unread = rows.any { !it.read && !it.pending }
-    LaunchedEffect(latestKey, latest.pending, latest.failed, visibleKey, unread) {
-        if (visibleKey != latestKey) return@LaunchedEffect
+    LaunchedEffect(displayed) {
+        if (displayed.none { !it.read && !it.pending }) return@LaunchedEffect
         withContext(Dispatchers.IO) {
-            runCatching { MessageStore.markRead(context, page.rows) }
+            runCatching { MessageStore.markRead(context, displayed) }
         }
     }
     LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,

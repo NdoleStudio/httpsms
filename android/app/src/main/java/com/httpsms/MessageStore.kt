@@ -18,19 +18,14 @@ internal fun Context.localAccess() = SmsAccess.isDefault(this) &&
     checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
 
 internal fun readSelection(mms: Boolean): String {
-    val unread = "thread_id = ? AND (read = 0 OR seen = 0) AND (date < ? OR (date = ? AND _id <= ?))"
+    val unread = "thread_id = ? AND _id = ? AND date = ? AND (read = 0 OR seen = 0)"
     return if (!mms) unread else
         "$unread AND (m_type != ${PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND} OR st = ${MessageStore.DOWNLOAD_FAILED})"
 }
 
-// A provider insert can race a previously rendered page. MMS dates have only second precision.
-internal fun readBoundary(rows: List<LocalMessage>, mms: Boolean): Array<String> {
-    val latest = rows.last()
-    val unit = if (mms) 1000L else 1L
-    val date = latest.date / unit
-    val lastId = rows.lastOrNull { it.mms == mms && it.date / unit == date }?.id ?: -1L
-    return arrayOf(latest.threadId.toString(), date.toString(), date.toString(), lastId.toString())
-}
+internal fun readArguments(row: LocalMessage) = arrayOf(
+    row.threadId.toString(), row.id.toString(), (if (row.mms) row.date / 1000 else row.date).toString()
+)
 
 internal fun threadPreviews(
     read: Map<Long, Boolean>,
@@ -181,14 +176,15 @@ object MessageStore {
     }
 
     fun markRead(context: Context, rows: List<LocalMessage>) {
-        val latest = rows.lastOrNull() ?: return
-        for (uri in listOf(Sms.CONTENT_URI, Mms.CONTENT_URI)) {
-            if (!context.localAccess() || !MessageAlerts.showing(latest)) return
-            val mms = uri == Mms.CONTENT_URI
-            context.contentResolver.update(uri, contentValuesOf("read" to 1, "seen" to 1),
-                readSelection(mms), readBoundary(rows, mms))
+        // A late arrival may be backdated, so even a timestamp cutoff can acknowledge unseen rows.
+        for (row in rows) {
+            if (row.read || row.pending || !MessageAlerts.showing(row)) continue
+            if (!context.localAccess()) return
+            val uri = if (row.mms) Mms.CONTENT_URI else Sms.CONTENT_URI
+            val changed = context.contentResolver.update(uri, contentValuesOf("read" to 1, "seen" to 1),
+                readSelection(row.mms), readArguments(row))
+            if (changed > 0) MessageAlerts.clear(context, row)
         }
-        if (MessageAlerts.showing(latest)) MessageAlerts.clear(context, latest.threadId)
     }
 
     internal fun insertSms(context: Context, sub: Int, sender: String, body: String, sent: Long, now: Long): Long {
