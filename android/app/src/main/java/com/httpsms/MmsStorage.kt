@@ -16,16 +16,23 @@ internal object MmsStorage {
     private fun addresses(id: Long) = Uri.parse("content://mms/$id/addr")
     private fun parts(id: Long) = Uri.parse("content://mms/$id/part")
 
-    fun pending(context: Context, sub: Int, now: Long, pdu: GenericPdu): Long {
+    fun pending(context: Context, sub: Int, now: Long, pdu: GenericPdu, digest: String): Long {
         check(context.localAccess())
         val from = MmsParser.cleanAddress(pdu.from?.string)
         val location = (pdu as? NotificationInd)?.contentLocation?.toString(Charsets.UTF_8).orEmpty()
-        val transaction = if (pdu is NotificationInd) pdu.transactionId else (pdu as RetrieveConf).transactionId
+        val transaction = (if (pdu is NotificationInd) pdu.transactionId else (pdu as RetrieveConf).transactionId)
+            ?.toString(Charsets.ISO_8859_1).orEmpty().ifBlank { if (location.isEmpty()) digest else "" }
         val thread = Telephony.Threads.getOrCreateThreadId(context, from.ifBlank { "Unknown" })
+        checkNotNull(context.contentResolver.query(Mms.Inbox.CONTENT_URI, arrayOf("_id"),
+            "creator = ? AND sub_id = ? AND date = ? AND thread_id = ? AND m_type = ? AND tr_id = ? AND ct_l = ?",
+            arrayOf(context.packageName, sub.toString(), (now / 1000).toString(), thread.toString(),
+                PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND.toString(), transaction, location), null)).use {
+            if (it.moveToFirst()) return it.getLong(0)
+        }
         val values = contentValuesOf(
             "thread_id" to thread, "sub_id" to sub, "date" to now / 1000,
             "msg_box" to Mms.MESSAGE_BOX_INBOX, "m_type" to PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND,
-            "read" to 0, "seen" to 0, "tr_id" to transaction?.toString(Charsets.UTF_8).orEmpty(), "ct_l" to location,
+            "read" to 0, "seen" to 0, "tr_id" to transaction, "ct_l" to location,
             "st" to MessageStore.DOWNLOAD_PENDING
         )
         return ContentUris.parseId(checkNotNull(context.contentResolver.insert(Mms.Inbox.CONTENT_URI, values)))
@@ -34,6 +41,11 @@ internal object MmsStorage {
     fun location(context: Context, id: Long): String? =
         context.contentResolver.query(row(id), arrayOf("ct_l"), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
+        }
+
+    fun transaction(context: Context, id: Long): ByteArray? =
+        context.contentResolver.query(row(id), arrayOf("tr_id"), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0)?.toByteArray(Charsets.ISO_8859_1) else null
         }
 
     fun status(context: Context, id: Long, failed: Boolean) {

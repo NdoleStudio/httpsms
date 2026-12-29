@@ -7,6 +7,28 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 class SendingTest {
+    @Test fun missingMappingPausesReportsWithoutConsumingTheirAcknowledgement() {
+        val ticket = SendTicket("current", "id", "SIM2", 9, 200)
+        val record = SendRecord("token", false, ticket, SendProgress.start(1).record(0, false, true, 210))
+        assertEquals(ReportAccess.PAUSED, ticket.access("current", null, 9, true, 100))
+        assertEquals(ReportAccess.REVOKED, ticket.access("other", null, 9, true, 100))
+        assertEquals(ReportAccess.REVOKED, ticket.access("current", "current", 9, true, 300))
+        assertEquals(ReportAccess.REVOKED, ticket.access("current", "current", 8, true, 100))
+        assertEquals(ReportAccess.REVOKED, ticket.access("current", "current", 9, false, 100))
+        assertEquals(ReportAccess.READY, ticket.access("current", "current", 9, true, 100))
+        assertEquals("SENT", record.nextEvent()?.name)
+    }
+
+    @Test fun missingCallbackTimesOutWithoutProducingFailureOrLosingLateSuccess() {
+        val row = LocalMessage(1, false, 2, "", "", 1000, true, true, 9, false, false, true, emptyList())
+        assertFalse(row.unconfirmedAt(1_800_999))
+        assertTrue(row.unconfirmedAt(1_801_000))
+        assertFalse(row.copy(outgoing = false).unconfirmedAt(1_801_000))
+        assertFalse(row.copy(pending = false).unconfirmedAt(1_801_000))
+        val progress = SendProgress.start(2).record(0, false, true, 9000)
+        assertTrue(progress.events().isEmpty())
+        assertEquals(listOf(SendEvent("SENT", 1_900_000)), progress.record(1, false, true, 1_900_000).events())
+    }
     @Test fun carrierMmsResponseMustMatchAttemptAndConfirmSuccess() {
         fun confirmation(status: Int) = byteArrayOf(0x8c.toByte(), 0x81.toByte(), 0x98.toByte()) +
             "attempt".toByteArray() + byteArrayOf(0, 0x8d.toByte(), 0x92.toByte(), 0x92.toByte(), status.toByte())
@@ -78,7 +100,7 @@ class SendingTest {
         assertNull(push.ticket("id", "SIM2", 7))
         assertNull(push.ticket("id", "SIM1", 7))
         assertNull(push.ticket("id", "DEFAULT", 9))
-        assertEquals(SendTicket("login", "id", "SIM1", 9), push.ticket("id", "SIM1", 9))
+        assertEquals(SendTicket("login", "id", "SIM1", 9, 1001), push.ticket("id", "SIM1", 9))
     }
 
     @Test fun localMmsCompletesWithoutCloudOrDeliveryReportAndStaleRowIsNotUpdated() {

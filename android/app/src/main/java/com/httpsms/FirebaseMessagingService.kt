@@ -13,19 +13,21 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import java.util.UUID
 
-private fun Context.enabledSub(sim: String) =
-    if (Settings.getActiveStatus(this, sim)) CloudSession.subscription(this, sim) else null
+private fun Context.enabledSub(sim: String, time: Long) =
+    if (sim in listOf(Constants.SIM1, Constants.SIM2) && Settings.getActiveStatus(this, sim) &&
+        time >= Settings.since(this, sim, GatewayFeature.ACTIVE)) CloudSession.subscription(this, sim) else null
 
 private fun SendPush.allowed(context: Context) = eligible(
     CloudSession.id(context), CloudSession.startedAt(context),
-    context.enabledSub(Constants.SIM1), context.enabledSub(Constants.SIM2)
+    context.enabledSub(Constants.SIM1, time), context.enabledSub(Constants.SIM2, time)
 )
 
 class MyFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         val session = CloudSession.id(this) ?: return
-        val push = SendPush(session, remoteMessage.sentTime,
-            enabledSub(Constants.SIM1) ?: -1, enabledSub(Constants.SIM2) ?: -1)
+        val time = minOf(remoteMessage.sentTime, System.currentTimeMillis())
+        val push = SendPush(session, time,
+            enabledSub(Constants.SIM1, time) ?: -1, enabledSub(Constants.SIM2, time) ?: -1)
         if (!push.allowed(this)) return
         if (remoteMessage.data.containsKey(Constants.KEY_HEARTBEAT_ID)) {
             Thread { CloudSession.heartbeat(applicationContext, session) }.start()
@@ -62,9 +64,10 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 // No carrier handoff has happened yet. Only this lookup may be retried.
                 return if (push.allowed(context)) Result.retry() else Result.success()
             }
-            val ticket = push.ticket(id, message.sim, context.enabledSub(message.sim)) ?: return Result.success()
+            val ticket = push.ticket(id, message.sim, context.enabledSub(message.sim, push.time)) ?: return Result.success()
             if (!ticket.allowed(context) || message.id != id || message.owner != Settings.getPhoneNumber(context, message.sim) ||
-                !freshRequest(message.requestReceivedAt, CloudSession.startedAt(context))) return Result.success()
+                !freshRequest(message.requestReceivedAt, maxOf(CloudSession.startedAt(context),
+                    Settings.since(context, message.sim, GatewayFeature.ACTIVE)))) return Result.success()
             try {
                 val api = HttpSmsApiService.create(context, session) { ticket.allowed(context) }
                 val content = apiContent(message.content, message.encrypted, Settings.getEncryptionKey(context),

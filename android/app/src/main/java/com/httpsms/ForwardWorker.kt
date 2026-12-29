@@ -2,6 +2,7 @@ package com.httpsms
 
 import android.content.Context
 import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -15,19 +16,22 @@ import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 
-internal fun ForwardTicket.sim(context: Context): String? {
-    if (!CloudSession.accepts(context, session)) return null
+internal fun ForwardTicket.registeredSim(context: Context, received: Long): String? {
     val sim = when (Settings.registered(context).entries.singleOrNull { it.value == sub }?.key) {
         0 -> Constants.SIM1
         1 -> Constants.SIM2
         else -> return null
     }
-    val enabled = Settings.getActiveStatus(context, sim) && Settings.isIncomingMessageEnabled(context, sim)
+    val enabled = Settings.getActiveStatus(context, sim) && Settings.isIncomingMessageEnabled(context, sim) &&
+        received >= Settings.since(context, sim, GatewayFeature.INCOMING)
     return sim.takeIf {
-        valid(CloudSession.id(context), CloudSession.subscription(context, sim), SmsAccess.play,
+        valid(Settings.session(context)?.id, sub, SmsAccess.play,
             SmsAccess.isDefault(context), enabled)
     }
 }
+
+internal fun ForwardTicket.sim(context: Context, received: Long) =
+    registeredSim(context, received)?.takeIf { CloudSession.accepts(context, session) }
 
 class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     companion object {
@@ -42,14 +46,14 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
         internal fun observe(
             context: Context, ticket: ForwardTicket, now: Long, pdu: ByteArray?, sender: String, body: String
         ) {
-            if (ticket.sim(context) == null) return
+            if (ticket.sim(context, now) == null) return
             val name = UUID.randomUUID().toString()
             val file = File(directory(context).apply { mkdirs() }, name)
             if (pdu != null) file.writeBytes(pdu) else DataOutputStream(file.outputStream()).use {
                 it.writeUTF(sender)
                 it.write(body.toByteArray())
             }
-            if (ticket.sim(context) == null) file.delete()
+            if (ticket.sim(context, now) == null) file.delete()
             else enqueue(context, ticket, now, pdu != null, -1, name)
         }
 
@@ -62,7 +66,7 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
                     CloudSession.KEY to ticket.session, "sub" to ticket.sub, "observer" to ticket.observer,
                     "received" to now, "mms" to mms, "id" to id, "stamp" to stamp
                 )).addTag(CloudSession.TAG).build()
-            WorkManager.getInstance(context).enqueue(work).result.get()
+            WorkManager.getInstance(context).enqueueUniqueWork("forward.$stamp", ExistingWorkPolicy.KEEP, work).result.get()
         }
     }
 
@@ -86,10 +90,11 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
     }
 
     private fun forward(): Result {
-        val sim = ticket.sim(context) ?: return Result.success()
         if (now < CloudSession.startedAt(context) || System.currentTimeMillis() - now > Constants.PENDING_MMS_TTL_MS) {
             return Result.success()
         }
+        val sim = ticket.registeredSim(context, now) ?: return Result.success()
+        if (!CloudSession.accepts(context, ticket.session)) return Result.retry()
         val owner = Settings.getPhoneNumber(context, sim)
         val payload = if (observed != null) {
             if (!observed.isFile) return Result.success()
@@ -111,7 +116,7 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
             payload.attachments.map { ReceivedAttachment(it.name, it.contentType,
                 Base64.getEncoder().encodeToString(it.data)) }.ifEmpty { null }
         )
-        fun permitted() = !isStopped && ticket.sim(context) == sim &&
+        fun permitted() = !isStopped && ticket.sim(context, now) == sim &&
             (ticket.observer || MessageStore.identity(context, mms, rowId) == stamp)
         if (!permitted()) return Result.success()
         val result = HttpSmsApiService.create(context, ticket.session, ::permitted).receiveWithResult(request)

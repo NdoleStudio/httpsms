@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import com.httpsms.Constants
 import com.httpsms.CloudSession
+import com.httpsms.GatewayFeature
 import com.httpsms.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,38 +51,34 @@ class SettingsViewModel : ViewModel() {
     }
 
     fun setIncomingSIM1Enabled(context: Context, enabled: Boolean) {
-        Settings.setIncomingActiveSIM1(context, enabled)
-        CloudSession.settingsChanged(context)
+        Settings.setFeature(context, Constants.SIM1, GatewayFeature.INCOMING, enabled)
         _uiState.value = _uiState.value.copy(isIncomingSIM1Enabled = enabled)
     }
 
     fun setActiveSIM1(context: Context, enabled: Boolean) {
-        Settings.setActiveStatusAsync(context, enabled, Constants.SIM1)
-        CloudSession.settingsChanged(context)
+        Settings.setFeature(context, Constants.SIM1, GatewayFeature.ACTIVE, enabled)
+        CloudSession.resume(context)
         _uiState.value = _uiState.value.copy(isActiveSIM1 = enabled)
     }
 
     fun setIncomingCallEventsSIM1Enabled(context: Context, enabled: Boolean) {
-        Settings.setIncomingCallEventsEnabled(context, Constants.SIM1, enabled)
-        CloudSession.settingsChanged(context)
+        Settings.setFeature(context, Constants.SIM1, GatewayFeature.CALLS, enabled)
         _uiState.value = _uiState.value.copy(isIncomingCallEventsSIM1Enabled = enabled)
     }
 
     fun setIncomingSIM2Enabled(context: Context, enabled: Boolean) {
-        Settings.setIncomingActiveSIM2(context, enabled)
-        CloudSession.settingsChanged(context)
+        Settings.setFeature(context, Constants.SIM2, GatewayFeature.INCOMING, enabled)
         _uiState.value = _uiState.value.copy(isIncomingSIM2Enabled = enabled)
     }
 
     fun setActiveSIM2(context: Context, enabled: Boolean) {
-        Settings.setActiveStatusAsync(context, enabled, Constants.SIM2)
-        CloudSession.settingsChanged(context)
+        Settings.setFeature(context, Constants.SIM2, GatewayFeature.ACTIVE, enabled)
+        CloudSession.resume(context)
         _uiState.value = _uiState.value.copy(isActiveSIM2 = enabled)
     }
 
     fun setIncomingCallEventsSIM2Enabled(context: Context, enabled: Boolean) {
-        Settings.setIncomingCallEventsEnabled(context, Constants.SIM2, enabled)
-        CloudSession.settingsChanged(context)
+        Settings.setFeature(context, Constants.SIM2, GatewayFeature.CALLS, enabled)
         _uiState.value = _uiState.value.copy(isIncomingCallEventsSIM2Enabled = enabled)
     }
 

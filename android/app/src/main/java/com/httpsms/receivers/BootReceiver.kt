@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import com.httpsms.CloudSession
-import com.httpsms.IncomingMms
+import com.httpsms.InboundWorker
 import com.httpsms.MessageAlerts
 import com.httpsms.SendResultReceiver
 import com.httpsms.SmsAccess
@@ -25,7 +25,7 @@ class BootReceiver : BroadcastReceiver() {
             val pending = goAsync()
             Thread {
                 try {
-                    runCatching { IncomingMms.reconcile(context) }
+                    runCatching { InboundWorker.reconcile(context) }
                     runCatching { SendResultReceiver.reconcile(context) }
                 } finally {
                     pending.finish()

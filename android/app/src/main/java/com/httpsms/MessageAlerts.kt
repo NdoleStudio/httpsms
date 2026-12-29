@@ -128,6 +128,13 @@ object MessageAlerts {
         }
     }
 
+    internal fun openIntent(context: Context, thread: Long): Intent? =
+        context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+            action = "${context.packageName}.conversation.$thread"
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra("thread_id", thread)
+        }
+
     @Synchronized
     private fun post(context: Context, message: LocalMessage, order: Long) {
         val thread = message.threadId
@@ -135,10 +142,7 @@ object MessageAlerts {
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "Messages", NotificationManager.IMPORTANCE_HIGH))
-        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
-        intent.action = "${context.packageName}.conversation.$thread"
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        intent.putExtra("thread_id", thread)
+        val intent = openIntent(context, thread) ?: return
         val open = PendingIntent.getActivity(context, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val alert = threadAlert(message, order)

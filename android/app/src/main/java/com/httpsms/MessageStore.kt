@@ -28,14 +28,14 @@ internal fun readArguments(row: LocalMessage) = arrayOf(
 )
 
 internal fun threadPreviews(
-    read: Map<Long, Boolean>,
+    threads: Sequence<Pair<Long, Boolean>>,
     limit: Int,
     page: (Long, Boolean, Int) -> List<LocalMessage>
 ): List<LocalMessage> {
-    val previews = read.keys.take(limit).flatMap { thread ->
-        page(thread, false, 1) + page(thread, true, 1)
-    }
-    return conversations(previews.map { it.copy(read = it.read && read[it.threadId] != false) }, limit)
+    return threads.mapNotNull { (thread, read) ->
+        val rows = page(thread, false, 1) + page(thread, true, 1)
+        rows.maxByOrNull { it.date }?.copy(read = read && rows.all { it.read })
+    }.take(limit).sortedByDescending { it.date }.toList()
 }
 
 object MessageStore {
@@ -96,12 +96,11 @@ object MessageStore {
         IncomingMms.reconcile(context)
         SendResultReceiver.reconcile(context)
         val uri = Telephony.Threads.CONTENT_URI.buildUpon().appendQueryParameter("simple", "true").build()
-        val read = mutableMapOf<Long, Boolean>()
-        context.contentResolver.query(uri, arrayOf("_id", "read"), null, null, "date DESC")?.use {
-            while (read.size < limit && it.moveToNext()) read[it.getLong(0)] = it.getInt(1) == 1
-        }
         MessageLedger.get(context).prune(context) { mms, id -> identity(context, mms, id) }
-        return threadPreviews(read, limit) { thread, mms, count -> page(context, thread, mms, count) }
+        return context.contentResolver.query(uri, arrayOf("_id", "read"), null, null, "date DESC")?.use {
+            val threads = sequence { while (it.moveToNext()) yield(it.getLong(0) to (it.getInt(1) == 1)) }
+            threadPreviews(threads, limit) { thread, mms, count -> page(context, thread, mms, count) }
+        }.orEmpty()
     }
 
     fun messages(context: Context, threadId: Long, limit: Int): List<LocalMessage> {
@@ -189,6 +188,11 @@ object MessageStore {
 
     internal fun insertSms(context: Context, sub: Int, sender: String, body: String, sent: Long, now: Long): Long {
         check(context.localAccess())
+        // The provider may have committed even if the process died before receiving the URI.
+        rows(context, false, "creator = ? AND type = 1 AND sub_id = ? AND date = ? AND date_sent = ? AND address = ? AND body = ?",
+            arrayOf(context.packageName, sub.toString(), now.toString(), sent.toString(), sender, body)).use {
+            if (it.moveToFirst()) return it.number("_id")
+        }
         val thread = Telephony.Threads.getOrCreateThreadId(context, sender)
         val values = contentValuesOf("address" to sender, "body" to body, "date" to now, "date_sent" to sent,
             "thread_id" to thread, "sub_id" to sub, "read" to 0, "seen" to 0, "type" to Sms.MESSAGE_TYPE_INBOX)

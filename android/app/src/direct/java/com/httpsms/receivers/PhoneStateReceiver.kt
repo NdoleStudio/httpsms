@@ -18,6 +18,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.httpsms.CloudSession
 import com.httpsms.Constants
+import com.httpsms.GatewayFeature
 import com.httpsms.HttpSmsApiService
 import com.httpsms.Settings
 import java.time.Instant
@@ -73,7 +74,7 @@ class PhoneStateReceiver : BroadcastReceiver() {
                 } else null
                 val subscription = sub ?: account.toIntOrNull() ?: return
                 val sim = sims.singleOrNull { CloudSession.subscription(context, it) == subscription } ?: return
-                if (!enabled(context, generation, sim)) return
+                if (!enabled(context, generation, sim) || date < Settings.since(context, sim, GatewayFeature.CALLS)) return
                 val timestamp = DateTimeFormatter.ofPattern(Constants.TIMESTAMP_PATTERN)
                     .format(Instant.ofEpochMilli(date).atZone(ZoneOffset.UTC))
                 val work = OneTimeWorkRequestBuilder<MissedCallWorker>()
@@ -82,6 +83,7 @@ class PhoneStateReceiver : BroadcastReceiver() {
                         CloudSession.KEY to generation,
                         Constants.KEY_MESSAGE_FROM to number,
                         Constants.KEY_MESSAGE_SIM to sim,
+                        "received" to date,
                         Constants.KEY_MESSAGE_TIMESTAMP to timestamp
                     )).addTag(CloudSession.TAG).build()
                 WorkManager.getInstance(context).enqueue(work)
@@ -94,13 +96,16 @@ class PhoneStateReceiver : BroadcastReceiver() {
             val sim = inputData.getString(Constants.KEY_MESSAGE_SIM) ?: return Result.failure()
             val caller = inputData.getString(Constants.KEY_MESSAGE_FROM) ?: return Result.failure()
             val timestamp = inputData.getString(Constants.KEY_MESSAGE_TIMESTAMP) ?: return Result.failure()
-            if (!enabled(applicationContext, generation, sim)) return Result.success()
+            val received = inputData.getLong("received", 0)
+            fun permitted() = enabled(applicationContext, generation, sim) &&
+                received >= Settings.since(applicationContext, sim, GatewayFeature.CALLS)
+            if (!permitted()) return Result.success()
             val sent = runCatching {
-                HttpSmsApiService.create(applicationContext, generation).sendMissedCallEvent(
+                HttpSmsApiService.create(applicationContext, generation, ::permitted).sendMissedCallEvent(
                     sim, caller, Settings.getPhoneNumber(applicationContext, sim), timestamp
                 )
             }.getOrDefault(false)
-            return if (sent || !enabled(applicationContext, generation, sim)) Result.success() else Result.retry()
+            return if (sent || !permitted()) Result.success() else Result.retry()
         }
     }
 }

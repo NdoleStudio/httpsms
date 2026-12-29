@@ -4,6 +4,11 @@ import android.net.Uri
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.TimeUnit
+
+internal val sendTimeout = TimeUnit.MINUTES.toMillis(30)
+
+internal fun LocalMessage.unconfirmedAt(now: Long) = outgoing && pending && now - date >= sendTimeout
 
 data class LocalMessage(
     val id: Long,

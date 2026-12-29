@@ -6,6 +6,46 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 class DeliveryTest {
+    @Test fun carrierLocationOnlyAppendsTransactionWhenConfiguredAndTrailingEquals() {
+        val url = "https://mmsc.example/m?id="
+        assertEquals(url + "token", downloadLocation(url, "token", true))
+        assertEquals(url, downloadLocation(url, "token", false))
+        assertEquals(url + "old", downloadLocation(url + "old", "token", true))
+        assertNull(responseTarget(false, url))
+        assertEquals(url, responseTarget(true, url))
+    }
+
+    @Test fun automaticRetrievalAndDeferralRespondToNotificationButManualRetrievalAcknowledgesResponse() {
+        val tx = "notification".toByteArray()
+        val response = "retrieval".toByteArray()
+        assertEquals("notification", carrierReply(tx, response, false, true)!!.transaction.toString(Charsets.UTF_8))
+        assertEquals(ReplyType.RETRIEVED, carrierReply(tx, response, false, true)?.type)
+        assertEquals(ReplyType.DEFERRED, carrierReply(tx, null, false, false)?.type)
+        assertEquals(ReplyType.ACKNOWLEDGE, carrierReply(tx, response, true, true)?.type)
+        assertEquals("retrieval", carrierReply(tx, response, true, true)!!.transaction.toString(Charsets.UTF_8))
+        assertNull(carrierReply(tx, null, true, false))
+        assertNull(carrierReply(null, response, false, true))
+    }
+    @Test fun privateSpoolReopensOriginalPartsAndConsentWithoutBroadcastRedelivery() {
+        val folder = File("build/test-inbound-${java.util.UUID.randomUUID()}")
+        try {
+            val first = Inbound(false, 9, 123L, null, "3gpp", listOf(byteArrayOf(2, 3), byteArrayOf(4)))
+            InboundSpool(folder).stage("sms", first)
+            InboundSpool(folder).stage("sms", first.copy(received = 456L, session = "late"))
+            val reopened = InboundSpool(folder)
+            assertEquals(listOf("sms"), reopened.pending())
+            val saved = reopened.read("sms")!!
+            assertEquals(123L, saved.received)
+            assertNull(saved.session)
+            assertEquals(9, saved.sub)
+            assertEquals("3gpp", saved.format)
+            assertEquals(listOf(listOf<Byte>(2, 3), listOf<Byte>(4)), saved.parts.map { it.toList() })
+            reopened.remove("sms")
+            assertTrue(folder.listFiles()!!.isEmpty())
+        } finally {
+            folder.deleteRecursively()
+        }
+    }
     private class Receipts : ReceiptBook {
         val entries = mutableMapOf<String, DeliveryReceipt>()
         override fun reserve(digest: String, fresh: DeliveryReceipt) = entries.putIfAbsent(digest, fresh)
@@ -53,12 +93,34 @@ class DeliveryTest {
         }
     }
 
-    @Test fun failureAfterProviderInsertDoesNotReopenReceipt() {
+    @Test fun restartAfterProviderInsertRecoversMissingRegistrationWithoutReinserting() {
         val receipts = Receipts()
+        var existing: Long? = null
         assertThrows(IllegalStateException::class.java) {
-            routeDelivery("sms", false, null, 10, receipts, { fail() }, { 1L }) { _, _, _ -> error("post-insert failure") }
+            routeDelivery("mms", false, null, 10, receipts, { fail() }, { 1L.also { existing = it } }) {
+                _, _, _ -> error("download registration interrupted")
+            }
         }
-        routeDelivery("sms", false, null, 20, receipts, { fail() }, { error("duplicate insert") }) { _, _, _ -> fail() }
+        val recovered = mutableListOf<Long>()
+        repeat(2) {
+            routeDelivery("mms", false, null, 20, receipts, { fail() }, { existing ?: error("duplicate insert") }) {
+                id, received, session ->
+                assertEquals(10L, received)
+                assertNull(session)
+                recovered += id
+            }
+        }
+        assertEquals(listOf(1L), recovered)
+    }
+
+    @Test fun draftOnlyThreadsDoNotHideOlderHistory() {
+        val read = sequenceOf(1L to true, 2L to true, 3L to false, 4L to true)
+        val page = threadPreviews(read, 1) { id, mms, _ ->
+            check(id < 4)
+            if (id == 3L && !mms) listOf(incoming.copy(threadId = id, read = true)) else emptyList()
+        }
+        assertEquals(listOf(3L), page.map { it.threadId })
+        assertFalse(page.single().read)
     }
 
     @Test fun roleLossPausesWorkAndRecoveryUsesSavedFileInsteadOfRedownloading() {
@@ -216,7 +278,7 @@ class DeliveryTest {
 
     @Test fun mixedTransportPreviewsOnlyRequestOnePerThreadAndTransport() {
         val calls = mutableListOf<Pair<Long, Boolean>>()
-        val page = threadPreviews(linkedMapOf(1L to true, 2L to false, 3L to true), 2) { id, mms, limit ->
+        val page = threadPreviews(sequenceOf(1L to true, 2L to false, 3L to true), 2) { id, mms, limit ->
             calls += id to mms
             assertEquals(1, limit)
             if (mms != (id == 1L)) emptyList() else listOf(

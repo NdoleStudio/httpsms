@@ -19,14 +19,15 @@ internal data class Download(
     val token: String,
     val session: String?,
     val received: Long,
-    val action: String? = "start"
+    val action: String? = "start",
+    val manual: Boolean = false
 ) {
     fun matches(attempt: String, current: String?) = attempt == token && current == stamp
 }
 
 /** Only opaque identities, not phone numbers, URLs or message bodies. */
 internal class MessageLedger private constructor(context: Context) :
-    SQLiteOpenHelper(context, "message-ledger.db", null, 4), ReceiptBook {
+    SQLiteOpenHelper(context, "message-ledger.db", null, 5), ReceiptBook {
     companion object {
         private var instance: MessageLedger? = null
 
@@ -38,7 +39,7 @@ internal class MessageLedger private constructor(context: Context) :
         db.execSQL("CREATE TABLE origins (row_key TEXT PRIMARY KEY, stamp TEXT NOT NULL)")
         db.execSQL("CREATE TABLE deliveries (digest TEXT PRIMARY KEY, received INTEGER NOT NULL, needs_insert INTEGER NOT NULL DEFAULT 0, session TEXT)")
         db.execSQL("CREATE INDEX expiry ON deliveries(received)")
-        db.execSQL("CREATE TABLE downloads (id INTEGER PRIMARY KEY, stamp TEXT NOT NULL, token TEXT NOT NULL, session TEXT, received INTEGER NOT NULL, action TEXT)")
+        db.execSQL("CREATE TABLE downloads (id INTEGER PRIMARY KEY, stamp TEXT NOT NULL, token TEXT NOT NULL, session TEXT, received INTEGER NOT NULL, action TEXT, manual INTEGER NOT NULL DEFAULT 0)")
         createSends(db)
     }
 
@@ -49,12 +50,17 @@ internal class MessageLedger private constructor(context: Context) :
             db.execSQL("ALTER TABLE deliveries ADD COLUMN session TEXT")
         }
         if (oldVersion < 4) createSends(db)
+        if (oldVersion == 4) {
+            db.execSQL("ALTER TABLE sends ADD COLUMN issued INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("UPDATE sends SET issued = created")
+        }
+        if (oldVersion < 5) db.execSQL("ALTER TABLE downloads ADD COLUMN manual INTEGER NOT NULL DEFAULT 0")
     }
 
     private fun createSends(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE sends (
             token TEXT PRIMARY KEY, created INTEGER NOT NULL, mms INTEGER NOT NULL,
-            session TEXT, api_id TEXT, sim TEXT, sub_id INTEGER,
+            session TEXT, api_id TEXT, sim TEXT, sub_id INTEGER, issued INTEGER NOT NULL DEFAULT 0,
             provider_id INTEGER NOT NULL DEFAULT -1, stamp TEXT,
             sent TEXT NOT NULL, delivery TEXT NOT NULL, sent_at INTEGER NOT NULL DEFAULT 0,
             delivery_at INTEGER NOT NULL DEFAULT 0, reason TEXT,
@@ -73,16 +79,18 @@ internal class MessageLedger private constructor(context: Context) :
         return writableDatabase.insertWithOnConflict("sends", null, contentValuesOf(
             "token" to record.token, "created" to now, "mms" to record.mms, "session" to ticket?.session,
             "api_id" to ticket?.id, "sim" to ticket?.sim, "sub_id" to ticket?.sub,
+            "issued" to (ticket?.issued ?: 0L),
             "sent" to record.progress.sent, "delivery" to record.progress.delivery
         ), SQLiteDatabase.CONFLICT_IGNORE) != -1L
     }
 
     fun send(token: String): SendRecord? = readableDatabase.query("sends",
         arrayOf("mms", "session", "api_id", "sim", "sub_id", "provider_id", "stamp",
-            "sent", "delivery", "sent_at", "delivery_at", "reason", "reported", "applied"),
+            "sent", "delivery", "sent_at", "delivery_at", "reason", "reported", "applied", "issued"),
         "token = ?", arrayOf(token), null, null, null).use {
         if (!it.moveToFirst()) return null
-        val ticket = if (it.isNull(1)) null else SendTicket(it.getString(1), it.getString(2), it.getString(3), it.getInt(4))
+        val ticket = if (it.isNull(1)) null else SendTicket(it.getString(1), it.getString(2), it.getString(3),
+            it.getInt(4), it.getLong(14))
         SendRecord(token, it.getInt(0) == 1, ticket,
             SendProgress(it.getString(7), it.getString(8), it.getLong(9), it.getLong(10), it.getString(11)),
             it.getLong(5), it.getString(6), it.getInt(12), it.getInt(13))
@@ -129,7 +137,7 @@ internal class MessageLedger private constructor(context: Context) :
 
     override fun reserve(digest: String, fresh: DeliveryReceipt): DeliveryReceipt? {
         val db = writableDatabase
-        db.delete("deliveries", "received < ?", arrayOf((fresh.received - Constants.PENDING_MMS_TTL_MS).toString()))
+        db.delete("deliveries", "needs_insert = 0 AND received < ?", arrayOf((fresh.received - Constants.PENDING_MMS_TTL_MS).toString()))
         val values = contentValuesOf("digest" to digest, "received" to fresh.received,
             "needs_insert" to fresh.needsInsert, "session" to fresh.session)
         if (db.insertWithOnConflict("deliveries", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L) return null
@@ -143,6 +151,18 @@ internal class MessageLedger private constructor(context: Context) :
     override fun inserted(digest: String) {
         writableDatabase.update("deliveries", contentValuesOf("needs_insert" to 0, "session" to null),
             "digest = ?", arrayOf(digest))
+    }
+
+    fun register(digest: String, request: Download) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            save(request)
+            inserted(digest)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun badge(key: String, stamp: String): Boolean {
@@ -182,16 +202,17 @@ internal class MessageLedger private constructor(context: Context) :
     }
 
     fun download(id: Long): Download? = readableDatabase.query("downloads",
-        arrayOf("stamp", "token", "session", "received", "action"), "id = ?", arrayOf(id.toString()),
+        arrayOf("stamp", "token", "session", "received", "action", "manual"), "id = ?", arrayOf(id.toString()),
         null, null, null).use {
-        if (it.moveToFirst()) Download(id, it.getString(0), it.getString(1), it.getString(2), it.getLong(3), it.getString(4))
+        if (it.moveToFirst()) Download(id, it.getString(0), it.getString(1), it.getString(2), it.getLong(3),
+            it.getString(4), it.getInt(5) == 1)
         else null
     }
 
     fun save(download: Download) = with(download) {
         writableDatabase.replaceOrThrow("downloads", null, contentValuesOf(
             "id" to id, "stamp" to stamp, "token" to token, "session" to session, "received" to received,
-            "action" to action
+            "action" to action, "manual" to manual
         ))
     }
 

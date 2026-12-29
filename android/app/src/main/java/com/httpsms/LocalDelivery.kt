@@ -29,9 +29,8 @@ internal fun routeDelivery(
     val original = previous ?: fresh
     if (!original.needsInsert) return
     val id = insert(original.received)
-    // Seal the receipt before addresses, notifications or scheduling can fail.
-    receipts.inserted(digest)
     stored(id, original.received, original.session?.takeIf { it == ticket?.session })
+    receipts.inserted(digest)
 }
 
 internal fun receivingSubscription(sub: Int, slot: Int, active: Map<Int, Int>?): Int = when {
@@ -50,7 +49,7 @@ class LocalDelivery : DeliveryReceiver(Intents.SMS_DELIVER_ACTION, mms = false) 
             runCatching { MessageAlerts.show(context, row) }
             if (session == null) return
             val ticket = ForwardTicket(session, row.subscriptionId, false)
-            if (ticket.sim(context) == null) return
+            if (ticket.registeredSim(context, now) == null) return
             val stamp = MessageStore.identity(context, mms, id) ?: return
             runCatching { ForwardWorker.enqueue(context, ticket, now, mms, id, stamp) }
                 .onFailure { Timber.w("Unable to schedule forwarding") }
@@ -68,23 +67,24 @@ abstract class DeliveryReceiver(
     }
 
     private fun allowed(context: Context) = if (observer) !SmsAccess.play && !SmsAccess.isDefault(context)
-        else context.localAccess()
+        else SmsAccess.isDefault(context)
 
     override fun onReceive(context: Context, intent: Intent) {
         val now = System.currentTimeMillis()
         if (intent.action != action || !allowed(context)) return
         val sub = subscription(context, intent)
-        val session = CloudSession.id(context)
-        val ticket = session?.let { ForwardTicket(it, sub, observer) }?.takeIf {
-            now >= CloudSession.startedAt(context) && it.sim(context) != null
-        }
+        val ticket = runCatching {
+            CloudSession.id(context)?.let { ForwardTicket(it, sub, observer) }?.takeIf {
+                now >= CloudSession.startedAt(context) && it.sim(context, now) != null
+            }
+        }.getOrNull()
         val pending = goAsync()
         deliveries.execute {
             try {
-                if (!allowed(context)) return@execute
                 val data = if (mms) intent.getByteArrayExtra("data") else null
-                val messages = if (!mms) Intents.getMessagesFromIntent(intent).filterNotNull() else emptyList()
-                val parts = if (mms) listOf(data ?: return@execute) else messages.map { it.pdu }
+                @Suppress("DEPRECATION")
+                val parts = if (mms) listOf(data ?: return@execute)
+                    else (intent.extras?.get("pdus") as? Array<*>)?.map { it as ByteArray } ?: return@execute
                 if (parts.isEmpty() || mms && !acceptDownload(true, parts.first().size.toLong())) return@execute
                 val pdu = data?.let(MmsParser::decode)
                 if (mms && pdu !is NotificationInd && pdu !is RetrieveConf) return@execute
@@ -92,23 +92,18 @@ abstract class DeliveryReceiver(
                     notificationReceipt(sub, pdu.transactionId?.toString(Charsets.UTF_8).orEmpty(),
                         pdu.contentLocation?.toString(Charsets.UTF_8).orEmpty(), parts.first())
                 } else receipt(mms, sub, parts)
-                val ledger = MessageLedger.get(context)
-                if (mms && !observer) runCatching { IncomingMms.reconcile(context) }
-                val sender = messages.firstOrNull()?.displayOriginatingAddress.orEmpty()
-                fun body() = messages.joinToString("") { it.messageBody.orEmpty() }
-                routeDelivery(digest, observer, ticket, now, ledger, { original ->
-                    if (allowed(context)) ForwardWorker.observe(context, original, now, data, sender, body())
-                }, { received ->
-                    if (mms) MmsStorage.pending(context, sub, received, checkNotNull(pdu))
-                    else MessageStore.insertSms(context, sub, sender.ifBlank { "Unknown" },
-                        body(), messages.first().timestampMillis, received)
-                }) { id, received, originalSession ->
-                    if (mms) {
-                        IncomingMms.receive(context, id, received, originalSession, parts.first(), checkNotNull(pdu))
-                    } else {
-                        LocalDelivery.delivered(context, false, id, received, originalSession)
-                    }
+                if (!observer) {
+                    InboundWorker.stage(context, digest, Inbound(mms, sub, now, ticket?.session,
+                        intent.getStringExtra("format").orEmpty(), parts))
+                    return@execute
                 }
+                if (!allowed(context)) return@execute
+                val messages = if (!mms) Intents.getMessagesFromIntent(intent).filterNotNull() else emptyList()
+                routeDelivery(digest, true, ticket, now, MessageLedger.get(context), { original ->
+                    ForwardWorker.observe(context, original, now, data,
+                        messages.firstOrNull()?.displayOriginatingAddress.orEmpty(),
+                        messages.joinToString("") { it.messageBody.orEmpty() })
+                }, { error("Observer cannot insert") }) { _, _, _ -> }
             } catch (_: Exception) {
                 Timber.w("Unable to process incoming delivery")
             } finally {

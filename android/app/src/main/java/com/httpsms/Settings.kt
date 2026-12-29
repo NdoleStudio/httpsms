@@ -9,6 +9,8 @@ import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
+internal enum class GatewayFeature { ACTIVE, INCOMING, CALLS }
+
 object Settings {
     private const val SESSION = CloudSession.KEY
     private const val START = "cloud.start"
@@ -40,6 +42,31 @@ object Settings {
     private const val SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX = "SETTINGS_MMS_FORWARDING_ENABLED_AT_"
 
     private fun prefs(context: Context) = PreferenceManager.getDefaultSharedPreferences(context)
+
+    private fun featureKey(sim: String, feature: GatewayFeature): String {
+        require(sim == Constants.SIM1 || sim == Constants.SIM2)
+        return when (feature) {
+            GatewayFeature.ACTIVE -> if (sim == Constants.SIM1) SETTINGS_SIM1_ACTIVE else SETTINGS_SIM2_ACTIVE
+            GatewayFeature.INCOMING -> if (sim == Constants.SIM1) SETTINGS_SIM1_INCOMING_ACTIVE else SETTINGS_SIM2_INCOMING_ACTIVE
+            GatewayFeature.CALLS -> if (sim == Constants.SIM1) SETTINGS_SIM1_INCOMING_CALL_ACTIVE else SETTINGS_SIM2_INCOMING_CALL_ACTIVE
+        }
+    }
+
+    // The toggle and its cutoff must survive together. Re-enabling cannot revive queued work.
+    internal fun setFeature(context: Context, sim: String, feature: GatewayFeature, enabled: Boolean) {
+        if (feature == GatewayFeature.CALLS && SmsAccess.play) return
+        val key = featureKey(sim, feature)
+        val prefs = prefs(context)
+        if (prefs.getBoolean(key, feature != GatewayFeature.CALLS) == enabled) return
+        val edit = prefs.edit().putBoolean(key, enabled).putLong("$key.since", System.currentTimeMillis() + 1)
+        if (feature == GatewayFeature.ACTIVE) edit.remove(SETTINGS_FCM_TOKEN_UPDATE_TIMESTAMP)
+        edit.apply()
+    }
+
+    internal fun since(context: Context, sim: String, feature: GatewayFeature): Long {
+        fun cutoff(scope: GatewayFeature) = prefs(context).getLong("${featureKey(sim, scope)}.since", 0)
+        return maxOf(cutoff(GatewayFeature.ACTIVE), cutoff(feature))
+    }
 
     internal fun distribution(context: Context) = prefs(context).getString(DISTRIBUTION, null)
 
@@ -100,6 +127,9 @@ object Settings {
             SETTINGS_SIM2_INCOMING_ACTIVE, SETTINGS_SIM1_INCOMING_CALL_ACTIVE,
             SETTINGS_SIM2_INCOMING_CALL_ACTIVE, SETTINGS_DEBUG_LOG_ENABLED
         ).forEach { edit.remove(it) }
+        for (sim in listOf(Constants.SIM1, Constants.SIM2)) {
+            for (feature in GatewayFeature.entries) edit.remove("${featureKey(sim, feature)}.since")
+        }
         edit.putBoolean(RECONNECT, reconnect).putString(DISTRIBUTION, BuildConfig.FLAVOR).apply()
     }
 
@@ -151,19 +181,6 @@ object Settings {
         return activeStatus
     }
 
-    fun setIncomingCallEventsEnabled(context: Context, sim: String, enabled: Boolean) {
-        if (SmsAccess.play) return
-        var setting = this.SETTINGS_SIM1_INCOMING_CALL_ACTIVE
-        if (sim == Constants.SIM2) {
-            setting = this.SETTINGS_SIM2_INCOMING_CALL_ACTIVE
-        }
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putBoolean(setting, enabled)
-            .apply()
-    }
-
 
     fun isDebugLogEnabled(context: Context) : Boolean {
         return PreferenceManager
@@ -178,16 +195,6 @@ object Settings {
             .edit()
             .putBoolean(this.SETTINGS_DEBUG_LOG_ENABLED, status)
             .apply()
-    }
-
-    fun setIncomingActiveSIM1(context: Context, status: Boolean) {
-        Timber.d(Settings::setIncomingActiveSIM1.name)
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putBoolean(this.SETTINGS_SIM1_INCOMING_ACTIVE, status)
-            .apply()
-
     }
 
     fun setEncryptReceivedMessages(context: Context, status: Boolean) {
@@ -227,16 +234,6 @@ object Settings {
             .getString(this.SETTINGS_ENCRYPTION_KEY, "")
     }
 
-    fun setIncomingActiveSIM2(context: Context, status: Boolean) {
-        Timber.d(Settings::setIncomingActiveSIM2.name)
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putBoolean(this.SETTINGS_SIM2_INCOMING_ACTIVE, status)
-            .apply()
-
-    }
-
 
     fun getActiveStatus(context: Context, sim: String): Boolean {
         var setting = this.SETTINGS_SIM1_ACTIVE
@@ -248,21 +245,6 @@ object Settings {
             .getBoolean(setting,true)
 
         return activeStatus && getPhoneNumber(context, sim).isNotBlank()
-    }
-
-    fun setActiveStatusAsync(context: Context, status: Boolean, sim: String) {
-        Timber.d(Settings::setActiveStatusAsync.name)
-
-        var setting = this.SETTINGS_SIM1_ACTIVE
-        if (sim == Constants.SIM2) {
-            setting = this.SETTINGS_SIM2_ACTIVE
-        }
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putBoolean(setting, status)
-            .apply()
-
     }
 
     fun isLoggedIn(context: Context): Boolean {

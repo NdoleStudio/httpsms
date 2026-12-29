@@ -44,17 +44,31 @@ internal data class SendPush(val session: String, val time: Long, val first: Int
             Constants.SIM2 -> second
             else -> return null
         }
-        return SendTicket(session, id, sim, sub).takeIf { sub >= 0 && sub == current }
+        return SendTicket(session, id, sim, sub, time).takeIf { sub >= 0 && sub == current }
     }
 }
 
-internal data class SendTicket(val session: String, val id: String, val sim: String, val sub: Int) {
+internal enum class ReportAccess { READY, PAUSED, REVOKED }
+
+internal data class SendTicket(val session: String, val id: String, val sim: String, val sub: Int, val issued: Long = 0) {
     fun valid(current: String?, registered: Int?, enabled: Boolean) =
         AccessPolicy.sameSession(session, current) && sub >= 0 && sub == registered && enabled
 
-    fun allowed(context: Context) = synchronized(CloudSession) {
-        valid(CloudSession.id(context), CloudSession.subscription(context, sim), Settings.getActiveStatus(context, sim))
+    fun access(stored: String?, current: String?, registered: Int?, enabled: Boolean, since: Long) = when {
+        !valid(stored, registered, enabled) || issued < since -> ReportAccess.REVOKED
+        current == null -> ReportAccess.PAUSED
+        current != session -> ReportAccess.REVOKED
+        else -> ReportAccess.READY
     }
+
+    fun access(context: Context) = synchronized(CloudSession) {
+        val current = CloudSession.id(context)
+        val slot = if (sim == Constants.SIM1) 0 else 1
+        access(Settings.session(context)?.id, current, Settings.registered(context)[slot],
+            Settings.getActiveStatus(context, sim), Settings.since(context, sim, GatewayFeature.ACTIVE))
+    }
+
+    fun allowed(context: Context) = access(context) == ReportAccess.READY
 }
 
 internal fun dispatchSend(

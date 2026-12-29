@@ -83,6 +83,8 @@ On Android 9 or newer, make httpSMS your default SMS app to send and receive tex
 - **[Direct APK](https://apk.httpsms.com/HttpSms.apk):** Choose **Use Cloud only** to keep your current SMS app and use the gateway. Optional missed-call reporting is available only in this build.
 - **Play build:** Requires httpSMS to be the default SMS app for both messaging and the gateway. It does not request call-log access.
 
+If the carrier does not confirm a send within 30 minutes, the message shows **Send unconfirmed**. A late result can still update it. httpSMS never automatically resends it. For confirmed failures, you can retry phone-composed messages for seven days. API sends stay under API control.
+
 [<img src=".github/ghbadge.png" alt="Get it on GitHub" height="80">](https://github.com/NdoleStudio/httpsms/releases/)
 
 ## Chat/forum
@@ -271,6 +273,10 @@ From `android`, run the command for your build (use `.\gradlew.bat` instead of `
 | Play | `./gradlew assemblePlayDebug` | `./gradlew assemblePlayRelease` | `./gradlew bundlePlayRelease` |
 
 Find APKs in `app/build/outputs/apk/` and the Play bundle in `app/build/outputs/bundle/playRelease/`. Release artifacts are unsigned by default.
+
+**Before an Android release:** Run `./gradlew testDirectDebugUnitTest testPlayDebugUnitTest lintDirectDebug lintPlayDebug`. On a clean, disposable Android 9 and current Android emulator, run `./gradlew connectedDirectDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.disposableSmsFixture=true` both before and after granting the SMS role and permissions. Repeat with `connectedPlayDebugAndroidTest` after uninstalling Direct. The opt-in tests write a synthetic inbox row and replace test Cloud preferences; never use personal devices or accounts. Tests skip when their role or fixture prerequisites are missing.
+
+Check notification denial and deep links, role loss, Direct gateway isolation, offline login, logout and account changes. Verify no automatic token registration or analytics traffic when disconnected, and push reception after explicit registration. On carrier test phones, check both SIMs, multipart and late callbacks, process death during provider insertion, duplicate broadcasts, and picture download, deferral, manual retry and carrier acknowledgements. Confirm Play policy, disclosures, signing identity and version codes before distribution.
 
 ## Integration Testing
 

@@ -147,17 +147,17 @@ object CloudSession {
         Thread {
             if (!accepts(app, session)) return@Thread
             val currentToken = token ?: firebaseToken() ?: return@Thread
-            val api = HttpSmsApiService.create(app, session)
             val users = mutableListOf<String?>()
             for (sim in sims) {
                 if (!accepts(app, session)) return@Thread
                 if (!Settings.getActiveStatus(app, sim)) continue
+                val api = HttpSmsApiService.create(app, session) { Settings.getActiveStatus(app, sim) }
                 val phone = api.updateFcmToken(Settings.getPhoneNumber(app, sim), sim, currentToken).first
                     ?: return@Thread
                 users.add(phone.userID)
             }
             synchronized(this) {
-                if (!accepts(app, session)) return@Thread
+                if (users.isEmpty() || !accepts(app, session)) return@Thread
                 val stamp = Settings.session(app) ?: return@Thread
                 if (stamp.acceptsRefresh(session, Settings.getUserID(app), users)) {
                     Settings.saveToken(app, currentToken)
@@ -206,20 +206,12 @@ object CloudSession {
 
     @Synchronized
     fun roleChanged(context: Context) {
-        if (SmsAccess.play) {
-            if (!SmsAccess.isDefault(context)) registration = null
-            settingsChanged(context)
-        } else {
-            resume(context)
+        if (SmsAccess.play && !SmsAccess.isDefault(context)) registration = null
+        if (SmsAccess.play && connected(context)) {
+            Settings.rotateSession(context, SessionStamp())
+            WorkManager.getInstance(context).cancelAllWorkByTag(TAG)
+            discardOldWork(context)
         }
-    }
-
-    @Synchronized
-    fun settingsChanged(context: Context) {
-        if (!connected(context)) return
-        Settings.rotateSession(context, SessionStamp())
-        WorkManager.getInstance(context).cancelAllWorkByTag(TAG)
-        discardOldWork(context)
         resume(context)
     }
 

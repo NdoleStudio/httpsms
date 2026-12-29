@@ -84,7 +84,7 @@ internal fun MessagesScreen(
             val state = model.setup ?: return@Surface
             var dismissed by rememberSaveable { mutableStateOf(false) }
             if (state != Setup.Ready) {
-                SetupScreen(state, onAccess, onSettings, onCloud)
+                SetupScreen(state, connected, onAccess, onSettings, onCloud)
             } else {
                 if (model.pendingDraft != null) {
                     AlertDialog(
@@ -116,7 +116,7 @@ internal fun MessagesScreen(
 }
 
 @Composable
-private fun SetupScreen(state: Setup, onAccess: () -> Unit, onSettings: () -> Unit, onCloud: () -> Unit) {
+private fun SetupScreen(state: Setup, connected: Boolean, onAccess: () -> Unit, onSettings: () -> Unit, onCloud: () -> Unit) {
     Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(28.dp),
         verticalArrangement = Arrangement.Center) {
         Icon(Icons.Outlined.ChatBubbleOutline, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
@@ -140,7 +140,9 @@ private fun SetupScreen(state: Setup, onAccess: () -> Unit, onSettings: () -> Un
             TextButton(onSettings, Modifier.fillMaxWidth()) { Text(stringResource(R.string.open_app_settings)) }
         }
         if (state.cloudOnly(SmsAccess.play)) {
-            TextButton(onCloud, Modifier.fillMaxWidth()) { Text(stringResource(R.string.cloud_only)) }
+            TextButton(onCloud, Modifier.fillMaxWidth()) {
+                Text(stringResource(if (connected) R.string.cloud_dashboard else R.string.cloud_only))
+            }
         }
     }
 }
@@ -294,6 +296,7 @@ private fun Preview(row: LocalMessage, name: String, onClick: () -> Unit) {
                 val preview = when {
                     !row.outgoing -> content
                     row.failed -> stringResource(R.string.failed_preview, content)
+                    row.sendUnconfirmed() -> stringResource(R.string.unconfirmed_preview, content)
                     row.pending -> stringResource(R.string.pending_preview, content)
                     else -> stringResource(R.string.you_preview, content)
                 }

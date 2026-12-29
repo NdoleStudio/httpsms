@@ -24,6 +24,7 @@ import com.httpsms.ui.messages.Setup
 import com.httpsms.ui.messages.externalDraft
 import com.httpsms.ui.messages.setup
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
 
 class MessagesActivity : ComponentActivity() {
     private val model: MessagesViewModel by viewModels()
@@ -121,6 +122,7 @@ class MessagesActivity : ComponentActivity() {
         val held = available && SmsAccess.isDefault(this)
         val role = !held && !roleUnavailable && runCatching { SmsAccess.roleIntent(this) }.getOrNull() != null
         model.access(setup(available, held, held && SmsAccess.missingPermissions(this).isEmpty(), role))
+        if (held) lifecycleScope.launch(Dispatchers.IO) { runCatching { InboundWorker.reconcile(applicationContext) } }
         if (!held) MessageAlerts.clearAll(this)
     }
 

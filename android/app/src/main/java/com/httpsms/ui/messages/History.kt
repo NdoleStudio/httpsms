@@ -15,11 +15,25 @@ import com.httpsms.LocalMessage
 import com.httpsms.MessageStore
 import com.httpsms.SmsAccess
 import com.httpsms.localAccess
+import com.httpsms.sendTimeout
+import com.httpsms.unconfirmedAt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 
 internal const val PAGE_SIZE = 32
+
+@Composable
+internal fun LocalMessage.sendUnconfirmed(): Boolean {
+    if (!outgoing || !pending) return false
+    return key(mms, id, date) {
+        produceState(unconfirmedAt(System.currentTimeMillis())) {
+            delay(date + sendTimeout - System.currentTimeMillis())
+            value = true
+        }.value
+    }
+}
 
 internal data class History(
     val rows: List<LocalMessage> = emptyList(),

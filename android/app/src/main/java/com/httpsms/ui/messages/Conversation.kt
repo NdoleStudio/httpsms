@@ -228,6 +228,7 @@ private fun Bubble(
             val status = when {
                 !mine -> time
                 row.failed -> stringResource(R.string.failed_at, time)
+                row.sendUnconfirmed() -> stringResource(R.string.unconfirmed_at, time)
                 row.pending -> stringResource(R.string.sending_at, time)
                 else -> stringResource(R.string.sent_at, time)
             }

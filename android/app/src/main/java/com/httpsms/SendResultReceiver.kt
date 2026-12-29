@@ -85,7 +85,7 @@ class SendResultReceiver : BroadcastReceiver() {
             // Only reconcile state and expire staging data. Never re-submit an uncertain send.
             val cleanup = OneTimeWorkRequestBuilder<SendRecoveryWorker>()
                 .setInputData(workDataOf("token" to token))
-                .setInitialDelay(30, TimeUnit.MINUTES).build()
+                .setInitialDelay(sendTimeout, TimeUnit.MILLISECONDS).build()
             WorkManager.getInstance(context).enqueue(cleanup).result.get()
         }
 
@@ -96,8 +96,8 @@ class SendResultReceiver : BroadcastReceiver() {
             if (report && record.mms) return
             val state = record.progress.record(index, report, ok, System.currentTimeMillis(), reason)
             if (state == record.progress) return
-            if (record.ticket != null && !record.ticket.allowed(context)) ledger.reported(token, 2)
             ledger.saveProgress(token, state)
+            if (record.ticket?.access(context) == ReportAccess.REVOKED) ledger.reported(token, 2)
             if (state.sentAt != 0L) recover(context, token)
         }
 
@@ -110,7 +110,7 @@ class SendResultReceiver : BroadcastReceiver() {
                 updateProvider(context, record)
             } finally {
                 val ticket = record.ticket
-                if (ticket != null && record.nextEvent() != null && ticket.allowed(context)) {
+                if (ticket != null && record.nextEvent() != null && ticket.access(context) != ReportAccess.REVOKED) {
                     enqueueReport(context, record, ExistingWorkPolicy.APPEND_OR_REPLACE)
                 }
             }
@@ -184,7 +184,12 @@ class SendStatusWorker(context: Context, params: WorkerParameters) : Worker(cont
         val ledger = MessageLedger.get(context)
         val record = ledger.send(token) ?: return Result.success()
         val ticket = record.ticket ?: return Result.success()
-        if (ticket.session != inputData.getString(CloudSession.KEY) || !ticket.allowed(context)) return Result.success()
+        if (ticket.session != inputData.getString(CloudSession.KEY)) return Result.success()
+        when (ticket.access(context)) {
+            ReportAccess.PAUSED -> return Result.retry()
+            ReportAccess.REVOKED -> return Result.success()
+            ReportAccess.READY -> Unit
+        }
         val api = HttpSmsApiService.create(context, ticket.session) { ticket.allowed(context) }
         val done = record.report({ ticket.allowed(context) }, { event ->
             val timestamp = Instant.ofEpochMilli(event.time).toString()
@@ -198,6 +203,6 @@ class SendStatusWorker(context: Context, params: WorkerParameters) : Worker(cont
                 false
             }
         }, { ledger.reported(token, it) })
-        return if (done) Result.success() else Result.retry()
+        return if (done && ticket.access(context) != ReportAccess.PAUSED) Result.success() else Result.retry()
     }
 }
