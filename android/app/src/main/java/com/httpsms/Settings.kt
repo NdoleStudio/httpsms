@@ -10,6 +10,11 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
 object Settings {
+    private const val SESSION = CloudSession.KEY
+    private const val START = "cloud.start"
+    private const val DISTRIBUTION = "cloud.distribution"
+    private const val RECONNECT = "cloud.reconnect"
+    private const val SUBSCRIPTION = "cloud.subscription."
     private const val SETTINGS_SIM1_PHONE_NUMBER = "SETTINGS_SIM1_PHONE_NUMBER"
     private const val SETTINGS_SIM2_PHONE_NUMBER = "SETTINGS_SIM2_PHONE_NUMBER"
     private const val SETTINGS_SIM1_ACTIVE = "SETTINGS_SIM1_ACTIVE_STATUS"
@@ -34,48 +39,78 @@ object Settings {
     private const val SETTINGS_MMS_SIM_BASELINE_ID_PREFIX = "SETTINGS_MMS_SIM_BASELINE_ID_"
     private const val SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX = "SETTINGS_MMS_FORWARDING_ENABLED_AT_"
 
-    fun getPhoneNumber(context:Context, sim: String): String {
-        if (sim == Constants.SIM2) {
-            return getSIM2PhoneNumber(context)
+    private fun prefs(context: Context) = PreferenceManager.getDefaultSharedPreferences(context)
+
+    internal fun distribution(context: Context) = prefs(context).getString(DISTRIBUTION, null)
+
+    internal fun session(context: Context): SessionStamp? {
+        val prefs = prefs(context)
+        if (distribution(context) != BuildConfig.FLAVOR) return null
+        val id = prefs.getString(SESSION, null) ?: return null
+        val start = prefs.getLong(START, 0)
+        return SessionStamp(id, start).takeIf { start > 0 && id.isNotBlank() }
+    }
+
+    fun reconnectRequired(context: Context) = prefs(context).getBoolean(RECONNECT, false)
+
+    internal fun registered(context: Context): Map<Int, Int> = buildMap {
+        for (slot in 0..1) {
+            val sub = prefs(context).getInt("$SUBSCRIPTION$slot", -1)
+            if (sub >= 0) put(slot, sub)
         }
-        return getSIM1PhoneNumber(context)
     }
 
-    fun getSIM1PhoneNumber(context: Context): String {
-        Timber.d(Settings::getSIM1PhoneNumber.name)
-
-        val owner = PreferenceManager
-            .getDefaultSharedPreferences(context)
-            .getString(this.SETTINGS_SIM1_PHONE_NUMBER, null)
-
-        if (owner == null) {
-            Timber.i("cannot get owner from preference [${this.SETTINGS_SIM1_PHONE_NUMBER}]")
-            return ""
+    internal fun saveCloud(context: Context, config: CloudConfig, user: String, token: String, stamp: SessionStamp) {
+        val edit = prefs(context).edit()
+            .putString(SETTINGS_API_KEY, config.key)
+            .putString(SETTINGS_SERVER_URL, config.server.toString())
+            .putString(SETTINGS_USER_ID, user)
+            .putString(SETTINGS_FCM_TOKEN, token)
+            .putLong(SETTINGS_FCM_TOKEN_UPDATE_TIMESTAMP, stamp.startedAt)
+            .putString(SETTINGS_SIM1_PHONE_NUMBER, config.numbers[0])
+            .putString(SETTINGS_SIM2_PHONE_NUMBER, config.numbers[1])
+            .putString(DISTRIBUTION, BuildConfig.FLAVOR)
+            .remove(RECONNECT)
+            .putString(SESSION, stamp.id)
+            .putLong(START, stamp.startedAt)
+        for (slot in 0..1) {
+            edit.putInt("$SUBSCRIPTION$slot", config.subscriptions[slot] ?: -1)
         }
-
-        Timber.d("SETTINGS_SIM1_PHONE_NUMBER: [$owner]")
-        return owner
+        edit.apply()
     }
 
-    fun getSIM2PhoneNumber(context: Context): String {
-        Timber.d(Settings::getSIM2PhoneNumber.name)
-
-        val owner = PreferenceManager
-            .getDefaultSharedPreferences(context)
-            .getString(this.SETTINGS_SIM2_PHONE_NUMBER, null)
-
-        if (owner == null) {
-            Timber.i("cannot get owner from preference [${this.SETTINGS_SIM2_PHONE_NUMBER}]")
-            return ""
-        }
-
-        Timber.d("SETTINGS_SIM2_PHONE_NUMBER: [$owner]")
-        return owner
+    internal fun rotateSession(context: Context, stamp: SessionStamp) {
+        prefs(context).edit().putString(SESSION, stamp.id).putLong(START, stamp.startedAt)
+            .remove(SETTINGS_FCM_TOKEN_UPDATE_TIMESTAMP).apply()
     }
 
-    fun hasOwner(context: Context): Boolean {
-        return getSIM1PhoneNumber(context) != ""
+    internal fun saveToken(context: Context, token: String) {
+        prefs(context).edit().putString(SETTINGS_FCM_TOKEN, token)
+            .putLong(SETTINGS_FCM_TOKEN_UPDATE_TIMESTAMP, System.currentTimeMillis()).apply()
     }
+
+    internal fun clearCloud(context: Context, reconnect: Boolean) {
+        val edit = prefs(context).edit()
+        listOf(
+            SESSION, START, "${SUBSCRIPTION}0", "${SUBSCRIPTION}1", SETTINGS_API_KEY,
+            SETTINGS_SIM1_PHONE_NUMBER, SETTINGS_SIM2_PHONE_NUMBER, SETTINGS_USER_ID,
+            SETTINGS_SERVER_URL, SETTINGS_FCM_TOKEN, SETTINGS_FCM_TOKEN_UPDATE_TIMESTAMP,
+            SETTINGS_HEARTBEAT_TIMESTAMP, SETTINGS_ENCRYPTION_KEY, SETTINGS_ENCRYPT_RECEIVED_MESSAGES,
+            SETTINGS_SIM1_ACTIVE, SETTINGS_SIM2_ACTIVE, SETTINGS_SIM1_INCOMING_ACTIVE,
+            SETTINGS_SIM2_INCOMING_ACTIVE, SETTINGS_SIM1_INCOMING_CALL_ACTIVE,
+            SETTINGS_SIM2_INCOMING_CALL_ACTIVE, SETTINGS_DEBUG_LOG_ENABLED
+        ).forEach { edit.remove(it) }
+        edit.putBoolean(RECONNECT, reconnect).putString(DISTRIBUTION, BuildConfig.FLAVOR).apply()
+    }
+
+    fun getPhoneNumber(context: Context, sim: String) = when (sim) {
+        Constants.SIM1 -> getSIM1PhoneNumber(context)
+        Constants.SIM2 -> getSIM2PhoneNumber(context)
+        else -> ""
+    }
+
+    fun getSIM1PhoneNumber(context: Context) = prefs(context).getString(SETTINGS_SIM1_PHONE_NUMBER, null).orEmpty()
+    fun getSIM2PhoneNumber(context: Context) = prefs(context).getString(SETTINGS_SIM2_PHONE_NUMBER, null).orEmpty()
 
     fun getFcmTokenLastUpdateTimestamp(context: Context): Long {
         Timber.d(Settings::getFcmTokenLastUpdateTimestamp.name)
@@ -88,33 +123,6 @@ object Settings {
         return timestamp
     }
 
-
-    fun setFcmTokenLastUpdateTimestampAsync(context: Context, timestamp: Long) {
-        Timber.d(Settings::setFcmTokenLastUpdateTimestampAsync.name)
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putLong(this.SETTINGS_FCM_TOKEN_UPDATE_TIMESTAMP, timestamp)
-            .apply()
-    }
-
-    fun setSIM1PhoneNumber(context: Context, owner: String?) {
-        Timber.d(Settings::setSIM1PhoneNumber.name)
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putString(this.SETTINGS_SIM1_PHONE_NUMBER, owner)
-            .apply()
-    }
-
-    fun setSIM2PhoneNumber(context: Context, owner: String?) {
-        Timber.d(Settings::setSIM2PhoneNumber.name)
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putString(this.SETTINGS_SIM2_PHONE_NUMBER, owner)
-            .apply()
-    }
 
     fun isIncomingMessageEnabled(context: Context, sim: String): Boolean {
         var setting = this.SETTINGS_SIM1_INCOMING_ACTIVE
@@ -130,6 +138,7 @@ object Settings {
     }
 
     fun isIncomingCallEventsEnabled(context: Context, sim: String): Boolean {
+        if (SmsAccess.play) return false
         var setting = this.SETTINGS_SIM1_INCOMING_CALL_ACTIVE
         if (sim == Constants.SIM2) {
             setting = this.SETTINGS_SIM2_INCOMING_CALL_ACTIVE
@@ -143,6 +152,7 @@ object Settings {
     }
 
     fun setIncomingCallEventsEnabled(context: Context, sim: String, enabled: Boolean) {
+        if (SmsAccess.play) return
         var setting = this.SETTINGS_SIM1_INCOMING_CALL_ACTIVE
         if (sim == Constants.SIM2) {
             setting = this.SETTINGS_SIM2_INCOMING_CALL_ACTIVE
@@ -156,8 +166,6 @@ object Settings {
 
 
     fun isDebugLogEnabled(context: Context) : Boolean {
-        Timber.d(Settings::isDebugLogEnabled.name)
-
         return PreferenceManager
             .getDefaultSharedPreferences(context)
             .getBoolean(this.SETTINGS_DEBUG_LOG_ENABLED, false)
@@ -180,9 +188,6 @@ object Settings {
             .putBoolean(this.SETTINGS_SIM1_INCOMING_ACTIVE, status)
             .apply()
 
-        if (status) {
-            recordMmsForwardingActivated(context, Constants.SIM1)
-        }
     }
 
     fun setEncryptReceivedMessages(context: Context, status: Boolean) {
@@ -230,9 +235,6 @@ object Settings {
             .putBoolean(this.SETTINGS_SIM2_INCOMING_ACTIVE, status)
             .apply()
 
-        if (status) {
-            recordMmsForwardingActivated(context, Constants.SIM2)
-        }
     }
 
 
@@ -241,16 +243,11 @@ object Settings {
         if (sim == Constants.SIM2) {
             setting = this.SETTINGS_SIM2_ACTIVE
         }
-        var activeStatus = PreferenceManager
+        val activeStatus = PreferenceManager
             .getDefaultSharedPreferences(context)
             .getBoolean(setting,true)
 
-        if (sim == Constants.SIM2) {
-            activeStatus = activeStatus && isDualSIM(context)
-        }
-
-        Timber.d("SETTINGS_${sim}_ACTIVE: [$activeStatus]")
-        return activeStatus
+        return activeStatus && getPhoneNumber(context, sim).isNotBlank()
     }
 
     fun setActiveStatusAsync(context: Context, status: Boolean, sim: String) {
@@ -266,48 +263,23 @@ object Settings {
             .putBoolean(setting, status)
             .apply()
 
-        if (status) {
-            recordMmsForwardingActivated(context, sim)
-        }
     }
 
     fun isLoggedIn(context: Context): Boolean {
-       return getApiKey(context) != null && hasOwner(context)
+       return CloudSession.id(context) != null
     }
 
     fun isDualSIM(context: Context): Boolean {
         return getSIM1PhoneNumber(context) != "" && getSIM2PhoneNumber(context) != ""
     }
 
-    private fun getApiKey(context: Context): String?{
-        Timber.d(Settings::getApiKey.name)
-
-        val apiKey = PreferenceManager
-            .getDefaultSharedPreferences(context)
-            .getString(this.SETTINGS_API_KEY,null)
-
-        Timber.d("SETTINGS_API_KEY: [$apiKey]")
-        return apiKey
-    }
-
-    fun getApiKeyOrDefault(context:Context): String {
-        return getApiKey(context) ?: ""
-    }
+    fun getApiKeyOrDefault(context:Context) = prefs(context).getString(SETTINGS_API_KEY, null).orEmpty()
 
     fun isCharging(context: Context): Boolean {
         val myBatteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
         return myBatteryManager.isCharging
     }
 
-    fun setUserID(context:Context, userID: String?) {
-        Timber.d(Settings::setUserID.name)
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putString(this.SETTINGS_USER_ID, userID)
-            .apply()
-    }
-
-    // getUserID don't log here as this will create recursion on the LogTail sink
     fun getUserID(context:Context): String  {
         val userID = PreferenceManager
             .getDefaultSharedPreferences(context)
@@ -316,58 +288,11 @@ object Settings {
     }
 
     fun getServerUrlOrDefault(context:Context): URI {
-        val urlString = getServerUrl(context) ?: "https://api.httpsms.com"
+        val urlString = prefs(context).getString(SETTINGS_SERVER_URL, null) ?: "https://api.httpsms.com"
         return URI(urlString)
     }
 
-    private fun getServerUrl(context: Context): String? {
-        Timber.d(Settings::getServerUrl.name)
-
-        val serverUrl = PreferenceManager
-            .getDefaultSharedPreferences(context)
-            .getString(this.SETTINGS_SERVER_URL,null)
-
-        Timber.d("SETTINGS_SERVER_URL: [$serverUrl]")
-        return serverUrl
-    }
-
-    fun setServerUrlAsync(context: Context, serverURL: String?) {
-        Timber.d(Settings::SETTINGS_SERVER_URL.name)
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putString(this.SETTINGS_SERVER_URL, serverURL)
-            .apply()
-    }
-
-    fun setApiKeyAsync(context: Context, apiKey: String?) {
-        Timber.d(Settings::setApiKeyAsync.name)
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putString(this.SETTINGS_API_KEY, apiKey)
-            .apply()
-    }
-
-    fun getFcmToken(context: Context): String?{
-        Timber.d(Settings::getFcmToken.name)
-
-        val activeStatus = PreferenceManager
-            .getDefaultSharedPreferences(context)
-            .getString(this.SETTINGS_FCM_TOKEN,null)
-
-        Timber.d("SETTINGS_FCM_TOKEN: [$activeStatus]")
-        return activeStatus
-    }
-
-    fun setFcmTokenAsync(context: Context, apiKey: String) {
-        Timber.d(Settings::setApiKeyAsync.name)
-
-        PreferenceManager.getDefaultSharedPreferences(context)
-            .edit()
-            .putString(this.SETTINGS_FCM_TOKEN, apiKey)
-            .apply()
-    }
+    fun getFcmToken(context: Context) = prefs(context).getString(SETTINGS_FCM_TOKEN, null)
 
     fun getHeartbeatTimestamp(context: Context): Long {
         Timber.d(Settings::getHeartbeatTimestamp.name)
@@ -545,8 +470,8 @@ object Settings {
 
     @Synchronized
     fun getMmsForwardingEnabledAtMillis(context: Context, sim: String): Long {
-        return PreferenceManager.getDefaultSharedPreferences(context)
-            .getLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", 0L)
+        return maxOf(CloudSession.startedAt(context), prefs(context)
+            .getLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", 0L))
     }
 
     @Synchronized
@@ -555,8 +480,6 @@ object Settings {
         prefs.edit()
             .putLong("${this.SETTINGS_MMS_FORWARDING_ENABLED_AT_PREFIX}$sim", nowMillis)
             .apply()
-        val latest = MmsInboxReader.getLatestInboxMmsId(context, subscriptionId = -1)
-        advanceMmsSimBaselineId(context, sim = sim, latestMmsId = latest)
     }
 
     @Synchronized
@@ -565,10 +488,7 @@ object Settings {
     }
 
     fun getAccountFingerprint(context: Context): String {
-        return MmsParser.computeAccountFingerprint(
-            serverUrl = getServerUrlOrDefault(context).toString(),
-            apiKey = getApiKeyOrDefault(context)
-        )
+        return CloudSession.id(context).orEmpty()
     }
 
     @Synchronized

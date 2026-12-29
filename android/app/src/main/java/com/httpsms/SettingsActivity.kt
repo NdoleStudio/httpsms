@@ -1,6 +1,5 @@
 package com.httpsms
 
-import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -23,45 +22,30 @@ class SettingsActivity : AppCompatActivity() {
             HttpSmsTheme {
                 SettingsScreen(
                     viewModel = viewModel,
-                    onBackClick = { onBackClicked() },
+                    onBackClick = { finish() },
                     onLogoutClick = { onLogoutClick() }
                 )
             }
         }
     }
 
-    private fun onBackClicked() {
-        Timber.d("back button clicked")
-        redirectToMain()
-    }
-
-    private fun redirectToMain() {
-        finish()
-        val switchActivityIntent = Intent(this, MainActivity::class.java)
-        startActivity(switchActivityIntent)
+    override fun onResume() {
+        super.onResume()
+        if (!CloudSession.connected(this)) finish()
     }
 
     private fun onLogoutClick() {
         Timber.d("logout button clicked")
         MaterialAlertDialogBuilder(this)
             .setTitle("Confirm")
-            .setMessage("Are you sure you want to logout of the httpSMS App?")
+            .setMessage("Disconnect Cloud? Your messages and default SMS app won't change.")
             .setNeutralButton("Cancel"){ _, _ -> Timber.d("logout dialog canceled") }
             .setPositiveButton("Logout"){_, _ ->
                 Timber.d("logging out user")
-                viewModel.logout(this) {
-                    redirectToLogin()
-                }
+                CloudSession.logout(this)
+                finish()
             }
             .show()
     }
 
-    private fun redirectToLogin():Boolean {
-        if (Settings.isLoggedIn(this)) {
-            return false
-        }
-        val switchActivityIntent = Intent(this, LoginActivity::class.java)
-        startActivity(switchActivityIntent)
-        return true
-    }
 }

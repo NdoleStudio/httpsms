@@ -3,7 +3,7 @@ package com.httpsms.ui.settings
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import com.httpsms.Constants
-import com.httpsms.ReceivedReceiver
+import com.httpsms.CloudSession
 import com.httpsms.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,12 +30,12 @@ class SettingsViewModel : ViewModel() {
     fun initialize(context: Context) {
         _uiState.value = SettingsUiState(
             isDebugLogEnabled = Settings.isDebugLogEnabled(context),
-            phoneNumberSIM1 = Settings.getSIM1PhoneNumber(context) ?: "",
+            phoneNumberSIM1 = Settings.getSIM1PhoneNumber(context),
             isIncomingSIM1Enabled = Settings.isIncomingMessageEnabled(context, Constants.SIM1),
             isActiveSIM1 = Settings.getActiveStatus(context, Constants.SIM1),
             isIncomingCallEventsSIM1Enabled = Settings.isIncomingCallEventsEnabled(context, Constants.SIM1),
-            isDualSim = Settings.isDualSIM(context),
-            phoneNumberSIM2 = Settings.getSIM2PhoneNumber(context) ?: "",
+            isDualSim = Settings.getSIM2PhoneNumber(context).isNotEmpty(),
+            phoneNumberSIM2 = Settings.getSIM2PhoneNumber(context),
             isIncomingSIM2Enabled = Settings.isIncomingMessageEnabled(context, Constants.SIM2),
             isActiveSIM2 = Settings.getActiveStatus(context, Constants.SIM2),
             isIncomingCallEventsSIM2Enabled = Settings.isIncomingCallEventsEnabled(context, Constants.SIM2),
@@ -51,31 +51,37 @@ class SettingsViewModel : ViewModel() {
 
     fun setIncomingSIM1Enabled(context: Context, enabled: Boolean) {
         Settings.setIncomingActiveSIM1(context, enabled)
+        CloudSession.settingsChanged(context)
         _uiState.value = _uiState.value.copy(isIncomingSIM1Enabled = enabled)
     }
 
     fun setActiveSIM1(context: Context, enabled: Boolean) {
         Settings.setActiveStatusAsync(context, enabled, Constants.SIM1)
+        CloudSession.settingsChanged(context)
         _uiState.value = _uiState.value.copy(isActiveSIM1 = enabled)
     }
 
     fun setIncomingCallEventsSIM1Enabled(context: Context, enabled: Boolean) {
         Settings.setIncomingCallEventsEnabled(context, Constants.SIM1, enabled)
+        CloudSession.settingsChanged(context)
         _uiState.value = _uiState.value.copy(isIncomingCallEventsSIM1Enabled = enabled)
     }
 
     fun setIncomingSIM2Enabled(context: Context, enabled: Boolean) {
         Settings.setIncomingActiveSIM2(context, enabled)
+        CloudSession.settingsChanged(context)
         _uiState.value = _uiState.value.copy(isIncomingSIM2Enabled = enabled)
     }
 
     fun setActiveSIM2(context: Context, enabled: Boolean) {
         Settings.setActiveStatusAsync(context, enabled, Constants.SIM2)
+        CloudSession.settingsChanged(context)
         _uiState.value = _uiState.value.copy(isActiveSIM2 = enabled)
     }
 
     fun setIncomingCallEventsSIM2Enabled(context: Context, enabled: Boolean) {
         Settings.setIncomingCallEventsEnabled(context, Constants.SIM2, enabled)
+        CloudSession.settingsChanged(context)
         _uiState.value = _uiState.value.copy(isIncomingCallEventsSIM2Enabled = enabled)
     }
 
@@ -96,22 +102,4 @@ class SettingsViewModel : ViewModel() {
         _uiState.value = _uiState.value.copy(isEncryptReceivedMessagesEnabled = enabled)
     }
 
-    fun logout(context: Context, onLogoutComplete: () -> Unit) {
-        Settings.setApiKeyAsync(context, null)
-        Settings.setSIM1PhoneNumber(context, null)
-        Settings.setSIM2PhoneNumber(context, null)
-        Settings.setActiveStatusAsync(context, true, Constants.SIM1)
-        Settings.setActiveStatusAsync(context, true, Constants.SIM2)
-        Settings.setIncomingActiveSIM1(context, true)
-        Settings.setIncomingActiveSIM2(context, true)
-        Settings.setUserID(context, null)
-        Settings.setEncryptionKey(context, null)
-        Settings.setEncryptReceivedMessages(context, false)
-        Settings.setFcmTokenLastUpdateTimestampAsync(context, 0)
-        Settings.setIncomingCallEventsEnabled(context, Constants.SIM1, false)
-        Settings.setIncomingCallEventsEnabled(context, Constants.SIM2, false)
-        Settings.clearPendingMmsRecords(context)
-        ReceivedReceiver.cancelPendingMmsWork(context)
-        onLogoutComplete()
-    }
 }

@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -69,7 +70,7 @@ fun SettingsScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("App Settings") },
+                title = { Text("Cloud Settings") },
                 navigationIcon = {
                     IconButton(onClick = onBackClick) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -90,32 +91,28 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp)
         ) {
-            // SIM 1 Settings
-            OutlinedTextField(
-                value = uiState.phoneNumberSIM1,
-                onValueChange = { },
-                label = { Text(stringResource(id = R.string.settings_sim1)) },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = false
-            )
-
-            SwitchSetting(
-                text = stringResource(id = R.string.settings_outgoing_messages_sim1),
-                checked = uiState.isActiveSIM1,
-                onCheckedChange = { viewModel.setActiveSIM1(context, it) }
-            )
-
-            SwitchSetting(
-                text = stringResource(id = R.string.settings_incoming_messages_sim1),
-                checked = uiState.isIncomingSIM1Enabled,
-                onCheckedChange = { viewModel.setIncomingSIM1Enabled(context, it) }
-            )
-
-            SwitchSetting(
-                text = stringResource(id = R.string.enable_incoming_call_events_sim1),
-                checked = uiState.isIncomingCallEventsSIM1Enabled,
-                onCheckedChange = { viewModel.setIncomingCallEventsSIM1Enabled(context, it) }
-            )
+            if (uiState.phoneNumberSIM1.isNotEmpty()) {
+                OutlinedTextField(
+                    value = uiState.phoneNumberSIM1,
+                    onValueChange = { },
+                    label = { Text(stringResource(id = R.string.settings_sim1)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = false
+                )
+                SwitchSetting(
+                    text = stringResource(id = R.string.settings_outgoing_messages_sim1),
+                    checked = uiState.isActiveSIM1,
+                    onCheckedChange = { viewModel.setActiveSIM1(context, it) }
+                )
+                SwitchSetting(
+                    text = stringResource(id = R.string.settings_incoming_messages_sim1),
+                    checked = uiState.isIncomingSIM1Enabled,
+                    onCheckedChange = { viewModel.setIncomingSIM1Enabled(context, it) }
+                )
+                CallSetting("SIM1", uiState.isIncomingCallEventsSIM1Enabled) {
+                    viewModel.setIncomingCallEventsSIM1Enabled(context, it)
+                }
+            }
 
             if (uiState.isDualSim) {
                 Spacer(modifier = Modifier.height(16.dp))
@@ -140,17 +137,16 @@ fun SettingsScreen(
                     onCheckedChange = { viewModel.setIncomingSIM2Enabled(context, it) }
                 )
 
-                SwitchSetting(
-                    text = stringResource(id = R.string.enable_sim2_incoming_call_events),
-                    checked = uiState.isIncomingCallEventsSIM2Enabled,
-                    onCheckedChange = { viewModel.setIncomingCallEventsSIM2Enabled(context, it) }
-                )
+                CallSetting("SIM2", uiState.isIncomingCallEventsSIM2Enabled) {
+                    viewModel.setIncomingCallEventsSIM2Enabled(context, it)
+                }
             }
 
             Spacer(modifier = Modifier.height(16.dp))
 
             OutlinedTextField(
                 value = uiState.encryptionKey,
+                visualTransformation = PasswordVisualTransformation(),
                 onValueChange = { viewModel.setEncryptionKey(context, it) },
                 label = { Text(stringResource(id = R.string.encryption_key)) },
                 modifier = Modifier.fillMaxWidth()

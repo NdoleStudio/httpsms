@@ -15,8 +15,6 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 import java.net.URL
-import java.util.logging.Level
-import java.util.logging.Logger.getLogger
 
 
 enum class ReceiveResult {
@@ -25,23 +23,39 @@ enum class ReceiveResult {
     RETRYABLE_ERROR
 }
 
-class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
+class HttpSmsApiService private constructor(
+    private val apiKey: String,
+    private val baseURL: URI,
+    allowed: () -> Boolean,
+    rejected: () -> Unit
+) {
     private val apiKeyHeader = "x-api-key"
     private val clientVersionHeader = "X-Client-Version"
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val client = OkHttpClient.Builder().retryOnConnectionFailure(true).build()
-
-    init {
-        getLogger(OkHttpClient::class.java.name).level = Level.FINE
-    }
+    private val client = sharedClient.newBuilder().addInterceptor { chain ->
+        if (!allowed()) throw IOException("Cloud session no longer active")
+        val request = chain.request()
+        val response = chain.proceed(request)
+        if (request.header(apiKeyHeader) != null && response.code in setOf(401, 403)) rejected()
+        response
+    }.build()
 
     companion object {
-        fun create(context: Context): HttpSmsApiService {
-            return HttpSmsApiService(
-                Settings.getApiKeyOrDefault(context),
-                Settings.getServerUrlOrDefault(context)
-            )
+        private val sharedClient = OkHttpClient()
+
+        fun create(context: Context, sessionId: String? = CloudSession.id(context)): HttpSmsApiService {
+            val app = context.applicationContext
+            return synchronized(CloudSession) {
+                HttpSmsApiService(
+                    Settings.getApiKeyOrDefault(app), Settings.getServerUrlOrDefault(app),
+                    { CloudSession.accepts(app, sessionId) && CloudSession.enabled(app) },
+                    { CloudSession.reject(app, sessionId) }
+                )
+            }
         }
+
+        internal fun registration(config: CloudConfig, allowed: () -> Boolean) =
+            HttpSmsApiService(config.key, config.server, allowed) {}
 
         fun classifyReceiveStatusCode(statusCode: Int): ReceiveResult {
             return when (statusCode) {
@@ -64,7 +78,7 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
             val payload = ResponseMessage.fromJson(response.body!!.string())?.data
             if (payload == null) {
                 response.close()
-                Timber.e("cannot decode payload [${response.body}]")
+                Timber.e("cannot decode payload")
                 return null
             }
             response.close()
@@ -105,13 +119,13 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
         val response = try {
             client.newCall(request).execute()
         } catch (e: Exception) {
-            Timber.e(e, "Exception while sending received message request")
+            Timber.e("Could not forward incoming message")
             return ReceiveResult.RETRYABLE_ERROR
         }
 
         val result = classifyReceiveStatusCode(response.code)
         if (result != ReceiveResult.SUCCESS) {
-            Timber.e("error response [${response.body.string()}] with code [${response.code}] while receiving message")
+            Timber.e("Receive failed: ${response.code}")
             response.close()
             return result
         }
@@ -122,6 +136,7 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
     }
 
     fun sendMissedCallEvent(sim: String, from: String, to: String, timestamp: String): Boolean {
+        if (SmsAccess.play) return false
         val body = """
             {
               "sim": "$sim",
@@ -140,13 +155,12 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
 
         val response = client.newCall(request).execute()
         if (!response.isSuccessful) {
-            Timber.e("error response [${response.body?.string()}] with code [${response.code}] while sending missed call event [${body}]")
+            Timber.e("Call event failed: ${response.code}")
             response.close()
             return response.code in 400..499
         }
 
         response.close()
-        Timber.i("missed call from [${from}] to [${to}] sent successfully with timestamp [${timestamp}]" )
         return true
     }
 
@@ -167,13 +181,12 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
 
         val response = client.newCall(request).execute()
         if (!response.isSuccessful) {
-            Timber.e("error response [${response.body?.string()}] with code [${response.code}] while sending heartbeat [$body] for phone numbers [${phoneNumbers.joinToString()}]")
+            Timber.e("Heartbeat failed: ${response.code}")
             response.close()
             return false
         }
 
         response.close()
-        Timber.i( "heartbeat stored successfully for phone numbers [${phoneNumbers.joinToString()}]" )
         return true
     }
 
@@ -232,7 +245,7 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
                 return Pair(tempFile, body.contentType())
             }
         } catch (e: Exception) {
-            Timber.e(e, "Exception while download attachment")
+            Timber.e("Could not download attachment")
             return Pair(null, null)
         }
     }
@@ -266,7 +279,7 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
         }
 
         if (!response.isSuccessful) {
-            Timber.e("error response [${response.body.string()}] with code [${response.code}] while sending [${event}] event [${body}] for message with ID [${messageId}]")
+            Timber.e("Status update failed: ${response.code}")
             response.close()
             return false
         }
@@ -276,7 +289,7 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
         return true
     }
 
-    fun updateFcmToken(phoneNumber: String, sim: String, fcmToken: String): Triple<Phone?, String?, String?> {
+    internal fun updateFcmToken(phoneNumber: String, sim: String, fcmToken: String): Triple<Phone?, String?, String?> {
         val body = """
             {
               "fcm_token": "$fcmToken",
@@ -293,23 +306,18 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
             .build()
 
         try {
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Timber.e("error response [${response.body?.string()}] with code [${response.code}] while updating FCM token [$fcmToken] with apiKey [$apiKey]")
-                response.close()
-                if (response.code == 401) {
-                    Timber.e("invalid API key [$apiKey]")
-                    return Triple(null, "Cannot validate the API key. Check if it is correct and try again.", null)
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    if (response.code in 400..499 && response.code !in setOf(408, 429)) {
+                        return Triple(null, "Registration rejected", null)
+                    }
+                    return Triple(null, null, "Registration unavailable")
                 }
-                return Triple(null,null, "Cannot login to the server, Make sure the phone number is in international format e.g +18005550100")
+                val payload = ResponsePhone.fromJson(response.body.string())?.data
+                return Triple(payload, null, null)
             }
-
-            Timber.i("FCM token submitted correctly with API key [$apiKey] and server url [$baseURL]" )
-            val payload = ResponsePhone.fromJson(response.body!!.string())?.data
-            response.close()
-            return Triple(payload, null, null)
         } catch (ex: Exception) {
-            return Triple(null, null, ex.message)
+            return Triple(null, null, "Registration unavailable")
         }
     }
 

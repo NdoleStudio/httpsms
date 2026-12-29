@@ -37,11 +37,13 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.httpsms.R
+import com.httpsms.SmsAccess
 import com.httpsms.ui.theme.Blue500
 import com.httpsms.ui.theme.Pink500
 
@@ -71,6 +73,14 @@ fun LoginScreen(
 
         Spacer(modifier = Modifier.height(32.dp))
 
+        Text("Cloud is optional. Enabled SIMs can forward new incoming messages and pictures to your server and receive remote send requests. Your history and messages composed on this phone stay on the device.")
+        if (!SmsAccess.play) {
+            Text("Cloud can continue to use these SIMs when another app is your default SMS app.")
+        }
+        if (uiState.reconnect) {
+            Text("Cloud paused. Check your SIMs and sign in again.", color = MaterialTheme.colorScheme.error)
+        }
+        Spacer(modifier = Modifier.height(16.dp))
         val annotatedString = buildAnnotatedString {
             val text = stringResource(id = R.string.get_your_api_key)
             val linkText = "httpsms.com/settings"
@@ -112,6 +122,7 @@ fun LoginScreen(
 
         OutlinedTextField(
             value = uiState.apiKey,
+            visualTransformation = PasswordVisualTransformation(),
             onValueChange = { viewModel.onApiKeyChange(it) },
             label = { Text(stringResource(id = R.string.text_area_api_key)) },
             modifier = Modifier.fillMaxWidth(),
@@ -146,10 +157,10 @@ fun LoginScreen(
                 keyboardType = KeyboardType.Phone,
                 imeAction = ImeAction.Done
             ),
-            enabled = !uiState.isLoading
+            enabled = !uiState.isLoading && 0 in uiState.subscriptions
         )
 
-        if (uiState.isDualSim) {
+        if (1 in uiState.subscriptions) {
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(
                 value = uiState.phoneNumberSIM2,
@@ -200,7 +211,7 @@ fun LoginScreen(
                 tint = Color.White
             )
             Text(
-                text = stringResource(id = R.string.sign_in_button),
+                text = if (uiState.subscriptions.isEmpty()) "Set up SIM access" else stringResource(id = R.string.sign_in_button),
                 color = Color.White,
                 fontSize = 18.sp
             )

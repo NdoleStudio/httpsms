@@ -95,6 +95,7 @@ fun MainScreen(
         if (!uiState.isSmsPermissionGranted || !uiState.isBatteryOptimizationDisabled) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 if (!uiState.isSmsPermissionGranted) {
+                    Text("Cloud paused. Check your SIMs and grant messaging access.")
                     Button(
                         onClick = onSmsPermissionClick,
                         modifier = Modifier.align(Alignment.CenterHorizontally),
@@ -148,7 +149,7 @@ fun MainScreen(
             Button(
                 onClick = onHeartbeatClick,
                 modifier = Modifier.fillMaxWidth(),
-                enabled = !uiState.isHeartbeatLoading,
+                enabled = !uiState.isHeartbeatLoading && (uiState.isActiveSIM1 || uiState.isActiveSIM2),
                 colors = ButtonDefaults.buttonColors(containerColor = Blue500),
                 contentPadding = PaddingValues(horizontal = 32.dp, vertical = 16.dp)
             ) {
