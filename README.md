@@ -78,8 +78,10 @@ client.Messages.Send(context.Background(), &httpsms.MessageSendParams{
 
 ## Android App
 
-[The Android App](https://apk.httpsms.com/HttpSms.apk) is a native application built using Kotlin with material design principles.
-This app must be installed on an Android phone before you can start sending and receiving SMS messages.
+On Android 9 or newer, make httpSMS your default SMS app to send and receive texts and pictures without an account. Connect to Cloud only if you want to use the API gateway.
+
+- **[Direct APK](https://apk.httpsms.com/HttpSms.apk):** Choose **Use Cloud only** to keep your current SMS app and use the gateway. Optional missed-call reporting is available only in this build.
+- **Play build:** Requires httpSMS to be the default SMS app for both messaging and the gateway. It does not request call-log access.
 
 [<img src=".github/ghbadge.png" alt="Get it on GitHub" height="80">](https://github.com/NdoleStudio/httpsms/releases/)
 
@@ -259,7 +261,16 @@ docker compose up --build
 
 ### 8. Build the Android App.
 
-- Before building the Android app in [Android Studio](https://developer.android.com/studio), you need to replace the `google-services.json` file in the `android/app` directory with the file which you got from step 1. You need to do this for the firebase FCM messages to work properly.
+Replace `android/app/google-services.json` with the file from step 1 for Firebase Cloud Messaging. Both builds use `com.httpsms`, so you can install only one at a time.
+
+From `android`, run the command for your build (use `.\gradlew.bat` instead of `./gradlew` on Windows):
+
+| Build | Debug APK | Release APK | Release bundle |
+| --- | --- | --- | --- |
+| Direct | `./gradlew assembleDirectDebug` | `./gradlew assembleDirectRelease` | — |
+| Play | `./gradlew assemblePlayDebug` | `./gradlew assemblePlayRelease` | `./gradlew bundlePlayRelease` |
+
+Find APKs in `app/build/outputs/apk/` and the Play bundle in `app/build/outputs/bundle/playRelease/`. Release artifacts are unsigned by default.
 
 ## Integration Testing
 
