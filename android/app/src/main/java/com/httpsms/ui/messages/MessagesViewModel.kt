@@ -2,14 +2,17 @@ package com.httpsms.ui.messages
 
 import android.content.Context
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.httpsms.IncomingMms
 import com.httpsms.LocalMessage
+import com.httpsms.MessageAlerts
 import com.httpsms.MessageSender
 import com.httpsms.R
+import com.httpsms.key
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,24 +30,70 @@ internal class MessagesViewModel : ViewModel() {
     var resumed by mutableStateOf(false)
     var editor by mutableStateOf<Editor?>(null)
         private set
-    val visibleThread get() = editor?.thread.takeIf { resumed && setup == Setup.Ready }
+    private val drafts = mutableMapOf<Long?, Editor>()
+    var pendingDraft by mutableStateOf<Draft?>(null)
+        private set
+    var visit by mutableIntStateOf(0)
+        private set
+    val visibleThread get() = MessageAlerts.visibleThread?.takeIf {
+        resumed && setup == Setup.Ready && editor?.thread == it && pendingDraft == null
+    }
+
+    fun viewport(latest: LocalMessage?, visibleKey: Any?): Long? {
+        MessageAlerts.display(latest?.takeIf {
+            resumed && setup == Setup.Ready && editor?.thread == it.threadId && pendingDraft == null &&
+                visibleKey == key(it.mms, it.id)
+        })
+        return visibleThread
+    }
 
     fun access(next: Setup) {
-        if (setup == Setup.Ready && next != Setup.Ready) inbox()
+        if (setup == Setup.Ready && next != Setup.Ready) {
+            MessageAlerts.display(null)
+            editor = null
+            drafts.clear()
+            pendingDraft = null
+        }
         setup = next
     }
 
     fun inbox() {
+        MessageAlerts.display(null)
+        pendingDraft = null
+        editor?.let { if (it.draft != Draft() || it.busy) drafts[it.thread] = it }
         editor = null
     }
 
-    fun open(thread: Long?, initial: Draft = Draft()) {
-        editor = Editor(thread, initial)
+    fun open(thread: Long?, initial: Draft? = null) {
+        val current = editor
+        val existing = current?.takeIf { it.thread == thread } ?: drafts[thread]
+        if (initial != null && existing != null && existing.draft != Draft()) {
+            MessageAlerts.display(null)
+            pendingDraft = initial
+            return
+        }
+        inbox()
+        visit++
+        editor = drafts.remove(thread) ?: Editor(thread, initial ?: Draft())
+    }
+
+    fun resolveReplacement(replace: Boolean) {
+        val draft = pendingDraft ?: return
+        pendingDraft = null
+        if (!replace) return
+        inbox()
+        drafts.remove(null)
+        editor = Editor(null, draft)
     }
 
     fun sent(source: Editor, thread: Long) {
+        drafts.remove(source.thread, source)
         if (editor !== source || setup != Setup.Ready) return
-        if (source.thread != thread) open(thread) else source.draft = Draft()
+        source.draft = Draft()
+        if (source.thread != thread) {
+            editor = null
+            open(thread)
+        }
     }
 
     fun send(context: Context, source: Editor, draft: Draft, sim: Int) {

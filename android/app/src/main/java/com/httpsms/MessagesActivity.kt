@@ -106,7 +106,7 @@ class MessagesActivity : ComponentActivity() {
 
     override fun onPause() {
         model.resumed = false
-        MessageAlerts.visibleThread = null
+        MessageAlerts.display(null)
         PreferenceManager.getDefaultSharedPreferences(this).unregisterOnSharedPreferenceChangeListener(changes)
         super.onPause()
     }

@@ -72,6 +72,7 @@
     <string name="group_read_only">Group messages are read-only.</string>
     <string name="read_only">You cannot reply to this sender.</string>
     <string name="replace_draft">Replace your draft with this failed message?</string>
+    <string name="replace_new_message">Replace your unsent new message and any attached picture?</string>
     <string name="replace">Replace draft</string>
     <string name="today">Today</string>
     <string name="failed_at">%1$s · Failed</string>

@@ -53,15 +53,73 @@ class MessagesTest {
     private val message = LocalMessage(1, false, 4, "123", "hello", 100, true, true,
         7, false, false, false, emptyList())
 
-    @Test fun notificationSwitchesThreadsButOnlyVisibleReadyThreadsCanSuppressAlerts() {
+    @Test fun notificationAndLauncherNavigationKeepTheOriginalEditorAndItsDraft() {
+        val model = MessagesViewModel()
+        model.access(Setup.Ready)
+        model.open(4)
+        val original = model.editor!!
+        original.draft = Draft("123", "unsent", selected = 7)
+        model.open(8)
+        assertEquals(Draft(), model.editor!!.draft)
+        model.inbox()
+        model.open(4)
+        assertSame(original, model.editor)
+        assertEquals("unsent", model.editor!!.draft.text)
+        model.open(4)
+        assertSame(original, model.editor)
+        model.open(8)
+        model.access(Setup.Role)
+        model.access(Setup.Ready)
+        model.open(4)
+        assertEquals(Draft(), model.editor!!.draft)
+    }
+
+    @Test fun sendToCannotReplaceAnUnsentNewMessageWithoutConfirmation() {
+        val model = MessagesViewModel()
+        model.access(Setup.Ready)
+        model.open(null, Draft("123", "first"))
+        val original = model.editor!!
+        model.open(null, externalDraft("sms:456?body=next", null))
+        assertSame(original, model.editor)
+        assertEquals("first", model.editor!!.draft.text)
+        model.resolveReplacement(false)
+        assertSame(original, model.editor)
+        model.inbox()
+        model.open(null, Draft("456", "next"))
+        assertNull(model.editor)
+        assertNotNull(model.pendingDraft)
+        model.resolveReplacement(true)
+        assertEquals(Draft("456", "next"), model.editor!!.draft)
+        assertNull(model.pendingDraft)
+        model.open(null, Draft("789", "other"))
+        model.access(Setup.Role)
+        assertNull(model.pendingDraft)
+        model.access(Setup.Ready)
+        model.open(null)
+        assertEquals(Draft(), model.editor!!.draft)
+    }
+
+    @Test fun completedBackgroundSendDoesNotLeaveADuplicateDraft() {
+        val model = MessagesViewModel()
+        model.access(Setup.Ready)
+        model.open(null, Draft("123", "first"))
+        val sending = model.editor!!
+        model.open(8)
+        model.sent(sending, 4)
+        assertEquals(8L, model.editor!!.thread)
+        model.open(null)
+        assertEquals(Draft(), model.editor!!.draft)
+    }
+
+    @Test fun openingAThreadDoesNotSuppressAlertsBeforeLatestRowIsLaidOut() {
         val model = MessagesViewModel()
         model.open(4)
         assertNull(model.visibleThread)
         model.access(Setup.Ready)
         model.resumed = true
-        assertEquals(4L, model.visibleThread)
+        assertNull(model.visibleThread)
         model.open(8)
-        assertEquals(8L, model.visibleThread)
+        assertNull(model.visibleThread)
         model.resumed = false
         assertNull(model.visibleThread)
         model.resumed = true
@@ -70,6 +128,56 @@ class MessagesTest {
         assertNull(model.visibleThread)
         model.access(Setup.Ready)
         assertNull(model.visibleThread)
+    }
+
+    @Test fun scrollingAwayOrShowingStaleRowsDoesNotAcknowledgeOrSuppressANewMessage() {
+        val model = MessagesViewModel()
+        model.access(Setup.Ready)
+        model.resumed = true
+        model.open(4)
+        val newer = message.copy(mms = true, outgoing = false, read = false)
+        assertEquals(4L, model.viewport(message, "sms:1"))
+        assertFalse(shouldAlert(4, MessageAlerts.visibleThread, true, true))
+        assertNull(model.viewport(message, null))
+        assertTrue(shouldAlert(4, MessageAlerts.visibleThread, true, true))
+        assertNull(model.viewport(newer, "sms:1"))
+        assertTrue(shouldAlert(4, MessageAlerts.visibleThread, true, true))
+        assertEquals(4L, model.viewport(newer, "mms:1"))
+        assertFalse(shouldAlert(4, MessageAlerts.visibleThread, true, true))
+        model.open(8)
+        assertNull(MessageAlerts.visibleThread)
+        assertNull(model.viewport(newer, "mms:1"))
+        model.open(4)
+        model.resumed = false
+        assertNull(model.viewport(newer, "mms:1"))
+        assertNull(MessageAlerts.visibleThread)
+    }
+
+    @Test fun anEarlierLayoutCannotAcknowledgeANewArrivalOrCompletedDownload() {
+        val model = MessagesViewModel()
+        model.access(Setup.Ready)
+        model.resumed = true
+        model.open(4)
+        val incoming = message.copy(outgoing = false, read = false)
+        model.viewport(incoming, "sms:1")
+        assertTrue(MessageAlerts.showing(incoming))
+        assertFalse(MessageAlerts.showing(incoming.copy(id = 2)))
+        val mms = incoming.copy(mms = true)
+        assertFalse(MessageAlerts.showing(mms))
+        model.viewport(mms.copy(pending = true), "mms:1")
+        assertFalse(MessageAlerts.showing(mms))
+        model.viewport(mms, "mms:1")
+        assertTrue(MessageAlerts.showing(mms))
+        model.access(Setup.Role)
+        assertFalse(MessageAlerts.showing(mms))
+    }
+
+    @Test fun readBoundaryExcludesRowsInsertedAfterLayoutEvenInTheSameMmsSecond() {
+        val sms = message.copy(id = 8, date = 1456)
+        val picture = message.copy(mms = true, id = 3, date = 1000)
+        assertArrayEquals(arrayOf("4", "1456", "1456", "8"), readBoundary(listOf(picture, sms), false))
+        assertArrayEquals(arrayOf("4", "1", "1", "3"), readBoundary(listOf(picture, sms), true))
+        assertArrayEquals(arrayOf("4", "1", "1", "-1"), readBoundary(listOf(sms), true))
     }
 
     @Test fun staleSendCompletionCannotReplaceNewDraftOrReopenAfterRoleLoss() {

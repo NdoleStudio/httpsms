@@ -9,6 +9,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 internal fun shouldAlert(thread: Long, visible: Long?, local: Boolean, allowed: Boolean) =
     local && allowed && visible != thread
@@ -16,15 +20,41 @@ internal fun shouldAlert(thread: Long, visible: Long?, local: Boolean, allowed: 
 object MessageAlerts {
     private const val CHANNEL = "local.messages"
     private const val TAG = "conversation:"
-    @Volatile var visibleThread: Long? = null
+    private data class VisibleRow(
+        val thread: Long, val key: String, val date: Long, val pending: Boolean, val failed: Boolean
+    )
+
+    private fun LocalMessage.identity() = VisibleRow(threadId, key(mms, id), date, pending, failed)
+    @Volatile private var visible: VisibleRow? = null
+    val visibleThread get() = visible?.thread
+
+    internal fun display(message: LocalMessage?) {
+        visible = message?.identity()
+    }
+
+    internal fun showing(message: LocalMessage) = visible == message.identity()
 
     internal fun show(context: Context, message: LocalMessage) {
-        val thread = message.threadId
-        if (message.read || !context.localAccess()) return
-        if (visibleThread == thread) {
-            MessageStore.markRead(context, thread)
-            return
+        if (message.read || !context.localAccess() || showing(message)) return
+        if (visibleThread != message.threadId) return post(context, message)
+
+        // The provider can notify us before Compose lays out the new row. Give the live
+        // timeline one refresh, but alert if the user has left or is reading older rows.
+        val app = context.applicationContext
+        val identity = message.identity()
+        val id = message.id
+        val mms = message.mms
+        CoroutineScope(Dispatchers.IO).launch {
+            delay(500)
+            runCatching {
+                val fresh = MessageStore.get(app, mms, id)
+                if (fresh != null && !fresh.read && fresh.identity() == identity) post(app, fresh)
+            }
         }
+    }
+
+    private fun post(context: Context, message: LocalMessage) {
+        val thread = message.threadId
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -44,7 +74,7 @@ object MessageAlerts {
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
-        if (shouldAlert(thread, visibleThread, context.localAccess(), manager.areNotificationsEnabled())) {
+        if (shouldAlert(thread, thread.takeIf { showing(message) }, context.localAccess(), manager.areNotificationsEnabled())) {
             manager.notify("$TAG$thread", 0, notification)
         }
     }
@@ -54,7 +84,7 @@ object MessageAlerts {
     }
 
     fun clearAll(context: Context) {
-        visibleThread = null
+        display(null)
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.activeNotifications.filter { it.tag?.startsWith(TAG) == true }.forEach { manager.cancel(it.tag, it.id) }
     }

@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.httpsms.LocalMessage
+import com.httpsms.MessageStore
 import com.httpsms.R
 import com.httpsms.destination
 import com.httpsms.key as messageKey
@@ -83,7 +84,8 @@ internal fun Conversation(model: MessagesViewModel, editor: Editor, history: Win
         Box(Modifier.weight(1f)) {
             if (history != null) {
                 if (rows.isEmpty()) HistoryPlaceholder(history, R.string.empty_conversation)
-                else Timeline(history, !editor.busy, draft != null, { expanded = it }, { row ->
+                else Timeline(model, history, expanded != null || replace != null || model.pendingDraft != null,
+                    !editor.busy, draft != null, { expanded = it }, { row ->
                     if (row.canDownloadAgain()) model.retryDownload(context, editor, row)
                     else row.retryDraft()?.let {
                         if (editor.draft.text.isNotEmpty() || editor.draft.picture != null) replace = it else editor.draft = it
@@ -133,14 +135,41 @@ private fun LocalMessage.day() = Instant.ofEpochMilli(date).atZone(ZoneId.system
 
 @Composable
 private fun Timeline(
-    history: Window, enabled: Boolean, reply: Boolean, show: (Uri) -> Unit, retry: (LocalMessage) -> Unit
+    model: MessagesViewModel, history: Window, obscured: Boolean, enabled: Boolean, reply: Boolean,
+    show: (Uri) -> Unit, retry: (LocalMessage) -> Unit
 ) {
+    val context = LocalContext.current.applicationContext
     val page = history.page
     val rows = page.rows.asReversed()
     val list = rememberLazyListState()
     val latest = rows.first()
-    LaunchedEffect(latest.mms, latest.id) {
-        if (latest.outgoing || list.firstVisibleItemIndex <= 1) list.scrollToItem(0)
+    val latestKey = messageKey(latest.mms, latest.id)
+    var previousKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(latestKey) {
+        val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == list.firstVisibleItemIndex }
+        if (previousKey != null && !list.isScrollInProgress &&
+            (latest.outgoing || anchor?.key == previousKey && list.firstVisibleItemScrollOffset == 0)) {
+            list.scrollToItem(0)
+        }
+        previousKey = latestKey
+    }
+    val bottomKey by remember(list) {
+        derivedStateOf {
+            if (list.canScrollBackward || list.isScrollInProgress) null
+            else list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 && it.size > 0 }?.key
+        }
+    }
+    val visibleKey = bottomKey.takeIf { model.resumed && !obscured }
+    DisposableEffect(latest, visibleKey) {
+        model.viewport(latest, visibleKey)
+        onDispose { model.viewport(null, null) }
+    }
+    val unread = rows.any { !it.read && !it.pending }
+    LaunchedEffect(latestKey, latest.pending, latest.failed, visibleKey, unread) {
+        if (visibleKey != latestKey) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            runCatching { MessageStore.markRead(context, page.rows) }
+        }
     }
     LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {

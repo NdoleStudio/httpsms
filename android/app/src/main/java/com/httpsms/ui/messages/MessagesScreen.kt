@@ -86,8 +86,20 @@ internal fun MessagesScreen(
             if (state != Setup.Ready) {
                 SetupScreen(state, onAccess, onSettings, onCloud)
             } else {
+                if (model.pendingDraft != null) {
+                    AlertDialog(
+                        onDismissRequest = { model.resolveReplacement(false) },
+                        title = { Text(stringResource(R.string.replace_new_message)) },
+                        confirmButton = {
+                            TextButton({ model.resolveReplacement(true) }) { Text(stringResource(R.string.replace)) }
+                        },
+                        dismissButton = {
+                            TextButton({ model.resolveReplacement(false) }) { Text(stringResource(android.R.string.cancel)) }
+                        }
+                    )
+                }
                 val editor = model.editor
-                key(editor) {
+                key(editor, model.visit) {
                     if (editor == null) {
                         Inbox(rememberHistory(model, null, contacts, onAccessChanged), connected, reconnect,
                             offerAlerts && !dismissed, contacts, onAlerts, { dismissed = true }, onContacts,

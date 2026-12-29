@@ -12,7 +12,6 @@ import android.telephony.SubscriptionManager
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import com.httpsms.LocalMessage
-import com.httpsms.MessageAlerts
 import com.httpsms.MessageStore
 import com.httpsms.SmsAccess
 import com.httpsms.localAccess
@@ -65,11 +64,9 @@ internal fun rememberHistory(
         }
         onDispose {
             resolver.unregisterContentObserver(observer)
-            MessageAlerts.visibleThread = null
         }
     }
     LaunchedEffect(window) {
-        var first = true
         snapshotFlow { window.limit to window.revision }.conflate().collect { (limit, _) ->
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -86,17 +83,6 @@ internal fun rememberHistory(
                 return@collect
             }
             window.page = result
-            if (thread != null && model.visibleThread == thread && !result.failed && result.rows.isNotEmpty()) {
-                MessageAlerts.visibleThread = thread
-                if (first || result.rows.any { !it.read && !it.pending }) {
-                    first = false
-                    withContext(Dispatchers.IO) {
-                        runCatching {
-                            if (MessageAlerts.visibleThread == thread) MessageStore.markRead(context, thread)
-                        }
-                    }
-                }
-            } else MessageAlerts.visibleThread = null
         }
     }
     return window

@@ -18,9 +18,18 @@ internal fun Context.localAccess() = SmsAccess.isDefault(this) &&
     checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
 
 internal fun readSelection(mms: Boolean): String {
-    val unread = "thread_id = ? AND (read = 0 OR seen = 0)"
+    val unread = "thread_id = ? AND (read = 0 OR seen = 0) AND (date < ? OR (date = ? AND _id <= ?))"
     return if (!mms) unread else
         "$unread AND (m_type != ${PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND} OR st = ${MessageStore.DOWNLOAD_FAILED})"
+}
+
+// A provider insert can race a previously rendered page. MMS dates have only second precision.
+internal fun readBoundary(rows: List<LocalMessage>, mms: Boolean): Array<String> {
+    val latest = rows.last()
+    val unit = if (mms) 1000L else 1L
+    val date = latest.date / unit
+    val lastId = rows.lastOrNull { it.mms == mms && it.date / unit == date }?.id ?: -1L
+    return arrayOf(latest.threadId.toString(), date.toString(), date.toString(), lastId.toString())
 }
 
 internal fun threadPreviews(
@@ -171,14 +180,15 @@ object MessageStore {
             group = groupRecipients(outgoing, to, cc))
     }
 
-    fun markRead(context: Context, threadId: Long) {
-        if (!context.localAccess()) return
+    fun markRead(context: Context, rows: List<LocalMessage>) {
+        val latest = rows.lastOrNull() ?: return
         for (uri in listOf(Sms.CONTENT_URI, Mms.CONTENT_URI)) {
-            if (!context.localAccess()) return
+            if (!context.localAccess() || !MessageAlerts.showing(latest)) return
+            val mms = uri == Mms.CONTENT_URI
             context.contentResolver.update(uri, contentValuesOf("read" to 1, "seen" to 1),
-                readSelection(uri == Mms.CONTENT_URI), arrayOf(threadId.toString()))
+                readSelection(mms), readBoundary(rows, mms))
         }
-        MessageAlerts.clear(context, threadId)
+        if (MessageAlerts.showing(latest)) MessageAlerts.clear(context, latest.threadId)
     }
 
     internal fun insertSms(context: Context, sub: Int, sender: String, body: String, sent: Long, now: Long): Long {
