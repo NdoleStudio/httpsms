@@ -1,7 +1,6 @@
 package com.httpsms.ui.main
 
 import android.telephony.PhoneNumberUtils
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,7 +22,6 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
@@ -35,14 +33,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.httpsms.R
-import com.httpsms.ui.theme.Blue500
 import com.httpsms.ui.theme.Pink500
 import java.util.Locale
 
@@ -63,19 +59,12 @@ fun MainScreen(
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(modifier = Modifier.height(64.dp))
-
-        Image(
-            painter = painterResource(id = R.drawable.logo_cropped),
-            contentDescription = stringResource(id = R.string.img_http_sms_logo),
-            modifier = Modifier
-                .width(147.dp)
-                .height(92.dp)
-        )
-
-        Spacer(modifier = Modifier.height(24.dp))
+        Text(stringResource(R.string.app_name), Modifier.fillMaxWidth(),
+            style = MaterialTheme.typography.headlineSmall)
+        Spacer(modifier = Modifier.height(16.dp))
 
         PhoneCard(
+            slot = uiState.firstSlot,
             phoneNumber = uiState.phoneNumberSIM1,
             isActive = uiState.isActiveSIM1,
             refreshTime = uiState.lastHeartbeatTime
@@ -84,6 +73,7 @@ fun MainScreen(
         if (uiState.isDualSim) {
             Spacer(modifier = Modifier.height(24.dp))
             PhoneCard(
+                slot = 2,
                 phoneNumber = uiState.phoneNumberSIM2,
                 isActive = uiState.isActiveSIM2,
                 refreshTime = uiState.lastHeartbeatTime
@@ -150,7 +140,6 @@ fun MainScreen(
                 onClick = onHeartbeatClick,
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !uiState.isHeartbeatLoading && (uiState.isActiveSIM1 || uiState.isActiveSIM2),
-                colors = ButtonDefaults.buttonColors(containerColor = Blue500),
                 contentPadding = PaddingValues(horizontal = 32.dp, vertical = 16.dp)
             ) {
                 Icon(
@@ -161,7 +150,6 @@ fun MainScreen(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     stringResource(id = R.string.send_heartbeat),
-                    color = Color.White,
                     fontSize = 18.sp
                 )
             }
@@ -189,14 +177,13 @@ fun MainScreen(
 
         Button(
             onClick = onSettingsClick,
-            colors = ButtonDefaults.buttonColors(containerColor = Color.Black),
+            colors = ButtonDefaults.filledTonalButtonColors(),
             contentPadding = PaddingValues(horizontal = 32.dp, vertical = 16.dp)
         ) {
-            Icon(Icons.Default.Settings, contentDescription = null, tint = Color.White)
+            Icon(Icons.Default.Settings, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 stringResource(id = R.string.main_app_settings),
-                color = Color.White,
                 fontSize = 18.sp
             )
         }
@@ -207,19 +194,18 @@ fun MainScreen(
 
 @Composable
 fun PhoneCard(
+    slot: Int,
     phoneNumber: String,
     isActive: Boolean,
     refreshTime: String
 ) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
-        ) {
+    Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
+            Text(stringResource(R.string.sim_slot, slot), style = MaterialTheme.typography.labelMedium)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = PhoneNumberUtils.formatNumber(phoneNumber, Locale.getDefault().country) ?: phoneNumber,
-                    fontSize = 28.sp,
+                    fontSize = 21.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.onSurface

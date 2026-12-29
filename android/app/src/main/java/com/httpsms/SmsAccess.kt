@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import kotlinx.coroutines.flow.MutableSharedFlow
 
 internal object AccessPolicy {
     fun allowed(play: Boolean, default: Boolean, granted: Boolean) = granted && (!play || default)
@@ -39,6 +40,7 @@ internal object AccessPolicy {
 
 object SmsAccess {
     val play = BuildConfig.FLAVOR == "play"
+    internal val roleChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     @Suppress("DEPRECATION")
     fun available(context: Context): Boolean = runCatching {

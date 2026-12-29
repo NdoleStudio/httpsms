@@ -1,6 +1,5 @@
 package com.httpsms.ui.login
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,7 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -30,7 +29,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -46,14 +44,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.httpsms.R
 import com.httpsms.SmsAccess
-import com.httpsms.ui.theme.Blue500
-import com.httpsms.ui.theme.Pink500
 
 @Composable
 fun LoginScreen(
     viewModel: LoginViewModel,
     onQrScanClick: () -> Unit,
-    onLoginClick: () -> Unit
+    onLoginClick: () -> Unit,
+    onCancel: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val uriHandler = LocalUriHandler.current
@@ -62,18 +59,12 @@ fun LoginScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+            .padding(horizontal = 22.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(modifier = Modifier.height(64.dp))
-
-        Image(
-            painter = painterResource(id = R.drawable.logo_cropped),
-            contentDescription = stringResource(id = R.string.img_http_sms_logo),
-            modifier = Modifier.size(100.dp)
-        )
-
-        Spacer(modifier = Modifier.height(32.dp))
+        Text(stringResource(R.string.connect_httpsms), Modifier.fillMaxWidth(),
+            style = MaterialTheme.typography.headlineSmall)
+        Spacer(modifier = Modifier.height(8.dp))
 
         Text("Cloud is optional. Enabled SIMs can forward new incoming messages and pictures to your server and receive remote send requests. Your history and messages composed on this phone stay on the device.")
         if (!SmsAccess.play) {
@@ -95,7 +86,7 @@ fun LoginScreen(
                 append(text.substring(0, startIndex))
 
                 pushStringAnnotation(tag = "URL", annotation = "https://httpsms.com/settings")
-                withStyle(style = SpanStyle(color = Blue500, fontWeight = FontWeight.Bold)) {
+                withStyle(style = SpanStyle(color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)) {
                     append(linkText)
                 }
                 pop()
@@ -116,9 +107,9 @@ fun LoginScreen(
             },
             style = MaterialTheme.typography.bodyLarge.copy(
                 textAlign = TextAlign.Center,
-                fontSize = 20.sp,
-                lineHeight = 28.sp,
-                color = MaterialTheme.colorScheme.onBackground
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             ),
             modifier = Modifier.fillMaxWidth()
         )
@@ -216,28 +207,25 @@ fun LoginScreen(
             onClick = onLoginClick,
             enabled = !uiState.isLoading && (!uiState.legacyDirect || uiState.subscriptions.isEmpty() ||
                 uiState.confirmedSubscriptions != null),
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-            colors = ButtonDefaults.buttonColors(containerColor = Blue500),
-            contentPadding = PaddingValues(horizontal = 32.dp, vertical = 16.dp)
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp)
         ) {
             Icon(
                 painter = painterResource(id = R.drawable.ic_login),
                 contentDescription = null,
-                modifier = Modifier.padding(end = 8.dp),
-                tint = Color.White
+                modifier = Modifier.padding(end = 8.dp)
             )
             Text(
                 text = if (uiState.subscriptions.isEmpty()) "Set up SIM access" else stringResource(id = R.string.sign_in_button),
-                color = Color.White,
-                fontSize = 18.sp
+                fontSize = 16.sp
             )
         }
 
+        TextButton(onCancel, Modifier.fillMaxWidth()) { Text(stringResource(R.string.not_now)) }
         if (uiState.isLoading) {
             Spacer(modifier = Modifier.height(16.dp))
             CircularProgressIndicator(
-                modifier = Modifier.size(24.dp),
-                color = Pink500
+                modifier = Modifier.size(24.dp)
             )
         }
     }

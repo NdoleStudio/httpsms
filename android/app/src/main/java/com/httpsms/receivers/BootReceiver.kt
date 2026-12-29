@@ -15,6 +15,7 @@ class BootReceiver : BroadcastReceiver() {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> CloudSession.resume(context)
             Telephony.Sms.Intents.ACTION_DEFAULT_SMS_PACKAGE_CHANGED -> {
+                SmsAccess.roleChanges.tryEmit(Unit)
                 if (!SmsAccess.isDefault(context)) MessageAlerts.clearAll(context)
                 CloudSession.roleChanged(context)
             }

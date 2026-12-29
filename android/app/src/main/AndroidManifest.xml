@@ -8,6 +8,7 @@
         android:required="false" />
 
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
@@ -31,16 +32,27 @@
         android:theme="@style/Theme.HttpSMS"
         tools:targetApi="36">
         <activity
-            android:name=".MainActivity"
-            android:screenOrientation="portrait"
+            android:name=".MessagesActivity"
             android:exported="true"
-            tools:ignore="LockedOrientationActivity">
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
 
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SENDTO" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="sms" />
+                <data android:scheme="smsto" />
+                <data android:scheme="mms" />
+                <data android:scheme="mmsto" />
+            </intent-filter>
         </activity>
+        <activity android:name=".MainActivity" android:screenOrientation="portrait"
+            android:exported="false" tools:ignore="LockedOrientationActivity" />
         <activity android:name=".LoginActivity" android:screenOrientation="portrait"
             tools:ignore="LockedOrientationActivity" />
         <activity android:name=".SettingsActivity" android:screenOrientation="portrait"

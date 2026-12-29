@@ -1,5 +1,6 @@
 package com.httpsms
 
+import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Bundle
 import android.telephony.TelephonyManager
@@ -14,11 +15,16 @@ import androidx.compose.runtime.getValue
 import androidx.preference.PreferenceManager
 import com.httpsms.ui.login.LoginScreen
 import com.httpsms.ui.login.LoginViewModel
-import com.httpsms.ui.theme.HttpSmsTheme
+import com.httpsms.ui.messages.CloudPage
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
 abstract class CloudActivity : AppCompatActivity() {
+    protected fun backToMessages() {
+        if (isTaskRoot) startActivity(Intent(this, MessagesActivity::class.java))
+        finish()
+    }
+
     private val changes = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == CloudSession.KEY && !isFinishing) sessionChanged()
     }
@@ -72,7 +78,7 @@ class LoginActivity : CloudActivity() {
         CloudSession.resume(this)
         viewModel.initialize(this)
         setContent {
-            HttpSmsTheme {
+            CloudPage(::backToMessages) {
                 val state by viewModel.uiState.collectAsState()
                 LaunchedEffect(state.loginSuccess) {
                     if (state.loginSuccess) showDashboard()
@@ -83,7 +89,8 @@ class LoginActivity : CloudActivity() {
                         barcodeLauncher.launch(ScanOptions().setPrompt("Scan a QR code")
                             .setBeepEnabled(true).setOrientationLocked(false).setCameraId(0))
                     },
-                    onLoginClick = { requestAccess() }
+                    onLoginClick = { requestAccess() },
+                    onCancel = ::backToMessages
                 )
             }
         }

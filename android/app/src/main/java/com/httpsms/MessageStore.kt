@@ -127,10 +127,15 @@ object MessageStore {
         val notification = mms && number("m_type").toInt() == PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND
         val failed = box == 5 || notification && number("st").toInt() == DOWNLOAD_FAILED
         val pending = box == 4 || box == 6 || notification && !failed
-        val cloud = MessageLedger.get(context).badge(key(mms, id), stamp(mms))
+        val ledger = MessageLedger.get(context)
+        val stamp = stamp(mms)
+        val cloud = ledger.badge(key(mms, id), stamp)
+        val retryable = failed && if (outgoing) ledger.failedPhoneSend(mms, id, stamp)
+            else notification && ledger.download(id)?.stamp == stamp
         val row = LocalMessage(id, mms, number("thread_id"), if (mms) "" else text("address"),
             if (mms) "" else text("body"), number("date") * if (mms) 1000 else 1, outgoing,
-            number("read") == 1L, text("sub_id").toIntOrNull() ?: -1, cloud, failed, pending, emptyList())
+            number("read") == 1L, text("sub_id").toIntOrNull() ?: -1, cloud, failed, pending,
+            emptyList(), retryable = retryable)
         if (!mms) return row
 
         val addresses = mutableMapOf<Int, MutableList<String>>()

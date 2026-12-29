@@ -93,6 +93,12 @@ internal class MessageLedger private constructor(context: Context) :
             "token = ?", arrayOf(token)) == 1)
     }
 
+    fun failedPhoneSend(mms: Boolean, id: Long, stamp: String): Boolean =
+        readableDatabase.query("sends", arrayOf("token"),
+            "provider_id = ? AND mms = ? AND stamp = ? AND session IS NULL AND sent LIKE '%-%'",
+            arrayOf(id.toString(), if (mms) "1" else "0", stamp), null, null, null, "1")
+            .use { it.moveToFirst() }
+
     fun saveProgress(token: String, state: SendProgress) {
         check(writableDatabase.update("sends", contentValuesOf(
             "sent" to state.sent, "delivery" to state.delivery, "sent_at" to state.sentAt,

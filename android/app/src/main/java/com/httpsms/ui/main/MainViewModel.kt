@@ -30,7 +30,9 @@ data class MainUiState(
     val isBatteryOptimizationDisabled: Boolean = true,
     val isHeartbeatLoading: Boolean = false,
     val appVersion: String = ""
-)
+) {
+    val firstSlot get() = if (!isDualSim && phoneNumberSIM2.isNotBlank()) 2 else 1
+}
 
 class MainViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(MainUiState())

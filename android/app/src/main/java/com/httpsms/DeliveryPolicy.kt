@@ -19,7 +19,8 @@ data class LocalMessage(
     val failed: Boolean,
     val pending: Boolean,
     val pictures: List<Uri>,
-    val group: Boolean = false
+    val group: Boolean = false,
+    val retryable: Boolean = false
 )
 
 internal fun key(mms: Boolean, id: Long) = "${if (mms) "mms" else "sms"}:$id"

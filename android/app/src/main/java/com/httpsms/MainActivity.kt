@@ -8,7 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import com.httpsms.ui.main.MainScreen
 import com.httpsms.ui.main.MainViewModel
-import com.httpsms.ui.theme.HttpSmsTheme
+import com.httpsms.ui.messages.CloudPage
 
 class MainActivity : CloudActivity() {
     private val viewModel: MainViewModel by viewModels()
@@ -22,7 +22,7 @@ class MainActivity : CloudActivity() {
         }
         LogzTree.install(applicationContext)
         setContent {
-            HttpSmsTheme {
+            CloudPage(::backToMessages) {
                 MainScreen(
                     viewModel,
                     onSettingsClick = { startActivity(Intent(this, SettingsActivity::class.java)) },

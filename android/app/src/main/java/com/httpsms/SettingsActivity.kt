@@ -1,5 +1,6 @@
 package com.httpsms
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -43,6 +44,8 @@ class SettingsActivity : AppCompatActivity() {
             .setPositiveButton("Logout"){_, _ ->
                 Timber.d("logging out user")
                 CloudSession.logout(this)
+                startActivity(Intent(this, MessagesActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                 finish()
             }
             .show()
