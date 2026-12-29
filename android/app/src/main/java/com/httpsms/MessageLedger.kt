@@ -26,7 +26,7 @@ internal data class Download(
 
 /** Only opaque identities, not phone numbers, URLs or message bodies. */
 internal class MessageLedger private constructor(context: Context) :
-    SQLiteOpenHelper(context, "message-ledger.db", null, 3), ReceiptBook {
+    SQLiteOpenHelper(context, "message-ledger.db", null, 4), ReceiptBook {
     companion object {
         private var instance: MessageLedger? = null
 
@@ -39,6 +39,7 @@ internal class MessageLedger private constructor(context: Context) :
         db.execSQL("CREATE TABLE deliveries (digest TEXT PRIMARY KEY, received INTEGER NOT NULL, needs_insert INTEGER NOT NULL DEFAULT 0, session TEXT)")
         db.execSQL("CREATE INDEX expiry ON deliveries(received)")
         db.execSQL("CREATE TABLE downloads (id INTEGER PRIMARY KEY, stamp TEXT NOT NULL, token TEXT NOT NULL, session TEXT, received INTEGER NOT NULL, action TEXT)")
+        createSends(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -47,6 +48,68 @@ internal class MessageLedger private constructor(context: Context) :
             db.execSQL("ALTER TABLE deliveries ADD COLUMN needs_insert INTEGER NOT NULL DEFAULT 0")
             db.execSQL("ALTER TABLE deliveries ADD COLUMN session TEXT")
         }
+        if (oldVersion < 4) createSends(db)
+    }
+
+    private fun createSends(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE sends (
+            token TEXT PRIMARY KEY, created INTEGER NOT NULL, mms INTEGER NOT NULL,
+            session TEXT, api_id TEXT, sim TEXT, sub_id INTEGER,
+            provider_id INTEGER NOT NULL DEFAULT -1, stamp TEXT,
+            sent TEXT NOT NULL, delivery TEXT NOT NULL, sent_at INTEGER NOT NULL DEFAULT 0,
+            delivery_at INTEGER NOT NULL DEFAULT 0, reason TEXT,
+            reported INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(session, api_id))""")
+        db.execSQL("CREATE INDEX send_expiry ON sends(created)")
+    }
+
+    fun reserveSend(record: SendRecord): Boolean {
+        val now = System.currentTimeMillis()
+        writableDatabase.delete("sends", "created < ?", arrayOf((now - Constants.PENDING_MMS_TTL_MS).toString()))
+        val ticket = record.ticket
+        return writableDatabase.insertWithOnConflict("sends", null, contentValuesOf(
+            "token" to record.token, "created" to now, "mms" to record.mms, "session" to ticket?.session,
+            "api_id" to ticket?.id, "sim" to ticket?.sim, "sub_id" to ticket?.sub,
+            "sent" to record.progress.sent, "delivery" to record.progress.delivery
+        ), SQLiteDatabase.CONFLICT_IGNORE) != -1L
+    }
+
+    fun send(token: String): SendRecord? = readableDatabase.query("sends",
+        arrayOf("mms", "session", "api_id", "sim", "sub_id", "provider_id", "stamp",
+            "sent", "delivery", "sent_at", "delivery_at", "reason", "reported", "applied"),
+        "token = ?", arrayOf(token), null, null, null).use {
+        if (!it.moveToFirst()) return null
+        val ticket = if (it.isNull(1)) null else SendTicket(it.getString(1), it.getString(2), it.getString(3), it.getInt(4))
+        SendRecord(token, it.getInt(0) == 1, ticket,
+            SendProgress(it.getString(7), it.getString(8), it.getLong(9), it.getLong(10), it.getString(11)),
+            it.getLong(5), it.getString(6), it.getInt(12), it.getInt(13))
+    }
+
+    fun bindSend(token: String, row: Long, stamp: String) {
+        check(writableDatabase.update("sends", contentValuesOf("provider_id" to row, "stamp" to stamp),
+            "token = ?", arrayOf(token)) == 1)
+    }
+
+    fun saveProgress(token: String, state: SendProgress) {
+        check(writableDatabase.update("sends", contentValuesOf(
+            "sent" to state.sent, "delivery" to state.delivery, "sent_at" to state.sentAt,
+            "delivery_at" to state.deliveryAt, "reason" to state.reason
+        ), "token = ?", arrayOf(token)) == 1)
+    }
+
+    fun applied(token: String, count: Int) {
+        writableDatabase.update("sends", contentValuesOf("applied" to count), "token = ?", arrayOf(token))
+    }
+
+    fun reported(token: String, count: Int) {
+        writableDatabase.update("sends", contentValuesOf("reported" to count), "token = ? AND reported < ?",
+            arrayOf(token, count.toString()))
+    }
+
+    fun pendingUpdates(): List<String> = readableDatabase.query("sends", arrayOf("token"),
+        "stamp IS NOT NULL AND sent_at > 0 AND (applied = 0 OR (delivery_at > 0 AND applied = 1 AND reason IS NULL))",
+        null, null, null, "created", "32").use {
+        buildList { while (it.moveToNext()) add(it.getString(0)) }
     }
 
     override fun reserve(digest: String, fresh: DeliveryReceipt): DeliveryReceipt? {

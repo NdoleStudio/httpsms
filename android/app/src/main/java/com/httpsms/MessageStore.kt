@@ -90,6 +90,7 @@ object MessageStore {
     fun threads(context: Context, limit: Int): List<LocalMessage> {
         if (limit <= 0 || !context.localAccess()) return emptyList()
         IncomingMms.reconcile(context)
+        SendResultReceiver.reconcile(context)
         val uri = Telephony.Threads.CONTENT_URI.buildUpon().appendQueryParameter("simple", "true").build()
         val read = mutableMapOf<Long, Boolean>()
         context.contentResolver.query(uri, arrayOf("_id", "read"), null, null, "date DESC")?.use {
@@ -102,6 +103,7 @@ object MessageStore {
     fun messages(context: Context, threadId: Long, limit: Int): List<LocalMessage> {
         if (limit <= 0 || !context.localAccess()) return emptyList()
         IncomingMms.reconcile(context)
+        SendResultReceiver.reconcile(context)
         return (page(context, threadId, false, limit) + page(context, threadId, true, limit))
             .sortedByDescending { it.date }.take(limit).reversed()
     }

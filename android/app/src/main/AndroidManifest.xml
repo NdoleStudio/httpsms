@@ -91,6 +91,18 @@
             </intent-filter>
         </receiver>
         <receiver android:name=".IncomingMms" android:exported="false" />
+        <receiver android:name=".SendResultReceiver" android:exported="false" />
+        <service android:name=".QuickReplyService" android:exported="true"
+            android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE">
+            <intent-filter>
+                <action android:name="android.intent.action.RESPOND_VIA_MESSAGE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="sms" />
+                <data android:scheme="smsto" />
+                <data android:scheme="mms" />
+                <data android:scheme="mmsto" />
+            </intent-filter>
+        </service>
 
         <!-- Share only MMS staging files with the carrier service. -->
         <provider

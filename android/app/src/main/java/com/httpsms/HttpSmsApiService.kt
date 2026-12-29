@@ -2,14 +2,12 @@ package com.httpsms
 
 import android.content.Context
 import com.httpsms.Constants.Companion.MAX_MMS_ATTACHMENT_SIZE
-import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import timber.log.Timber
-import java.io.File
-import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -216,41 +214,15 @@ class HttpSmsApiService private constructor(
         return bytesCopied
     }
 
-    fun downloadAttachment(context: Context, urlString: String, messageId: String, attachmentIndex: Int): Pair<File?, MediaType?> {
+    internal fun downloadAttachment(urlString: String): Pair<String, ByteArray> {
         val request = Request.Builder().url(urlString).build()
-
-        try {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Timber.e("Failed to download attachment: ${response.code}")
-                    return Pair(null, null)
-                }
-
-                val body = response.body
-                val contentLength = body.contentLength()
-                if (contentLength > MAX_MMS_ATTACHMENT_SIZE) {
-                    Timber.e("Attachment is too large ($contentLength bytes).")
-                    return Pair(null, null)
-                }
-
-                val mmsDir = File(context.cacheDir, "mms_attachments")
-                if (!mmsDir.exists()) {
-                    mmsDir.mkdirs()
-                }
-
-                val tempFile = File(mmsDir, "mms_${messageId}_$attachmentIndex")
-                val inputStream = body.byteStream()
-                FileOutputStream(tempFile).use { outputStream ->
-                    inputStream.use { input ->
-                        input.copyToWithLimit(outputStream, MAX_MMS_ATTACHMENT_SIZE)
-                    }
-                }
-
-                return Pair(tempFile, body.contentType())
-            }
-        } catch (e: Exception) {
-            Timber.e("Could not download attachment")
-            return Pair(null, null)
+        return client.newCall(request).execute().use { response ->
+            val body = response.body
+            check(response.isSuccessful && body.contentLength() <= MAX_MMS_ATTACHMENT_SIZE)
+            val type = checkNotNull(body.contentType())
+            val output = ByteArrayOutputStream()
+            body.byteStream().copyToWithLimit(output, MAX_MMS_ATTACHMENT_SIZE)
+            "${type.type}/${type.subtype}" to output.toByteArray()
         }
     }
 
