@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue'
 import {
   mdiCheckCircle,
   mdiSend,
@@ -223,8 +224,9 @@ const planYearlyMonthlyPrice = computed(
               httpSMS MCP server.
             </p>
             <p class="text-title-large font-weight-light mb-4">
-              Ask your assistant to send an SMS from your Android number, list
-              the phones on your account, or even rotate your API key.
+              Ask your assistant to send an SMS or MMS message from your Android
+              phone, list the phones on your account, or even rotate your API
+              key.
             </p>
             <VBtn
               color="primary"

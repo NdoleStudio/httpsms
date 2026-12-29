@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { mdiCellphone, mdiCheckAll, mdiPause, mdiPlay } from '@mdi/js'
+import { ref } from 'vue'
+import { mdiAndroid, mdiCheckAll, mdiPause, mdiPlay } from '@mdi/js'
 
 const clients = [
   {
@@ -125,11 +126,28 @@ function toggleMotion() {
         <image href="/img/logo.svg" x="169" y="154" width="40" height="40" />
         <text x="221" y="181">MCP server</text>
         <rect x="95" y="258" width="300" height="84" rx="18" fill="#303331" />
-        <path
-          :d="mdiCellphone"
-          transform="translate(113 279) scale(1.7)"
-          fill="#a6db97"
-        />
+        <g transform="translate(113 270)">
+          <rect
+            width="38"
+            height="60"
+            rx="8"
+            fill="#101d18"
+            stroke="#b9c7bd"
+            stroke-width="2"
+          />
+          <circle cx="19" cy="5" r="1.5" fill="#82958b" />
+          <path
+            :d="mdiAndroid"
+            transform="translate(1 11) scale(1.5)"
+            fill="#3ddc84"
+          />
+          <path
+            d="M13 55 H25"
+            stroke="#b9c7bd"
+            stroke-width="2"
+            stroke-linecap="round"
+          />
+        </g>
         <text x="166" y="290" fill="#b9c7bd" font-size="19">
           Your Android phone
         </text>
