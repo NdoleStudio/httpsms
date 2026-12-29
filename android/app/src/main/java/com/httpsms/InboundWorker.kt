@@ -16,7 +16,12 @@ import java.util.concurrent.TimeUnit
 internal data class Inbound(
     val mms: Boolean, val sub: Int, val received: Long, val session: String?,
     val format: String, val parts: List<ByteArray>
-)
+) {
+    @Suppress("DEPRECATION")
+    fun smsParts() = parts.map {
+        checkNotNull(if (format.isEmpty()) SmsMessage.createFromPdu(it) else SmsMessage.createFromPdu(it, format))
+    }
+}
 
 /** Only uncommitted deliveries live here. Neither SQLite metadata nor WorkManager contains a PDU. */
 internal class InboundSpool(private val folder: File) {
@@ -107,11 +112,7 @@ class InboundWorker(context: Context, params: WorkerParameters) : Worker(context
             routeDelivery(digest, false, ticket, item.received, MessageLedger.get(context), {}, { received ->
                 if (pdu != null) MmsStorage.pending(context, item.sub, received, pdu, digest)
                 else {
-                    val sms = item.parts.map {
-                        @Suppress("DEPRECATION")
-                        checkNotNull(if (item.format.isEmpty()) SmsMessage.createFromPdu(it)
-                            else SmsMessage.createFromPdu(it, item.format))
-                    }
+                    val sms = item.smsParts()
                     MessageStore.insertSms(context, item.sub, sms.first().displayOriginatingAddress.orEmpty()
                         .ifBlank { "Unknown" }, sms.joinToString("") { it.messageBody.orEmpty() },
                         sms.first().timestampMillis, received)

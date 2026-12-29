@@ -8,6 +8,7 @@ import android.provider.Telephony.Mms
 import android.provider.Telephony.Sms
 import androidx.core.content.contentValuesOf
 import com.google.android.mms.pdu_alt.PduHeaders
+import com.google.android.mms.pdu_alt.SendReq
 import java.util.UUID
 
 object MessageSender {
@@ -62,7 +63,11 @@ object MessageSender {
                 }
             }, {
                 insert(context, record, sub, address, content.text, parts, pdu?.size ?: 0)
-            }, handoff)
+            }) {
+                // Beyond this checkpoint a crash may mean the carrier already accepted the send.
+                if (local) ledger.releaseToCarrier(token)
+                handoff()
+            }
         } catch (e: Exception) {
             SendResultReceiver.result(context, token, 0, false, false, "SEND_FAILED")
             throw e
@@ -94,6 +99,9 @@ object MessageSender {
         }
         check(allowed(context, true, sub, record.ticket))
         val resolver = context.contentResolver
+        val ledger = MessageLedger.get(context)
+        ledger.prepare(record.token, OutboxPreparation(now, sub,
+            if (record.mms) record.token else outgoingStamp(sub, address, text)))
         val inserted = checkNotNull(resolver.insert(uri, values))
         val id = ContentUris.parseId(inserted)
         try {
@@ -106,12 +114,56 @@ object MessageSender {
                 }
             }
             val stamp = checkNotNull(MessageStore.identity(context, record.mms, id))
-            MessageLedger.get(context).bindSend(record.token, id, stamp)
+            ledger.bindSend(record.token, id, stamp)
             if (record.ticket != null) MessageStore.recordApiOrigin(context, record.mms, id)
         } catch (e: Exception) {
             if (context.localAccess()) resolver.delete(inserted, null, null)
             throw e
         }
         return thread
+    }
+
+    internal fun recoverPreparation(context: Context, record: SendRecord) {
+        val preparation = checkNotNull(record.preparation)
+        check(context.localAccess())
+        val resolver = context.contentResolver
+        val uri = if (record.mms) Mms.Outbox.CONTENT_URI else Sms.Outbox.CONTENT_URI
+        val fields = if (record.mms) arrayOf("_id", "tr_id") else arrayOf("_id", "address", "body")
+        val date = if (record.mms) preparation.date / 1000 else preparation.date
+        val candidates = checkNotNull(resolver.query(uri, fields,
+            "creator = ? AND sub_id = ? AND date = ?",
+            arrayOf(context.packageName, preparation.sub.toString(), date.toString()), null)).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    val match = if (record.mms) cursor.getString(1) == record.token
+                    else preparation.matches(date, preparation.sub, cursor.getString(1).orEmpty(), cursor.getString(2).orEmpty())
+                    if (match) add(cursor.getLong(0))
+                }
+            }
+        }
+        val id = candidates.singleOrNull() ?: return
+        if (record.row >= 0 && record.row != id) return
+        if (record.mms && record.row < 0) restoreParts(context, record.token, id)
+        val stamp = checkNotNull(MessageStore.identity(context, record.mms, id))
+        if (record.stamp != null && record.stamp != stamp) return
+        MessageLedger.get(context).bindSend(record.token, id, stamp)
+        if (record.ticket != null) MessageStore.recordApiOrigin(context, record.mms, id)
+    }
+
+    private fun restoreParts(context: Context, token: String, id: Long) {
+        val file = SmsManagerService.pduFile(context, token)
+        if (!file.exists()) return
+        val request = checkNotNull(MmsParser.decode(file.readBytes()) as? SendReq)
+        check(request.transactionId.toString(Charsets.UTF_8) == token && context.localAccess())
+        val address = request.to.single().string
+        val body = request.body
+        context.contentResolver.delete(Uri.parse("content://mms/$id/addr"), null, null)
+        context.contentResolver.delete(Uri.parse("content://mms/$id/part"), null, null)
+        MmsStorage.address(context, id, PduHeaders.TO, address)
+        for (index in 0 until body.partsNum) {
+            val part = body.getPart(index)
+            MmsStorage.part(context, id, index, part.contentType.toString(Charsets.UTF_8),
+                part.data, part.charset, part.name?.toString(Charsets.UTF_8))
+        }
     }
 }

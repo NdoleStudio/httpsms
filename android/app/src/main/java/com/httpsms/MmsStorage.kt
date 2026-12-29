@@ -73,7 +73,7 @@ internal object MmsStorage {
         if (!inline) checkNotNull(context.contentResolver.openOutputStream(part)).use { it.write(bytes) }
     }
 
-    fun complete(context: Context, pending: LocalMessage, pdu: RetrieveConf, size: Long) {
+    fun complete(context: Context, pending: LocalMessage, request: Download, pdu: RetrieveConf, size: Long) {
         val id = pending.id
         val body = pdu.body
         require((body?.partsNum ?: 0) <= 128)
@@ -105,6 +105,9 @@ internal object MmsStorage {
             "m_id" to pdu.messageId?.toString(Charsets.UTF_8), "sub" to pdu.subject?.string
         )
         check(context.localAccess())
+        // Record both identities before the provider switches the notification to a retrieved MMS.
+        val stamp = MessageStore.completionStamp(context, request, values)
+        MessageLedger.get(context).save(request.copy(completion = stamp, action = "complete"))
         check(resolver.update(row(id), values, "m_type = ?",
             arrayOf(PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND.toString())) == 1)
     }

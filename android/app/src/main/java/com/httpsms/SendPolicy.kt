@@ -83,10 +83,21 @@ internal fun dispatchSend(
     return thread
 }
 
+internal fun outgoingStamp(sub: Int, address: String, text: String) =
+    receipt(false, sub, listOf(address.toByteArray(), text.toByteArray()))
+
+internal data class OutboxPreparation(val date: Long, val sub: Int, val stamp: String) {
+    fun matches(time: Long, subscription: Int, address: String, text: String) =
+        date == time && sub == subscription && stamp == outgoingStamp(subscription, address, text)
+}
+
 internal data class SendRecord(
     val token: String, val mms: Boolean, val ticket: SendTicket?, val progress: SendProgress,
-    val row: Long = -1, val stamp: String? = null, val reported: Int = 0, val applied: Int = 0
+    val row: Long = -1, val stamp: String? = null, val reported: Int = 0, val applied: Int = 0,
+    val preparation: OutboxPreparation? = null
 ) {
+    fun interruptedBeforeHandoff() = preparation != null && progress.sentAt == 0L
+
     fun nextEvent() = if (ticket == null) null else progress.events().getOrNull(reported)
 
     fun report(allowed: () -> Boolean, send: (SendEvent) -> Boolean, acknowledge: (Int) -> Unit): Boolean {

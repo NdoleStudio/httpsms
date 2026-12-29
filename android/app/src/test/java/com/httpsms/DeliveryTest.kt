@@ -6,6 +6,16 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 class DeliveryTest {
+    @Test fun completionOnlyResumesForTheOriginalCompletedMms() {
+        val download = Download(1, "pending", "attempt", "account", 25)
+        assertFalse(download.completed("complete"))
+        val completing = download.copy(completion = "complete")
+        assertTrue(completing.completed("complete"))
+        assertFalse(completing.completed(null))
+        assertFalse(completing.completed("replacement"))
+        assertTrue(completing.matches("attempt", "pending"))
+    }
+
     @Test fun carrierLocationOnlyAppendsTransactionWhenConfiguredAndTrailingEquals() {
         val url = "https://mmsc.example/m?id="
         assertEquals(url + "token", downloadLocation(url, "token", true))
@@ -26,6 +36,23 @@ class DeliveryTest {
         assertNull(carrierReply(tx, null, true, false))
         assertNull(carrierReply(null, response, false, true))
     }
+    @Test fun failedForwardHandoffKeepsTheOriginalTicketUntilWorkIsDurable() {
+        val pending = mutableListOf<PendingForward>()
+        val request = PendingForward(ForwardTicket("first", 9, false), 100, true, 8, "stamp")
+        val scheduled = mutableListOf<PendingForward>()
+        fun attempt(fail: Boolean) = handoffForward(request, {
+            if (fail) error("queue unavailable")
+            scheduled.add(it)
+        }, { pending.remove(it) })
+        pending.add(request)
+        attempt(true)
+        assertEquals(listOf(request), pending)
+        assertTrue(scheduled.isEmpty())
+        attempt(false)
+        assertTrue(pending.isEmpty())
+        assertEquals(listOf(request), scheduled)
+    }
+
     @Test fun privateSpoolReopensOriginalPartsAndConsentWithoutBroadcastRedelivery() {
         val folder = File("build/test-inbound-${java.util.UUID.randomUUID()}")
         try {

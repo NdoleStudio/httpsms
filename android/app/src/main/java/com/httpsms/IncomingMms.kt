@@ -168,7 +168,7 @@ class IncomingMms : BroadcastReceiver() {
             val row = MessageStore.get(context, true, id, old.stamp) ?: return
             if (row.outgoing || !row.failed) return
             val token = if (file(context, old.token, ".ready").exists()) old.token else UUID.randomUUID().toString()
-            val request = old.copy(token = token, action = "start", manual = true)
+            val request = old.copy(token = token, action = "start", manual = true, completion = null)
             ledger.save(request)
             MmsStorage.status(context, id, false)
             if (!dispatch(context, request, persisted = true)) fail(context, id)
@@ -256,7 +256,17 @@ class IncomingMms : BroadcastReceiver() {
             val ready = file(context, token, ".ready")
             val step = downloadStep(context.localAccess(), ready.exists(), action)
             if (step == DownloadStep.PAUSE) return false
-            if (!request.matches(token, MessageStore.identity(context, true, id))) {
+            val current = MessageStore.identity(context, true, id)
+            if (request.completed(current)) {
+                val row = MessageStore.get(context, true, id, current) ?: return false
+                val pdu = if (acceptDownload(ready.exists(), ready.length()))
+                    MmsParser.decode(ready.readBytes()) as? RetrieveConf else null
+                if (pdu != null) respond(context, request, row.subscriptionId, pdu)
+                LocalDelivery.delivered(context, true, id, request.received, request.session)
+                cleanup(context, request)
+                return true
+            }
+            if (!request.matches(token, current)) {
                 cleanup(context, request)
                 return true
             }
@@ -272,7 +282,7 @@ class IncomingMms : BroadcastReceiver() {
                 val pdu = MmsParser.decode(ready.readBytes()) as? RetrieveConf ?: error("Invalid carrier response")
                 check(pdu.retrieveStatus == 0 || pdu.retrieveStatus == 128)
                 valid = true
-                MmsStorage.complete(context, row, pdu, ready.length())
+                MmsStorage.complete(context, row, request, pdu, ready.length())
                 respond(context, request, row.subscriptionId, pdu)
             } catch (_: Exception) {
                 if (!context.localAccess()) return false
@@ -282,8 +292,8 @@ class IncomingMms : BroadcastReceiver() {
                 respond(context, request, row.subscriptionId, null)
                 return true
             }
-            cleanup(context, request)
             LocalDelivery.delivered(context, true, id, request.received, request.session)
+            cleanup(context, request)
             return true
         }
     }

@@ -3,6 +3,7 @@ package com.httpsms
 import android.Manifest
 import android.content.ContentResolver
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.database.Cursor
@@ -49,11 +50,15 @@ object MessageStore {
     private fun Cursor.number(field: String) = getLong(getColumnIndexOrThrow(field))
     private fun Cursor.box(mms: Boolean) = number(if (mms) "msg_box" else "type").toInt()
 
-    private fun Cursor.stamp(mms: Boolean): String {
+    private fun Cursor.stamp(mms: Boolean, update: ContentValues? = null): String {
         val fields = if (mms) mmsFields else smsFields
         // Folder, read state and delivery status can change while a callback is in flight.
         val data = fields.filterNot { it in listOf("read", "type", "msg_box", "st") }
-            .map { text(it).toByteArray() } + (box(mms) == 1).toString().toByteArray()
+            .map { field ->
+                val value = if (update != null && update.containsKey(field)) update.getAsString(field).orEmpty()
+                    else text(field)
+                value.toByteArray()
+            } + (box(mms) == 1).toString().toByteArray()
         return receipt(mms, number("sub_id").toInt(), data)
     }
 
@@ -74,6 +79,12 @@ object MessageStore {
     internal fun identity(context: Context, mms: Boolean, id: Long): String? =
         rows(context, mms, "_id = ?", arrayOf(id.toString())).use {
             if (it.moveToFirst()) it.stamp(mms) else null
+        }
+
+    internal fun completionStamp(context: Context, request: Download, update: ContentValues): String =
+        rows(context, true, "_id = ?", arrayOf(request.id.toString())).use {
+            check(it.moveToFirst() && it.stamp(true) == request.stamp)
+            it.stamp(true, update)
         }
 
     internal fun recordApiOrigin(context: Context, mms: Boolean, id: Long) {

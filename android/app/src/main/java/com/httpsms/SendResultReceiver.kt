@@ -104,6 +104,11 @@ class SendResultReceiver : BroadcastReceiver() {
         @Synchronized
         internal fun recover(context: Context, token: String) {
             val record = MessageLedger.get(context).send(token) ?: return
+            if (record.interruptedBeforeHandoff()) {
+                MessageSender.recoverPreparation(context, record)
+                result(context, token, 0, false, false, "MESSAGE_PREPARATION_INTERRUPTED")
+                return
+            }
             if (record.mms) SmsManagerService.pduFile(context, token).delete()
             if (record.progress.sentAt == 0L) return
             try {
@@ -137,6 +142,9 @@ class SendResultReceiver : BroadcastReceiver() {
         internal fun reconcile(context: Context) {
             if (!context.localAccess()) return
             val ledger = MessageLedger.get(context)
+            for (token in ledger.interruptedSends()) {
+                runCatching { recover(context, token) }
+            }
             for (token in ledger.pendingUpdates()) {
                 runCatching { ledger.send(token)?.let { updateProvider(context, it) } }
             }

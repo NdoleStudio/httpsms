@@ -122,7 +122,10 @@ class MessagesActivity : ComponentActivity() {
         val held = available && SmsAccess.isDefault(this)
         val role = !held && !roleUnavailable && runCatching { SmsAccess.roleIntent(this) }.getOrNull() != null
         model.access(setup(available, held, held && SmsAccess.missingPermissions(this).isEmpty(), role))
-        if (held) lifecycleScope.launch(Dispatchers.IO) { runCatching { InboundWorker.reconcile(applicationContext) } }
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (held) runCatching { InboundWorker.reconcile(applicationContext) }
+            runCatching { ForwardWorker.reconcile(applicationContext) }
+        }
         if (!held) MessageAlerts.clearAll(this)
     }
 

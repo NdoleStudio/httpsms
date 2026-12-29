@@ -7,6 +7,20 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 class SendingTest {
+    @Test fun interruptedPreparationMatchesOnlyTheReservedOutgoingRow() {
+        val attempt = OutboxPreparation(100, 7, outgoingStamp(7, "123", "one"))
+        assertTrue(attempt.matches(100, 7, "123", "one"))
+        assertFalse(attempt.matches(101, 7, "123", "one"))
+        assertFalse(attempt.matches(100, 8, "123", "one"))
+        assertFalse(attempt.matches(100, 7, "321", "one"))
+        assertFalse(attempt.matches(100, 7, "123", "two"))
+        val record = SendRecord("id", false, null, SendProgress.start(1))
+        assertFalse(record.interruptedBeforeHandoff())
+        assertTrue(record.copy(preparation = attempt).interruptedBeforeHandoff())
+        assertFalse(record.copy(preparation = attempt,
+            progress = record.progress.record(0, false, true, 101)).interruptedBeforeHandoff())
+    }
+
     @Test fun missingMappingPausesReportsWithoutConsumingTheirAcknowledgement() {
         val ticket = SendTicket("current", "id", "SIM2", 9, 200)
         val record = SendRecord("token", false, ticket, SendProgress.start(1).record(0, false, true, 210))

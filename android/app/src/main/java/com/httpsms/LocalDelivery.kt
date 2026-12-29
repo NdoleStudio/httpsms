@@ -51,8 +51,7 @@ class LocalDelivery : DeliveryReceiver(Intents.SMS_DELIVER_ACTION, mms = false) 
             val ticket = ForwardTicket(session, row.subscriptionId, false)
             if (ticket.registeredSim(context, now) == null) return
             val stamp = MessageStore.identity(context, mms, id) ?: return
-            runCatching { ForwardWorker.enqueue(context, ticket, now, mms, id, stamp) }
-                .onFailure { Timber.w("Unable to schedule forwarding") }
+            ForwardWorker.enqueue(context, ticket, now, mms, id, stamp)
         }
     }
 }
@@ -92,18 +91,9 @@ abstract class DeliveryReceiver(
                     notificationReceipt(sub, pdu.transactionId?.toString(Charsets.UTF_8).orEmpty(),
                         pdu.contentLocation?.toString(Charsets.UTF_8).orEmpty(), parts.first())
                 } else receipt(mms, sub, parts)
-                if (!observer) {
-                    InboundWorker.stage(context, digest, Inbound(mms, sub, now, ticket?.session,
-                        intent.getStringExtra("format").orEmpty(), parts))
-                    return@execute
-                }
-                if (!allowed(context)) return@execute
-                val messages = if (!mms) Intents.getMessagesFromIntent(intent).filterNotNull() else emptyList()
-                routeDelivery(digest, true, ticket, now, MessageLedger.get(context), { original ->
-                    ForwardWorker.observe(context, original, now, data,
-                        messages.firstOrNull()?.displayOriginatingAddress.orEmpty(),
-                        messages.joinToString("") { it.messageBody.orEmpty() })
-                }, { error("Observer cannot insert") }) { _, _, _ -> }
+                val item = Inbound(mms, sub, now, ticket?.session, intent.getStringExtra("format").orEmpty(), parts)
+                if (!observer) InboundWorker.stage(context, digest, item)
+                else if (allowed(context)) ForwardWorker.observe(context, digest, ticket, item)
             } catch (_: Exception) {
                 Timber.w("Unable to process incoming delivery")
             } finally {

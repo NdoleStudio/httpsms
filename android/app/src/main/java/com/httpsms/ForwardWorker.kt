@@ -16,6 +16,17 @@ import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 
+internal data class PendingForward(
+    val ticket: ForwardTicket, val received: Long, val mms: Boolean, val id: Long, val stamp: String
+)
+
+internal fun handoffForward(
+    request: PendingForward, enqueue: (PendingForward) -> Unit, clear: (PendingForward) -> Unit
+) {
+    // WorkManager and the ledger cannot commit together. KEEP makes a replay safe.
+    if (runCatching { enqueue(request) }.isSuccess) clear(request)
+}
+
 internal fun ForwardTicket.registeredSim(context: Context, received: Long): String? {
     val sim = when (Settings.registered(context).entries.singleOrNull { it.value == sub }?.key) {
         0 -> Constants.SIM1
@@ -43,23 +54,55 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
 
         // In non-default mode there is no local provider row we own. Keep the original
         // broadcast only until this generation's network-constrained work finishes.
-        internal fun observe(
-            context: Context, ticket: ForwardTicket, now: Long, pdu: ByteArray?, sender: String, body: String
-        ) {
-            if (ticket.sim(context, now) == null) return
+        internal fun observe(context: Context, digest: String, ticket: ForwardTicket?, item: Inbound) {
+            val ledger = MessageLedger.get(context)
+            val fresh = DeliveryReceipt(item.received, false, null)
+            if (ticket == null || ticket.sim(context, item.received) == null) {
+                ledger.reserve(digest, fresh)
+                return
+            }
             val name = UUID.randomUUID().toString()
             val file = File(directory(context).apply { mkdirs() }, name)
-            if (pdu != null) file.writeBytes(pdu) else DataOutputStream(file.outputStream()).use {
-                it.writeUTF(sender)
-                it.write(body.toByteArray())
+            file.outputStream().use { stream ->
+                if (item.mms) stream.write(item.parts.single()) else {
+                    val messages = item.smsParts()
+                    val output = DataOutputStream(stream)
+                    output.writeUTF(messages.first().displayOriginatingAddress.orEmpty())
+                    output.write(messages.joinToString("") { it.messageBody.orEmpty() }.toByteArray())
+                }
+                stream.fd.sync()
             }
-            if (ticket.sim(context, now) == null) file.delete()
-            else enqueue(context, ticket, now, pdu != null, -1, name)
+            val request = PendingForward(ticket, item.received, item.mms, -1, name)
+            if (!ledger.reserveObserver(digest, fresh, request)) file.delete()
+            else handoffForward(request, { schedule(context, it) }, ledger::clearForward)
         }
 
+        @Synchronized
         internal fun enqueue(
             context: Context, ticket: ForwardTicket, now: Long, mms: Boolean, id: Long, stamp: String
         ) {
+            val request = PendingForward(ticket, now, mms, id, stamp)
+            val ledger = MessageLedger.get(context)
+            check(ledger.stageForward(request) != -1L)
+            handoffForward(request, { schedule(context, it) }, ledger::clearForward)
+        }
+
+        @Synchronized
+        internal fun reconcile(context: Context) {
+            val ledger = MessageLedger.get(context)
+            for (request in ledger.pendingForwards()) {
+                if (request.ticket.registeredSim(context, request.received) == null ||
+                    System.currentTimeMillis() - request.received > Constants.PENDING_MMS_TTL_MS) {
+                    if (request.ticket.observer) File(directory(context), request.stamp).delete()
+                    ledger.clearForward(request)
+                } else {
+                    handoffForward(request, { schedule(context, it) }, ledger::clearForward)
+                }
+            }
+        }
+
+        private fun schedule(context: Context, request: PendingForward) {
+            val (ticket, now, mms, id, stamp) = request
             val work = OneTimeWorkRequestBuilder<ForwardWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setInputData(workDataOf(
