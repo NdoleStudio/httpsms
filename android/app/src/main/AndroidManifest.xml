@@ -77,7 +77,22 @@
             </intent-filter>
         </receiver>
 
-        <!-- Need this to share the attachment images with native mms service -->
+        <receiver android:name=".LocalDelivery" android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.SMS_DELIVER" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".LocalDelivery$Mms" android:exported="true"
+            android:permission="android.permission.BROADCAST_WAP_PUSH">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.WAP_PUSH_DELIVER" />
+                <data android:mimeType="application/vnd.wap.mms-message" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".IncomingMms" android:exported="false" />
+
+        <!-- Share only MMS staging files with the carrier service. -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

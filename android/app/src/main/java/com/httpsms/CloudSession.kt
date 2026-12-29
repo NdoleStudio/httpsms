@@ -224,6 +224,7 @@ object CloudSession {
     }
 
     private fun discardOldWork(context: Context) {
+        ForwardWorker.discardObservers(context)
         val work = WorkManager.getInstance(context)
         work.cancelUniqueWork(LEGACY_HEARTBEAT)
         work.cancelAllWorkByTag(Constants.TAG_PENDING_MMS_WORK)

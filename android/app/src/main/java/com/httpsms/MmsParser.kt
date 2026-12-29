@@ -221,13 +221,12 @@ object MmsParser {
         "video/3gp" to "video/3gpp"
     )
 
+    internal fun decode(pushData: ByteArray) =
+        runCatching { PduParser(pushData, true).parse() }.getOrNull()
+            ?: runCatching { PduParser(pushData, false).parse() }.getOrNull()
+
     fun parsePushData(pushData: ByteArray): ParsedMmsPdu? {
-        val pdu = try {
-            PduParser(pushData, true).parse() ?: PduParser(pushData, false).parse()
-        } catch (e: Exception) {
-            Timber.e(e, "Failed to parse MMS WAP push PDU")
-            return null
-        } ?: return null
+        val pdu = decode(pushData) ?: return null
 
         return when (pdu) {
             is NotificationInd -> {

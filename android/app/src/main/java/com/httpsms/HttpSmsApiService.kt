@@ -43,12 +43,16 @@ class HttpSmsApiService private constructor(
     companion object {
         private val sharedClient = OkHttpClient()
 
-        fun create(context: Context, sessionId: String? = CloudSession.id(context)): HttpSmsApiService {
+        fun create(
+            context: Context,
+            sessionId: String? = CloudSession.id(context),
+            permitted: () -> Boolean = { true }
+        ): HttpSmsApiService {
             val app = context.applicationContext
             return synchronized(CloudSession) {
                 HttpSmsApiService(
                     Settings.getApiKeyOrDefault(app), Settings.getServerUrlOrDefault(app),
-                    { CloudSession.accepts(app, sessionId) && CloudSession.enabled(app) },
+                    { CloudSession.accepts(app, sessionId) && CloudSession.enabled(app) && permitted() },
                     { CloudSession.reject(app, sessionId) }
                 )
             }

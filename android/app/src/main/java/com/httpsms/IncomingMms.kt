@@ -1,0 +1,176 @@
+package com.httpsms
+
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.telephony.SmsManager
+import androidx.core.content.FileProvider
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import com.google.android.mms.pdu_alt.GenericPdu
+import com.google.android.mms.pdu_alt.NotificationInd
+import com.google.android.mms.pdu_alt.RetrieveConf
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+internal fun acceptDownload(success: Boolean, size: Long) = success && size in 1..8L * 1024 * 1024
+
+internal enum class DownloadStep { PAUSE, STORE, DOWNLOAD, FAIL }
+
+internal fun downloadStep(access: Boolean, ready: Boolean, action: String) = when {
+    !access -> DownloadStep.PAUSE
+    ready -> DownloadStep.STORE
+    action == "start" -> DownloadStep.DOWNLOAD
+    else -> DownloadStep.FAIL
+}
+
+internal fun discardResponse(valid: Boolean, location: String?) = !valid && !location.isNullOrBlank()
+
+class IncomingMms : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val id = intent.getLongExtra("id", -1)
+        val token = intent.data?.lastPathSegment ?: return
+        val success = resultCode == Activity.RESULT_OK
+        val pending = goAsync()
+        Thread {
+            try {
+                val request = MessageLedger.get(context).download(id) ?: return@Thread
+                if (request.token != token) return@Thread
+                val file = file(context, token)
+                val ready = acceptDownload(success, file.length()) && file.renameTo(file(context, token, ".ready"))
+                enqueue(context, request, if (ready) "complete" else "fail")
+            } finally {
+                pending.finish()
+            }
+        }.start()
+    }
+
+    companion object {
+        private fun file(context: Context, token: String, suffix: String = "") =
+            File(File(context.filesDir, "mms_download").apply { mkdirs() }, token + suffix)
+
+        internal fun receive(
+            context: Context, sub: Int, now: Long, session: String?, data: ByteArray, pdu: GenericPdu?
+        ) {
+            if (pdu !is NotificationInd && pdu !is RetrieveConf) return
+            val location = (pdu as? NotificationInd)?.contentLocation?.toString(Charsets.UTF_8).orEmpty()
+            val transaction = if (pdu is NotificationInd) pdu.transactionId else (pdu as RetrieveConf).transactionId
+            val id = MmsStorage.pending(context, sub, now, MmsParser.cleanAddress(pdu.from?.string),
+                transaction?.toString(Charsets.UTF_8).orEmpty(), location)
+            val request = Download(id, checkNotNull(MessageStore.identity(context, true, id)),
+                UUID.randomUUID().toString(), session, now)
+            MessageLedger.get(context).save(request)
+            if (pdu is RetrieveConf) file(context, request.token, ".ready").writeBytes(data)
+            enqueue(context, request, "start")
+        }
+
+        internal fun cleanup(context: Context, request: Download) {
+            MessageLedger.get(context).finish(request)
+            file(context, request.token).delete()
+            file(context, request.token, ".ready").delete()
+        }
+
+        @Synchronized
+        fun retry(context: Context, id: Long) {
+            if (!context.localAccess()) return
+            val ledger = MessageLedger.get(context)
+            val old = ledger.download(id) ?: return
+            val row = MessageStore.get(context, true, id, old.stamp) ?: return
+            if (row.outgoing || !row.failed) return
+            val request = if (file(context, old.token, ".ready").exists()) old
+                else old.copy(token = UUID.randomUUID().toString())
+            ledger.save(request)
+            MmsStorage.status(context, id, false)
+            enqueue(context, request, "start")
+        }
+
+        private fun enqueue(context: Context, request: Download, action: String) {
+            val work = OneTimeWorkRequestBuilder<DownloadWorker>()
+                .setInputData(workDataOf("id" to request.id, "token" to request.token, "action" to action))
+            if (action == "timeout") work.setInitialDelay(10, TimeUnit.MINUTES)
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                "mms.${request.token}.$action", ExistingWorkPolicy.KEEP, work.build()
+            ).result.get()
+        }
+
+        @Suppress("DEPRECATION")
+        private fun start(context: Context, request: Download, sub: Int) {
+            require(sub >= 0 && SmsAccess.subscriptions(context)?.containsValue(sub) == true)
+            val location = checkNotNull(MmsStorage.location(context, request.id))
+            require(Uri.parse(location).scheme in listOf("http", "https"))
+            val sms = if (Build.VERSION.SDK_INT >= 31) {
+                context.getSystemService(SmsManager::class.java).createForSubscriptionId(sub)
+            } else SmsManager.getSmsManagerForSubscriptionId(sub)
+            val file = file(context, request.token)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(context, IncomingMms::class.java).setData(uri).putExtra("id", request.id)
+            val callback = PendingIntent.getBroadcast(context, 0, intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
+            enqueue(context, request, "timeout")
+            if (!file.createNewFile()) return
+            check(context.localAccess())
+            sms.downloadMultimediaMessage(context, location, uri, null, callback)
+        }
+
+        @Synchronized
+        internal fun run(context: Context, id: Long, token: String, action: String): Boolean {
+            val ledger = MessageLedger.get(context)
+            val request = ledger.download(id) ?: return true
+            if (request.token != token) return true
+            val temp = file(context, token)
+            val ready = file(context, token, ".ready")
+            val step = downloadStep(context.localAccess(), ready.exists(), action)
+            if (step == DownloadStep.PAUSE) return false
+            if (!request.matches(token, MessageStore.identity(context, true, id))) {
+                cleanup(context, request)
+                return true
+            }
+            val row = MessageStore.get(context, true, id) ?: return true
+            if (row.failed || !row.pending || row.outgoing) return true
+            var valid = false
+            try {
+                if (step == DownloadStep.DOWNLOAD) {
+                    start(context, request, row.subscriptionId)
+                    return true
+                }
+                check(acceptDownload(step == DownloadStep.STORE, ready.length()))
+                val pdu = MmsParser.decode(ready.readBytes()) as? RetrieveConf ?: error("Invalid carrier response")
+                check(pdu.retrieveStatus == 0 || pdu.retrieveStatus == 128)
+                valid = true
+                MmsStorage.complete(context, row, pdu, ready.length())
+            } catch (_: Exception) {
+                if (!context.localAccess()) return false
+                temp.delete()
+                if (ready.exists() && discardResponse(valid, MmsStorage.location(context, id))) ready.delete()
+                MmsStorage.status(context, id, true)
+                MessageStore.get(context, true, id)?.let { runCatching { MessageAlerts.show(context, it) } }
+                return true
+            }
+            cleanup(context, request)
+            LocalDelivery.delivered(context, true, id, request.received, request.session)
+            return true
+        }
+    }
+}
+
+class DownloadWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        return try {
+            val done = IncomingMms.run(applicationContext, inputData.getLong("id", -1),
+                inputData.getString("token") ?: return Result.failure(),
+                inputData.getString("action") ?: return Result.failure())
+            if (done) Result.success() else Result.retry()
+        } catch (_: Exception) {
+            if (runAttemptCount < 4) Result.retry() else Result.failure()
+        }
+    }
+}
