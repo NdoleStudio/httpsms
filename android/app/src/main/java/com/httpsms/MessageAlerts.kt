@@ -8,22 +8,91 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 internal fun shouldAlert(thread: Long, visible: Long?, local: Boolean, allowed: Boolean) =
     local && allowed && visible != thread
 
 private const val TAG = "conversation:"
+private const val CHANNEL = "local.messages"
+private const val ROW = "com.httpsms.notification.row"
+private const val MAX_THREADS = 20
+private val ownedTag = Regex("""conversation:\d+(?::(?:sms|mms):\d+:-?\d+:(?:true|false))?""")
 
-internal fun alertTag(row: LocalMessage) =
-    "$TAG${row.threadId}:${key(row.mms, row.id)}:${row.date}:${row.failed}"
+internal fun messengerAlert(channel: String?, tag: String?, id: Int) =
+    channel == CHANNEL && id == 0 && tag != null && ownedTag.matches(tag)
+
+internal fun alertTag(row: LocalMessage) = "$TAG${row.threadId}"
+
+internal data class ThreadAlert(val tag: String, val token: String, val order: Long)
+
+internal fun threadAlert(row: LocalMessage, order: Long) =
+    ThreadAlert(alertTag(row), "${key(row.mms, row.id)}:${row.date}:${row.failed}", order)
+
+/** Serialized with NotificationManager calls so a stale read cannot cancel a replacement. */
+internal class ThreadAlerts {
+    private val posted = linkedMapOf<String, ThreadAlert>()
+
+    fun restore(tag: String, token: String, cancel: (String) -> Unit) {
+        publish(ThreadAlert(tag, token, 0), cancel) {}
+    }
+
+    fun publish(alert: ThreadAlert, cancel: (String) -> Unit, notify: (ThreadAlert) -> Unit) {
+        val previous = posted[alert.tag]
+        if (previous != null && previous.order >= alert.order) return
+        if (previous == null && posted.size >= MAX_THREADS) {
+            val oldest = posted.keys.first()
+            cancel(oldest)
+            posted.remove(oldest)
+        }
+        notify(alert)
+        posted.remove(alert.tag)
+        posted[alert.tag] = alert
+    }
+
+    fun read(row: LocalMessage, cancel: (String) -> Unit) {
+        val alert = threadAlert(row, 0)
+        if (posted[alert.tag]?.token != alert.token) return
+        cancel(alert.tag)
+        posted.remove(alert.tag)
+    }
+
+    fun clear(cancel: (String) -> Unit) {
+        posted.keys.forEach(cancel)
+        posted.clear()
+    }
+}
 
 object MessageAlerts {
-    private const val CHANNEL = "local.messages"
+    private val arrivals = AtomicLong()
+    private var book: ThreadAlerts? = null
+
+    private fun owned(manager: NotificationManager) = manager.activeNotifications.filter {
+        messengerAlert(it.notification.channelId, it.tag, it.id)
+    }
+
+    private fun threads(manager: NotificationManager): ThreadAlerts {
+        book?.let { return it }
+        val alerts = ThreadAlerts()
+        // Android retains active notifications when the process is recreated.
+        for (item in owned(manager).sortedBy { it.postTime }) {
+            val token = item.notification.extras.getString(ROW)
+            if (token == null || ':' in item.tag.removePrefix(TAG)) {
+                manager.cancel(item.tag, item.id)
+            } else {
+                alerts.restore(item.tag, token) { manager.cancel(it, 0) }
+            }
+        }
+        book = alerts
+        return alerts
+    }
+
     private data class VisibleRow(
         val thread: Long, val key: String, val date: Long, val pending: Boolean, val failed: Boolean
     )
@@ -41,7 +110,8 @@ object MessageAlerts {
 
     internal fun show(context: Context, message: LocalMessage) {
         if (message.read || !context.localAccess() || showing(message)) return
-        if (visibleThread != message.threadId) return post(context, message)
+        val order = arrivals.incrementAndGet()
+        if (visibleThread != message.threadId) return post(context, message, order)
 
         // The provider can notify us before Compose lays out the new row. Give the live
         // timeline one refresh, but alert if the user has left or is reading older rows.
@@ -53,13 +123,13 @@ object MessageAlerts {
             delay(500)
             runCatching {
                 val fresh = MessageStore.get(app, mms, id)
-                if (fresh != null && !fresh.read && fresh.identity() == identity) post(app, fresh)
+                if (fresh != null && !fresh.read && fresh.identity() == identity) post(app, fresh, order)
             }
         }
     }
 
     @Synchronized
-    private fun post(context: Context, message: LocalMessage) {
+    private fun post(context: Context, message: LocalMessage, order: Long) {
         val thread = message.threadId
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
@@ -71,32 +141,38 @@ object MessageAlerts {
         intent.putExtra("thread_id", thread)
         val open = PendingIntent.getActivity(context, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val alert = threadAlert(message, order)
         val notification = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setGroup("$TAG$thread")
+            .addExtras(Bundle().apply { putString(ROW, alert.token) })
             .setContentTitle(message.address.ifBlank { "New message" })
             .setContentText(message.text.ifBlank { "Picture message" })
             .setContentIntent(open)
-            .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
         if (shouldAlert(thread, thread.takeIf { showing(message) }, context.localAccess(), manager.areNotificationsEnabled())) {
             val fresh = MessageStore.get(context, message.mms, message.id) ?: return
             if (!fresh.read && fresh.identity() == message.identity() && !showing(fresh)) {
-                manager.notify(alertTag(fresh), 0, notification)
+                threads(manager).publish(alert, { manager.cancel(it, 0) }) {
+                    manager.notify(it.tag, 0, notification)
+                }
             }
         }
     }
 
     @Synchronized
     fun clear(context: Context, row: LocalMessage) {
-        context.getSystemService(NotificationManager::class.java).cancel(alertTag(row), 0)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        threads(manager).read(row) { manager.cancel(it, 0) }
     }
 
+    @Synchronized
     fun clearAll(context: Context) {
         display(null)
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager.activeNotifications.filter { it.tag?.startsWith(TAG) == true }.forEach { manager.cancel(it.tag, it.id) }
+        book?.clear { manager.cancel(it, 0) }
+        book = null
+        owned(manager).forEach { manager.cancel(it.tag, it.id) }
     }
 }

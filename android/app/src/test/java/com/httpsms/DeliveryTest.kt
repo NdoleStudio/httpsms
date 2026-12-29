@@ -89,17 +89,64 @@ class DeliveryTest {
         assertFalse(shouldAlert(7, null, true, false))
     }
 
-    @Test fun acknowledgingAnOlderRowCannotCancelAnotherArrivalInTheSameThread() {
-        val old = LocalMessage(3, true, 4, "123", "", 1000, false, false, 7,
-            false, false, false, emptyList())
-        val arrival = old.copy(id = 4, date = 0)
-        val posted = mutableSetOf(alertTag(arrival))
-        posted.remove(alertTag(old.copy(read = true)))
-        assertEquals(setOf(alertTag(arrival)), posted)
-        assertNotEquals(alertTag(arrival), alertTag(arrival.copy(mms = false)))
-        assertNotEquals(alertTag(arrival), alertTag(arrival.copy(date = 2000)))
-        assertNotEquals(alertTag(arrival), alertTag(arrival.copy(threadId = 5)))
-        assertTrue(posted.remove(alertTag(arrival.copy(read = true, cloud = true))))
+    private val incoming = LocalMessage(3, true, 4, "123", "", 1000, false, false, 7,
+        false, false, false, emptyList())
+
+    @Test fun aBurstOfUnreadMessagesUsesOneNotificationPerThread() {
+        val tags = (1L..100L).map { alertTag(incoming.copy(id = it, mms = it % 2 == 0L)) }.toSet()
+        assertEquals(1, tags.size)
+        assertFalse(alertTag(incoming.copy(threadId = 5)) in tags)
+    }
+
+    @Test fun olderReadOrDelayedPostCannotReplaceOrClearNewerUnreadArrival() {
+        val newer = incoming.copy(id = 4, date = 0)
+        val book = ThreadAlerts()
+        val active = mutableMapOf<String, String>()
+        fun post(row: LocalMessage, order: Long) {
+            book.publish(threadAlert(row, order), { active.remove(it) }) { active[it.tag] = it.token }
+        }
+        post(incoming, 1)
+        post(newer, 3)
+        post(incoming.copy(id = 5), 2)
+        assertEquals(mapOf(alertTag(newer) to threadAlert(newer, 3).token), active)
+        for (stale in listOf(incoming, newer.copy(mms = false), newer.copy(date = 2000))) {
+            book.read(stale) { fail("older acknowledgement canceled the current alert") }
+        }
+        val restored = ThreadAlerts()
+        restored.restore(active.keys.single(), active.values.single()) { fail("unexpected eviction") }
+        restored.read(incoming) { fail("stale acknowledgement after process death") }
+        restored.read(newer.copy(read = true, cloud = true)) { active.remove(it) }
+        assertTrue(active.isEmpty())
+    }
+
+    @Test fun manyThreadsEvictLeastRecentlyUpdatedAlertsWithoutTouchingOtherChannels() {
+        val book = ThreadAlerts()
+        val active = mutableSetOf<String>()
+        fun post(thread: Long, order: Long) {
+            book.publish(threadAlert(incoming.copy(threadId = thread, id = order), order),
+                { active.remove(it) }) { active.add(it.tag) }
+            assertTrue(active.size <= 20)
+        }
+        for (n in 1L..100L) post(n, n)
+        assertEquals((81L..100L).map { "conversation:$it" }.toSet(), active)
+        post(81, 101)
+        post(101, 102)
+        assertTrue("conversation:81" in active)
+        assertFalse("conversation:82" in active)
+        assertTrue(messengerAlert("local.messages", "conversation:81", 0))
+        assertTrue(messengerAlert("local.messages", "conversation:81:mms:12:1000:false", 0))
+        assertFalse(messengerAlert("local.messages", "conversation:other", 0))
+        assertFalse(messengerAlert("listener", "conversation:81", 0))
+        assertFalse(messengerAlert("local.messages", null, 1))
+        assertFalse(messengerAlert("local.messages", "conversation:81", 1))
+    }
+
+    @Test fun restoredAlertsKeepTheMostRecentThreadsAndReserveRoomForNewOnes() {
+        val book = ThreadAlerts()
+        val canceled = mutableListOf<String>()
+        for (id in 1L..25L) book.restore("conversation:$id", "row$id") { canceled += it }
+        book.publish(threadAlert(incoming.copy(threadId = 26), 1), { canceled += it }) {}
+        assertEquals((1..6).map { "conversation:$it" }, canceled)
     }
 
     @Test fun lateCallbackCannotOverwriteRetriedOrReplacedMessage() {
