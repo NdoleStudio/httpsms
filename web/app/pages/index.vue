@@ -163,10 +163,10 @@ const planYearlyMonthlyPrice = computed(
 
     <!-- Features Section -->
     <VSheet class="py-16">
-      <VContainer>
+      <VContainer class="homepage-features">
         <!-- Bulk SMS -->
         <VRow class="mb-16">
-          <VCol cols="12" md="6" class="d-flex align-center" order-lg="2">
+          <VCol cols="12" md="6" class="d-flex align-center">
             <div>
               <h3
                 class="text-display-medium mb-1"
@@ -205,7 +205,7 @@ const planYearlyMonthlyPrice = computed(
               </VBtn>
             </div>
           </VCol>
-          <VCol cols="12" md="6" order-lg="1">
+          <VCol cols="12" md="6">
             <VImg
               class="mb-4"
               max-height="400"
@@ -243,7 +243,7 @@ const planYearlyMonthlyPrice = computed(
 
         <!-- Integrations -->
         <VRow class="mb-16 mt-16">
-          <VCol cols="12" md="6" class="d-flex align-center" order-lg="1">
+          <VCol cols="12" md="6" class="d-flex align-center">
             <div>
               <h3 class="text-display-medium mb-1">
                 Integrations
@@ -267,7 +267,7 @@ const planYearlyMonthlyPrice = computed(
               </VBtn>
             </div>
           </VCol>
-          <VCol cols="12" md="6" order-lg="2">
+          <VCol cols="12" md="6">
             <VImg
               class="mb-4"
               :class="{ 'mt-16': mdAndUp }"
@@ -279,7 +279,7 @@ const planYearlyMonthlyPrice = computed(
 
         <!-- Webhooks -->
         <VRow class="mb-16 mt-16">
-          <VCol cols="12" md="6" class="d-flex align-center" order-lg="2">
+          <VCol cols="12" md="6" class="d-flex align-center">
             <div>
               <h3 class="text-display-medium mb-1">Webhooks</h3>
               <h5 class="text-title-large font-weight-light my-2">
@@ -298,14 +298,14 @@ const planYearlyMonthlyPrice = computed(
               </VBtn>
             </div>
           </VCol>
-          <VCol cols="12" md="6" order-lg="1">
+          <VCol cols="12" md="6">
             <VImg class="mb-4" max-height="300" :src="'/img/connection.svg'" />
           </VCol>
         </VRow>
 
         <!-- Control Sending -->
         <VRow class="mb-16 mt-16">
-          <VCol cols="12" md="6" class="d-flex align-center" order-lg="1">
+          <VCol cols="12" md="6" class="d-flex align-center">
             <div>
               <h3 class="text-display-medium mb-1">Control Sending</h3>
               <h5 class="text-title-large font-weight-light my-2">
@@ -323,14 +323,14 @@ const planYearlyMonthlyPrice = computed(
               </VBtn>
             </div>
           </VCol>
-          <VCol cols="12" md="6" order-lg="2">
+          <VCol cols="12" md="6">
             <VImg class="mb-4" max-height="300" :src="'/img/queue.svg'" />
           </VCol>
         </VRow>
 
         <!-- Monitoring -->
         <VRow class="mb-16 mt-16">
-          <VCol cols="12" md="6" class="d-flex align-center" order-lg="2">
+          <VCol cols="12" md="6" class="d-flex align-center">
             <div>
               <h3 class="text-display-medium mb-1">Monitoring</h3>
               <h5 class="text-title-large font-weight-light my-2">
@@ -339,14 +339,14 @@ const planYearlyMonthlyPrice = computed(
               </h5>
             </div>
           </VCol>
-          <VCol cols="12" md="6" order-lg="1">
+          <VCol cols="12" md="6">
             <VImg class="mb-4" max-height="300" :src="'/img/alert.svg'" />
           </VCol>
         </VRow>
 
         <!-- Open Source -->
         <VRow class="mt-16 mb-16">
-          <VCol cols="12" md="6" class="d-flex align-center" order-lg="1">
+          <VCol cols="12" md="6" class="d-flex align-center">
             <div>
               <h3 class="text-display-medium mb-1">Open Source</h3>
               <h5 class="text-title-large mb-3 font-weight-light my-2">
@@ -366,7 +366,7 @@ const planYearlyMonthlyPrice = computed(
               </a>
             </div>
           </VCol>
-          <VCol cols="12" md="6" order-lg="2">
+          <VCol cols="12" md="6">
             <VImg
               class="mb-4"
               max-height="400"
@@ -377,7 +377,7 @@ const planYearlyMonthlyPrice = computed(
 
         <!-- Encryption -->
         <VRow class="mt-16">
-          <VCol cols="12" md="6" class="d-flex align-center" order-lg="2">
+          <VCol cols="12" md="6" class="d-flex align-center">
             <div>
               <h3 class="text-display-medium mb-1">Encryption 🔐</h3>
               <h5 class="text-title-large mb-3 font-weight-light my-2">
@@ -400,7 +400,7 @@ const planYearlyMonthlyPrice = computed(
               </VBtn>
             </div>
           </VCol>
-          <VCol cols="12" md="6" order-lg="1">
+          <VCol cols="12" md="6">
             <VImg
               class="mb-4"
               max-height="300"
@@ -439,7 +439,7 @@ const planYearlyMonthlyPrice = computed(
 
         <!-- Schedule Messages -->
         <VRow class="mt-16">
-          <VCol cols="12" md="6" class="d-flex align-center" order-lg="2">
+          <VCol cols="12" md="6" class="d-flex align-center">
             <div>
               <h3 class="text-display-medium mb-1">Schedule Text Messages</h3>
               <h5 class="text-headline-small my-2 font-weight-light">
@@ -456,7 +456,7 @@ const planYearlyMonthlyPrice = computed(
               </VBtn>
             </div>
           </VCol>
-          <VCol cols="12" md="6" order-lg="1">
+          <VCol cols="12" md="6">
             <VImg
               class="mb-4"
               max-height="300"
@@ -1114,6 +1114,10 @@ Console.WriteLine(await response.Content.ReadAsStringAsync());</code></pre>
 </template>
 
 <style lang="scss">
+.homepage-features > .v-row:nth-child(odd) {
+  flex-direction: row-reverse;
+}
+
 .gradient-header {
   color: #1ad37f;
   background-image: -webkit-linear-gradient(0deg, #1ad37f 14%, #329ef4 55%);
