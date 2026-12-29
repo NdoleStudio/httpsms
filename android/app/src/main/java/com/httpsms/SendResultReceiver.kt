@@ -45,10 +45,11 @@ class SendResultReceiver : BroadcastReceiver() {
                 val success = when (kind) {
                     "sent" -> ok
                     "delivery" -> {
-                        val status = intent.getByteArrayExtra("pdu")?.let {
-                            SmsMessage.createFromPdu(it, intent.getStringExtra("format") ?: "3gpp")?.status
-                        }
-                        deliverySuccess(ok, status) ?: return@Thread
+                        val format = intent.getStringExtra("format")
+                        val status = if (ok && format != null) intent.getByteArrayExtra("pdu")?.let {
+                            SmsMessage.createFromPdu(it, format)?.status
+                        } else null
+                        deliverySuccess(ok, status, format) ?: return@Thread
                     }
                     "mms" -> ok && mmsAccepted(token, intent.getByteArrayExtra(SmsManager.EXTRA_MMS_DATA))
                     else -> return@Thread
@@ -75,7 +76,7 @@ class SendResultReceiver : BroadcastReceiver() {
         internal fun reject(context: Context, ticket: SendTicket) {
             val token = UUID.randomUUID().toString()
             val failed = SendRecord(token, false, ticket, SendProgress.start(1))
-            if (MessageLedger.get(context).reserveSend(failed)) {
+            if (MessageLedger.get(context).reserveSend(context, failed)) {
                 result(context, token, 0, false, false, "MESSAGE_PREPARATION_FAILED")
             }
         }
@@ -110,14 +111,25 @@ class SendResultReceiver : BroadcastReceiver() {
             } finally {
                 val ticket = record.ticket
                 if (ticket != null && record.nextEvent() != null && ticket.allowed(context)) {
-                    val request = OneTimeWorkRequestBuilder<SendStatusWorker>()
-                        .setInputData(workDataOf("token" to token, CloudSession.KEY to ticket.session))
-                        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                        .addTag(CloudSession.TAG).build()
-                    WorkManager.getInstance(context).enqueueUniqueWork(
-                        "report.$token", ExistingWorkPolicy.APPEND_OR_REPLACE, request
-                    ).result.get()
+                    enqueueReport(context, record, ExistingWorkPolicy.APPEND_OR_REPLACE)
                 }
+            }
+        }
+
+        private fun enqueueReport(context: Context, record: SendRecord, policy: ExistingWorkPolicy) {
+            val ticket = record.ticket ?: return
+            val request = OneTimeWorkRequestBuilder<SendStatusWorker>()
+                .setInputData(workDataOf("token" to record.token, CloudSession.KEY to ticket.session))
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .addTag(CloudSession.TAG).build()
+            WorkManager.getInstance(context).enqueueUniqueWork("report.${record.token}", policy, request).result.get()
+        }
+
+        internal fun reconcileReports(context: Context, session: String) {
+            if (!CloudSession.accepts(context, session)) return
+            val records = MessageLedger.get(context).pendingReports(session)
+            recoverReports(session, records, { it.allowed(context) }) {
+                runCatching { enqueueReport(context, it, ExistingWorkPolicy.KEEP) }
             }
         }
 

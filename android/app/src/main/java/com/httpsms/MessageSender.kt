@@ -51,7 +51,7 @@ object MessageSender {
         val handoff = if (segments == null) carrier.prepareMms(record) else carrier.prepareSms(record, address, segments)
         try {
             return dispatchSend(local, { allowed(context, local, sub, ticket) }, {
-                if (!ledger.reserveSend(record)) false else {
+                if (!ledger.reserveSend(context, record)) false else {
                     SendResultReceiver.scheduleRecovery(context, token)
                     if (pdu != null) {
                         val file = SmsManagerService.pduFile(context, token)

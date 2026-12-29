@@ -122,15 +122,58 @@ class SendingTest {
         assertTrue(rejected.sentSuccessfully)
         assertEquals(listOf(SendEvent("SENT", 5), SendEvent("FAILED", 6, "CANNOT BE DELIVERED")),
             rejected.events())
-        assertNull(deliverySuccess(true, 0x20))
-        assertEquals(false, deliverySuccess(true, 0x40))
-        assertEquals(true, deliverySuccess(true, 0))
+        assertNull(deliverySuccess(true, 0x20, "3gpp"))
+        assertEquals(false, deliverySuccess(true, 0x40, "3gpp"))
+        assertEquals(true, deliverySuccess(true, 0, "3gpp"))
     }
 
     @Test fun unconfirmedForwardingIsNotDelivery() {
-        assertNull(deliverySuccess(true, 1))
-        assertNull(deliverySuccess(true, null))
-        assertEquals(false, deliverySuccess(false, 0))
+        assertNull(deliverySuccess(true, 1, "3gpp"))
+        assertNull(deliverySuccess(true, null, "3gpp"))
+        assertNull(deliverySuccess(true, 0, null))
+        assertNull(deliverySuccess(true, 0, "other"))
+        assertEquals(false, deliverySuccess(false, 0, "3gpp"))
+    }
+
+    @Test fun cdmaAcceptanceAndTemporaryErrorsAreNotDelivery() {
+        assertNull(deliverySuccess(true, 0, "3gpp2"))
+        assertNull(deliverySuccess(true, 0x00010000, "3gpp2"))
+        assertNull(deliverySuccess(true, 0x02040000, "3gpp2"))
+        assertEquals(true, deliverySuccess(true, 0x00020000, "3gpp2"))
+        assertEquals(false, deliverySuccess(true, 0x00030000, "3gpp2"))
+        assertEquals(false, deliverySuccess(true, 0x03050000, "3gpp2"))
+        assertEquals(false, deliverySuccess(false, 0x00020000, "3gpp2"))
+    }
+
+    @Test fun scheduledRequestsCanOutliveTheLocalCallbackWindowWithoutLosingTheirReservation() {
+        val day = 86_400_000L
+        val start = 1L
+        assertTrue(freshRequest("1970-01-02T00:00:00Z", start))
+        assertTrue(freshPush(17 * day, start))
+        val current = SessionStamp("verified", start)
+        val removed = mutableListOf<String?>()
+        pruneSends(17 * day, current) { cutoff, protected ->
+            val rows = listOf(2 * day to "verified", 2 * day to "old", 2 * day to null, 16 * day to null)
+            for ((created, session) in rows) if (created < cutoff && session != protected) removed += session
+        }
+        assertEquals(listOf("old", null), removed)
+    }
+
+    @Test fun lateDirectAndDefaultReportsRequeueAfterProcessDeathWithoutReplayingAcknowledgedEvents() {
+        val ticket = SendTicket("login", "id", "SIM2", 9)
+        val sent = SendProgress.start(1).record(0, false, true, 1)
+        val late = sent.record(0, true, true, 3_600_000)
+        val direct = SendRecord("direct", false, ticket, late, reported = 1)
+        val stored = direct.copy(token = "default", row = 42, stamp = "stamp", applied = 2)
+        val records = listOf(direct, stored, direct.copy(token = "local", ticket = null),
+            direct.copy(token = "reported", reported = 2), direct.copy(token = "waiting", progress = sent),
+            direct.copy(token = "old", ticket = ticket.copy(session = "previous")),
+            direct.copy(token = "disabled", ticket = ticket.copy(sub = 7)))
+        val queued = mutableListOf<String>()
+        recoverReports("login", records, { it.valid("login", 9, true) }) {
+            queued += "${it.token}:${it.nextEvent()?.name}"
+        }
+        assertEquals(listOf("direct:DELIVERED", "default:DELIVERED"), queued)
     }
 
     @Test fun quickReplyDoesNotGuessOrReplaceASelectedSim() {

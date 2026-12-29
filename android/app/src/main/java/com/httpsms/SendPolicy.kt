@@ -18,6 +18,20 @@ internal fun freshPush(sentAt: Long, start: Long) = sentAt > 0 && sentAt >= star
 internal fun freshRequest(request: String, start: Long) =
     runCatching { OffsetDateTime.parse(request).toInstant().toEpochMilli() >= start }.getOrDefault(false)
 
+internal fun pruneSends(now: Long, stored: SessionStamp?, delete: (Long, String) -> Unit) {
+    // A scheduled request can still be valid after the local callback window, even after a SIM pause.
+    delete(now - Constants.PENDING_MMS_TTL_MS, stored?.id.orEmpty())
+}
+
+internal fun recoverReports(
+    session: String, records: List<SendRecord>, allowed: (SendTicket) -> Boolean, enqueue: (SendRecord) -> Unit
+) {
+    for (record in records) {
+        val ticket = record.ticket ?: continue
+        if (ticket.session == session && record.nextEvent() != null && allowed(ticket)) enqueue(record)
+    }
+}
+
 // FCM contains only the message ID. Snapshot both eligible subscriptions until the lookup resolves the SIM.
 internal data class SendPush(val session: String, val time: Long, val first: Int, val second: Int) {
     fun eligible(current: String?, start: Long, sim1: Int?, sim2: Int?) =
@@ -108,9 +122,20 @@ internal fun pictureDimensions(width: Int, height: Int, maxWidth: Int, maxHeight
 
 internal fun allSent(parts: List<Boolean>) = parts.isNotEmpty() && parts.all { it }
 
-internal fun deliverySuccess(ok: Boolean, status: Int?): Boolean? = when {
+internal fun deliverySuccess(ok: Boolean, status: Int?, format: String?): Boolean? = when {
     !ok -> false
     status == null -> null
+    // Android encodes the CDMA error class in bits 25–24 and the bearer status in bits 23–16.
+    format == "3gpp2" -> when ((status ushr 24) and 3) {
+        3 -> false
+        0 -> when ((status ushr 16) and 0xff) {
+            2 -> true
+            3 -> false
+            else -> null // Accepted by the network, not confirmed by the handset.
+        }
+        else -> null
+    }
+    format != "3gpp" -> null
     status == 0 -> true
     status in 0x40..0x7f -> false
     else -> null // Includes forwarded without confirmation and SMSC still attempting delivery.

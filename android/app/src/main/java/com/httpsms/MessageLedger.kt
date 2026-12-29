@@ -63,9 +63,12 @@ internal class MessageLedger private constructor(context: Context) :
         db.execSQL("CREATE INDEX send_expiry ON sends(created)")
     }
 
-    fun reserveSend(record: SendRecord): Boolean {
+    fun reserveSend(context: Context, record: SendRecord): Boolean {
         val now = System.currentTimeMillis()
-        writableDatabase.delete("sends", "created < ?", arrayOf((now - Constants.PENDING_MMS_TTL_MS).toString()))
+        pruneSends(now, Settings.session(context)) { cutoff, protected ->
+            writableDatabase.delete("sends", "created < ? AND (session IS NULL OR session <> ?)",
+                arrayOf(cutoff.toString(), protected))
+        }
         val ticket = record.ticket
         return writableDatabase.insertWithOnConflict("sends", null, contentValuesOf(
             "token" to record.token, "created" to now, "mms" to record.mms, "session" to ticket?.session,
@@ -110,6 +113,12 @@ internal class MessageLedger private constructor(context: Context) :
         "stamp IS NOT NULL AND sent_at > 0 AND (applied = 0 OR (delivery_at > 0 AND applied = 1 AND reason IS NULL))",
         null, null, null, "created", "32").use {
         buildList { while (it.moveToNext()) add(it.getString(0)) }
+    }
+
+    fun pendingReports(session: String): List<SendRecord> = readableDatabase.query("sends", arrayOf("token"),
+        "session = ? AND sent_at > 0 AND (reported = 0 OR (reported = 1 AND delivery_at > 0 AND reason IS NULL))",
+        arrayOf(session), null, null, "created").use {
+        buildList { while (it.moveToNext()) send(it.getString(0))?.let(::add) }
     }
 
     override fun reserve(digest: String, fresh: DeliveryReceipt): DeliveryReceipt? {
