@@ -10,22 +10,25 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.httpsms.services.StickyNotificationService
 import com.httpsms.worker.HeartbeatWorker
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 internal object CloudTasks {
     private const val LEGACY_HEARTBEAT = "TAG_HEARTBEAT_WORKER"
     private val network = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+    // The server uses the last registration it receives. Serialize the entire upload, not just saveToken.
+    private val registrations = Executors.newSingleThreadExecutor()
 
     fun refresh(context: Context, session: String, token: String? = null) {
         if (!CloudSession.accepts(context, session) || !CloudSession.enabled(context)) return
-        if (token == null && System.currentTimeMillis() - Settings.getFcmTokenLastUpdateTimestamp(context) <
-            TimeUnit.DAYS.toMillis(1)) return
         val app = context.applicationContext
-        Thread { updateToken(app, session, token) }.start()
+        registrations.execute { updateToken(app, session, token) }
     }
 
     private fun updateToken(app: Context, session: String, token: String?) {
         if (!CloudSession.accepts(app, session)) return
+        if (token == null && System.currentTimeMillis() - Settings.getFcmTokenLastUpdateTimestamp(app) <
+            TimeUnit.DAYS.toMillis(1)) return
         val currentToken = token ?: firebaseToken() ?: return
         val users = mutableListOf<String?>()
         for (sim in gatewaySims) {

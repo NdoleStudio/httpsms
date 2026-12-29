@@ -16,6 +16,12 @@ import java.net.URL
 import java.time.Instant
 
 
+internal fun outstandingResponse(status: Int, read: () -> String): String? = when (status) {
+    408, 429, in 500..599 -> throw IOException("Temporary outstanding message lookup failure: $status")
+    in 200..299 -> read()
+    else -> null
+}
+
 enum class ReceiveResult {
     SUCCESS,
     CLIENT_ERROR,
@@ -63,6 +69,7 @@ internal class HttpSmsApiService private constructor(
         fun classifyReceiveStatusCode(statusCode: Int): ReceiveResult {
             return when (statusCode) {
                 in 200..299 -> ReceiveResult.SUCCESS
+                408, 429 -> ReceiveResult.RETRYABLE_ERROR
                 in 400..499 -> ReceiveResult.CLIENT_ERROR
                 else -> ReceiveResult.RETRYABLE_ERROR
             }
@@ -76,21 +83,10 @@ internal class HttpSmsApiService private constructor(
             .header(clientVersionHeader, BuildConfig.VERSION_NAME)
             .build()
 
-        val response = client.newCall(request).execute()
-        if (response.isSuccessful) {
-            val payload = ResponseMessage.fromJson(response.body!!.string())?.data
-            if (payload == null) {
-                response.close()
-                Timber.e("cannot decode payload")
-                return null
-            }
-            response.close()
-            return payload
+        val body = client.newCall(request).execute().use { response ->
+            outstandingResponse(response.code) { response.body.string() }
         }
-
-        Timber.e("invalid response with code [${response.code}]")
-        response.close()
-        return null
+        return body?.let { ResponseMessage.fromJson(it)?.data }
     }
 
     fun receiveWithResult(requestPayload: ReceivedMessageRequest): ReceiveResult {

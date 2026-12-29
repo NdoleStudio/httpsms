@@ -191,7 +191,11 @@ class ForwardWorker(context: Context, params: WorkerParameters) : Worker(context
             notification?.transactionId.orEmpty(), notification?.contentLocation.orEmpty(),
             ticket.sub, -1, now, matchedMmsId = id)
         val result = MmsInboxReader.findDownloadedMms(context, record, emptySet(), allowSenderFallback = false)
-        if (result !is MmsLookupResult.Found || !result.candidate.newDelivery(ticket.sub, now)) return null
+        // Only exact observer matches can predate the broadcast; never rewind past Cloud consent.
+        val consent = if (ticket.observer && notification != null) {
+            maxOf(CloudSession.startedAt(context), Settings.since(context, sim, GatewayFeature.INCOMING))
+        } else null
+        if (result !is MmsLookupResult.Found || !result.candidate.newDelivery(ticket.sub, now, consent)) return null
         return result.mms
     }
 }

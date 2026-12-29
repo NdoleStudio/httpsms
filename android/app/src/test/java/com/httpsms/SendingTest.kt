@@ -210,6 +210,16 @@ internal class CarrierResultTest {
 }
 
 internal class CloudReportingTest {
+    @Test fun onlyTransientOutstandingFailuresTriggerWorkerRetry() {
+        for (status in listOf(408, 429, 500, 503)) {
+            assertThrows(java.io.IOException::class.java) { outstandingResponse(status) { error("unexpected body") } }
+        }
+        for (status in listOf(401, 403, 404, 410, 422)) {
+            assertNull(outstandingResponse(status) { error("unexpected body") })
+        }
+        assertEquals("payload", outstandingResponse(200) { "payload" })
+    }
+
     private val deliveredEvent = "DELIVERED"
 
     @Test fun missingMappingPausesReportsWithoutConsumingTheirAcknowledgement() {

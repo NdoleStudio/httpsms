@@ -393,6 +393,10 @@ internal class InboxPolicyTest {
         val candidate = MmsInboxCandidate(1, "tx", "url", 100, "sender", 7)
         assertTrue(candidate.newDelivery(7, 100_900))
         assertFalse(candidate.copy(dateSeconds = 99).newDelivery(7, 100_900))
+        assertTrue(candidate.copy(dateSeconds = 99).newDelivery(7, 100_900, 80_000))
+        assertFalse(candidate.copy(dateSeconds = 99).newDelivery(7, 100_900, 100_000))
+        assertFalse(candidate.copy(dateSeconds = 69).newDelivery(7, 100_900, 10_000))
+        assertFalse(candidate.copy(subscriptionId = 8).newDelivery(7, 100_900, 80_000))
         assertFalse(candidate.copy(subscriptionId = null).newDelivery(7, 100_900))
         assertFalse(candidate.newDelivery(8, 100_900))
     }

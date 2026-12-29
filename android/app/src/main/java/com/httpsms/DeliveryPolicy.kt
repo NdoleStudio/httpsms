@@ -55,8 +55,11 @@ internal data class ForwardTicket(val session: String, val sub: Int, val observe
             if (observer) !play && !default else default
 }
 
-internal fun MmsInboxCandidate.newDelivery(sub: Int, received: Long) =
-    subscriptionId == sub && dateSeconds >= received / 1000
+internal fun MmsInboxCandidate.newDelivery(sub: Int, received: Long, observerConsent: Long? = null): Boolean {
+    val cutoff = if (observerConsent == null) received / 1000
+        else MmsParser.computePreNotificationCutoffSeconds(received, observerConsent)
+    return subscriptionId == sub && dateSeconds >= cutoff
+}
 
 internal fun conversations(messages: List<LocalMessage>, limit: Int): List<LocalMessage> =
     messages.groupBy { it.threadId }.values.map { rows ->
