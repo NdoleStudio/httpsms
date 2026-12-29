@@ -1,19 +1,21 @@
 <script setup lang="ts">
-import { mdiCellphone, mdiPause, mdiPlay } from '@mdi/js'
+import { mdiCellphone, mdiCheckAll, mdiPause, mdiPlay } from '@mdi/js'
 
 const clients = [
   {
     name: 'Claude',
-    x: 75,
+    x: 46,
     color: '#ef8967',
-    route: 'M75 90 V102 Q75 118 91 118 H245',
+    route: 'M46 90 V102 Q46 118 62 118',
   },
+  { name: 'Cursor', x: 144, color: '#e2e8f0', route: 'M144 90 V118' },
   { name: 'Codex', x: 245, color: '#66bdff', route: 'M245 90 V118' },
+  { name: 'Antigravity', x: 352, color: '#88dca4', route: 'M352 90 V118' },
   {
-    name: 'Antigravity',
-    x: 415,
-    color: '#88dca4',
-    route: 'M415 90 V102 Q415 118 399 118 H245',
+    name: 'Grok',
+    x: 450,
+    color: '#e2e8f0',
+    route: 'M450 90 V102 Q450 118 434 118',
   },
 ]
 
@@ -40,11 +42,12 @@ function toggleMotion() {
     >
       <title id="mcp-title">Send a text from your AI assistant</title>
       <desc id="mcp-description">
-        Claude, Codex or Antigravity sends a request through the httpSMS MCP
-        server to your Android phone, which sends the text.
+        Claude, Cursor, Codex, Antigravity, or Grok sends a request through the
+        httpSMS MCP server to your Android phone, which sends the text.
       </desc>
       <g fill="none" stroke="#86918c" stroke-width="2" class="connections">
         <path v-for="client in clients" :key="client.name" :d="client.route" />
+        <path d="M62 118 H245 M434 118 H245" />
         <path d="M245 118 V142" />
         <path d="M245 206 V254" />
       </g>
@@ -56,20 +59,20 @@ function toggleMotion() {
           r="5"
         >
           <animateMotion
-            :path="`${client.route} V142`"
-            :begin="`${i * 2 - 6}s`"
-            dur="6s"
+            :path="`${client.route} H245 V142`"
+            :begin="`${i * 2 - 10}s`"
+            dur="10s"
             calcMode="linear"
             keyPoints="0;1;1"
-            keyTimes="0;0.2;1"
+            keyTimes="0;0.12;1"
             repeatCount="indefinite"
           />
           <animate
             attributeName="opacity"
-            :begin="`${i * 2 - 6}s`"
-            dur="6s"
+            :begin="`${i * 2 - 10}s`"
+            dur="10s"
             values="0;1;1;0;0"
-            keyTimes="0;0.02;0.18;0.2;1"
+            keyTimes="0;0.012;0.108;0.12;1"
             repeatCount="indefinite"
           />
         </circle>
@@ -99,6 +102,9 @@ function toggleMotion() {
         >
           <image
             :href="`/img/logos/${client.name.toLowerCase()}.svg`"
+            :class="{
+              monochrome: client.name === 'Cursor' || client.name === 'Grok',
+            }"
             x="-24"
             y="4"
             width="48"
@@ -107,27 +113,32 @@ function toggleMotion() {
           <text y="78" text-anchor="middle">{{ client.name }}</text>
         </g>
         <rect
-          x="105"
+          x="149"
           y="146"
-          width="280"
+          width="192"
           height="56"
           rx="12"
           fill="#18261c"
           stroke="#70ab5c"
           stroke-width="1.5"
         />
-        <image href="/img/logo.svg" x="125" y="154" width="40" height="40" />
-        <text x="177" y="181">httpSMS MCP server</text>
-        <rect x="63" y="258" width="364" height="84" rx="18" fill="#303331" />
+        <image href="/img/logo.svg" x="169" y="154" width="40" height="40" />
+        <text x="221" y="181">MCP server</text>
+        <rect x="95" y="258" width="300" height="84" rx="18" fill="#303331" />
         <path
           :d="mdiCellphone"
-          transform="translate(81 279) scale(1.7)"
+          transform="translate(113 279) scale(1.7)"
           fill="#a6db97"
         />
-        <text x="134" y="290" fill="#b9c7bd" font-size="19">
+        <text x="166" y="290" fill="#b9c7bd" font-size="19">
           Your Android phone
         </text>
-        <text x="134" y="319">Your order is ready for pickup.</text>
+        <text x="166" y="319">SMS Message Sent</text>
+        <path
+          :d="mdiCheckAll"
+          transform="translate(345 298) scale(1.2)"
+          fill="#58baff"
+        />
       </g>
     </svg>
     <VBtn
@@ -155,6 +166,10 @@ function toggleMotion() {
 
 .connections {
   stroke-dasharray: 5 5;
+}
+
+.monochrome {
+  filter: invert(1);
 }
 
 .motion-control {

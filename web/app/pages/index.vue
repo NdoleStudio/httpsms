@@ -219,12 +219,12 @@ const planYearlyMonthlyPrice = computed(
           <VCol cols="12" md="6">
             <h3 class="text-display-medium mt-0 mb-3">AI Ready</h3>
             <p class="text-title-large font-weight-light mb-4">
-              Ask Claude or Codex to text a customer when their order is ready,
-              then check for a reply. The text comes from your Android number.
+              Connect Claude Code, Cursor, Codex, or another AI agent to the
+              httpSMS MCP server.
             </p>
             <p class="text-title-large font-weight-light mb-4">
-              Connect to the httpSMS MCP server and choose what your assistant
-              can read or send. No API key to copy.
+              Ask your assistant to send an SMS from your Android number, list
+              the phones on your account, or even rotate your API key.
             </p>
             <VBtn
               color="primary"
