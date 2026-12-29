@@ -43,6 +43,7 @@ useSeoMeta({
 })
 
 const config = useRuntimeConfig()
+const mcpGuideUrl = `${config.public.appDocumentationUrl}/features/mcp-server`
 const { lgAndUp, mdAndUp, mdAndDown, md, smAndDown, xl } = useVDisplay()
 
 const selectedTab = ref('javascript')
@@ -53,6 +54,7 @@ const pricing = ref(0)
 const pricingLabels = ['10K', '20K', '50K', '100K', '200K']
 const pricingLabelsFull = ['10,000', '20,000', '50,000', '100,000', '200,000']
 
+const planLabel = computed(() => pricingLabels[pricing.value] ?? '10K')
 const planMessages = computed(() => pricingLabelsFull[pricing.value])
 const planMonthlyPrice = computed(() => [20, 35, 89, 175, 350][pricing.value])
 const planYearlyPrice = computed(
@@ -209,6 +211,33 @@ const planYearlyMonthlyPrice = computed(
               max-height="400"
               :src="'/img/bulk-sms-template.png'"
             />
+          </VCol>
+        </VRow>
+
+        <!-- AI Ready -->
+        <VRow class="mb-16 mt-16" align="center">
+          <VCol cols="12" md="6">
+            <h3 class="text-display-medium mt-0 mb-3">AI Ready</h3>
+            <p class="text-title-large font-weight-light mb-4">
+              Ask Claude or Codex to text a customer when their order is ready,
+              then check for a reply. The text comes from your Android number.
+            </p>
+            <p class="text-title-large font-weight-light mb-4">
+              Connect to the httpSMS MCP server and choose what your assistant
+              can read or send. No API key to copy.
+            </p>
+            <VBtn
+              color="primary"
+              :href="mcpGuideUrl"
+              target="_blank"
+              rel="noopener"
+            >
+              Connect your AI assistant
+              <VIcon end :icon="mdiArrowRightThin" />
+            </VBtn>
+          </VCol>
+          <VCol cols="12" md="6">
+            <McpDiagram />
           </VCol>
         </VRow>
 
@@ -763,7 +792,7 @@ Console.WriteLine(await response.Content.ReadAsStringAsync());</code></pre>
               show-ticks="always"
             >
               <template #thumb-label>
-                {{ pricingLabels[pricing] }}
+                {{ planLabel }}
               </template>
             </VSlider>
           </VCol>
@@ -771,11 +800,11 @@ Console.WriteLine(await response.Content.ReadAsStringAsync());</code></pre>
         <VRow>
           <!-- Free Plan -->
           <VCol cols="12" lg="4">
-            <VCard elevation="4" color="#121212">
-              <VCardText>
+            <VCard elevation="4" color="#121212" class="h-100">
+              <VCardText class="d-flex flex-column h-100">
                 <h1 class="text-center text-display-medium mt-0 mb-4">Free</h1>
                 <p
-                  class="text-body-large text-center mt-0 text-medium-emphasis"
+                  class="text-body-large text-center mt-0 text-medium-emphasis flex-grow-1"
                 >
                   Try sending and receiving SMS on your hobby websites and
                   experiments.
@@ -786,59 +815,29 @@ Console.WriteLine(await response.Content.ReadAsStringAsync());</code></pre>
                 <p class="text-center mt-n3 text-medium-emphasis">
                   No credit card required
                 </p>
-                <VBtn block to="/login" variant="tonal" size="large"
+                <VBtn
+                  block
+                  class="flex-grow-0"
+                  to="/login"
+                  variant="tonal"
+                  size="large"
                   >Get Started</VBtn
                 >
-                <p class="mt-6 text-md-body-large text-title-medium">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Send or receive up to <b>200</b> SMS/month
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Offline notifications for your phone
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Forward received messages via webhook
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Basic email support
-                </p>
+                <PlanFeatures messages="200" support="Basic email support" />
               </VCardText>
             </VCard>
           </VCol>
           <!-- Pro Plan -->
           <VCol cols="12" lg="4">
-            <VCard elevation="4" color="#000000">
-              <VCardText>
+            <VCard elevation="4" color="#000000" class="h-100">
+              <VCardText class="d-flex flex-column h-100">
                 <h1
                   class="text-center text-display-medium mt-0 mb-4 text-primary"
                 >
                   Pro
                 </h1>
                 <p
-                  class="text-body-large text-center mt-0 text-medium-emphasis"
+                  class="text-body-large text-center mt-0 text-medium-emphasis flex-grow-1"
                 >
                   Send and receive more SMS messages like a pro with advanced
                   features.
@@ -858,57 +857,27 @@ Console.WriteLine(await response.Content.ReadAsStringAsync());</code></pre>
                 <p v-else class="text-center mt-n3 text-medium-emphasis">
                   or <b>$8.33</b> per month
                 </p>
-                <VBtn block color="primary" to="/login" size="large"
+                <VBtn
+                  block
+                  class="flex-grow-0"
+                  color="primary"
+                  to="/login"
+                  size="large"
                   >Try For Free</VBtn
                 >
-                <p class="mt-6 text-md-body-large text-title-medium">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Send or receive up to <b>5,000</b> SMS/month
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Offline notifications for your phone
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Forward received messages via webhook
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Priority support
-                </p>
+                <PlanFeatures messages="5,000" support="Priority support" />
               </VCardText>
             </VCard>
           </VCol>
           <!-- Custom Plan -->
           <VCol cols="12" lg="4">
-            <VCard elevation="4" color="#121212">
-              <VCardText>
+            <VCard elevation="4" color="#121212" class="h-100">
+              <VCardText class="d-flex flex-column h-100">
                 <h1 class="text-center text-display-medium mt-0 mb-4">
-                  {{ pricingLabels[pricing] }} Plan
+                  {{ planLabel }} Plan
                 </h1>
                 <p
-                  class="text-body-large text-center mt-0 text-medium-emphasis"
+                  class="text-body-large text-center mt-0 text-medium-emphasis flex-grow-1"
                 >
                   Send and receive up to {{ planMessages }} SMS messages like a
                   power user.
@@ -930,46 +899,18 @@ Console.WriteLine(await response.Content.ReadAsStringAsync());</code></pre>
                 <p v-else class="text-center mt-n3 text-medium-emphasis">
                   or <b>${{ planYearlyMonthlyPrice }}</b> per month
                 </p>
-                <VBtn block variant="tonal" to="/login" size="large"
+                <VBtn
+                  block
+                  class="flex-grow-0"
+                  variant="tonal"
+                  to="/login"
+                  size="large"
                   >Try For Free</VBtn
                 >
-                <p class="mt-6 text-md-body-large text-title-medium">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Send or receive up to
-                  <b>{{ pricingLabels[pricing] }}</b> SMS/month
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Offline notifications for your phone
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Forward received messages via webhook
-                </p>
-                <p class="text-md-body-large text-title-medium mt-n3">
-                  <VIcon
-                    color="primary"
-                    class="mt-n1"
-                    start
-                    :icon="mdiCheckCircle"
-                  />
-                  Priority support
-                </p>
+                <PlanFeatures
+                  :messages="planLabel"
+                  support="Priority support"
+                />
               </VCardText>
             </VCard>
           </VCol>
