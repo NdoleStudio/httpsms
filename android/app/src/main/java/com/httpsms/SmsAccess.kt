@@ -28,8 +28,13 @@ internal object AccessPolicy {
     fun verified(users: List<String?>, count: Int): Boolean =
         count == users.size && !users.firstOrNull().isNullOrBlank() && users.distinct().size == 1
 
-    fun canMigrate(flavor: String, previous: String?, key: String, owner: String) =
+    fun legacyDirect(flavor: String, previous: String?, key: String, owner: String) =
         flavor == "direct" && previous == null && key.isNotBlank() && owner.isNotBlank()
+
+    fun confirmed(approval: Map<Int, Int>?, active: Map<Int, Int>) =
+        approval == active && matches(active, active)
+
+    fun validKey(key: String) = key.isNotEmpty() && key.all { it in '!'..'~' }
 }
 
 object SmsAccess {

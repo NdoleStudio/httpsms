@@ -290,6 +290,7 @@ class HttpSmsApiService private constructor(
     }
 
     internal fun updateFcmToken(phoneNumber: String, sim: String, fcmToken: String): Triple<Phone?, String?, String?> {
+        if (!AccessPolicy.validKey(apiKey)) return Triple(null, "Invalid API key", null)
         val body = """
             {
               "fcm_token": "$fcmToken",
@@ -298,14 +299,13 @@ class HttpSmsApiService private constructor(
             }
         """.trimIndent()
 
-        val request: Request = Request.Builder()
-            .url(resolveURL("/v1/phones/fcm-token"))
-            .put(body.toRequestBody(jsonMediaType))
-            .header(apiKeyHeader, apiKey)
-            .header(clientVersionHeader, BuildConfig.VERSION_NAME)
-            .build()
-
         try {
+            val request = Request.Builder()
+                .url(resolveURL("/v1/phones/fcm-token"))
+                .put(body.toRequestBody(jsonMediaType))
+                .header(apiKeyHeader, apiKey)
+                .header(clientVersionHeader, BuildConfig.VERSION_NAME)
+                .build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     if (response.code in 400..499 && response.code !in setOf(408, 429)) {
@@ -316,6 +316,8 @@ class HttpSmsApiService private constructor(
                 val payload = ResponsePhone.fromJson(response.body.string())?.data
                 return Triple(payload, null, null)
             }
+        } catch (_: IllegalArgumentException) {
+            return Triple(null, "Invalid registration details", null)
         } catch (ex: Exception) {
             return Triple(null, null, "Registration unavailable")
         }

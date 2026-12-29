@@ -4,6 +4,7 @@ import android.content.Context
 import android.telephony.SubscriptionManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.httpsms.AccessPolicy
 import com.httpsms.CloudConfig
 import com.httpsms.CloudSession
 import com.httpsms.Settings
@@ -27,6 +28,8 @@ data class LoginUiState(
     val phoneNumberSIM2Error: String? = null,
     val serverUrlError: String? = null,
     val subscriptions: Map<Int, Int> = emptyMap(),
+    val legacyDirect: Boolean = false,
+    val confirmedSubscriptions: Map<Int, Int>? = null,
     val reconnect: Boolean = false,
     val loginSuccess: Boolean = false
 )
@@ -42,6 +45,7 @@ class LoginViewModel : ViewModel() {
             serverUrl = Settings.getServerUrlOrDefault(context).toString(),
             phoneNumberSIM1 = Settings.getSIM1PhoneNumber(context),
             phoneNumberSIM2 = Settings.getSIM2PhoneNumber(context),
+            legacyDirect = CloudSession.legacyDirect(context),
             reconnect = Settings.reconnectRequired(context)
         )
     }
@@ -65,6 +69,7 @@ class LoginViewModel : ViewModel() {
         }
         state.value = before.copy(
             subscriptions = active.orEmpty(),
+            confirmedSubscriptions = null,
             phoneNumberSIM1 = number(0, before.phoneNumberSIM1),
             phoneNumberSIM2 = number(1, before.phoneNumberSIM2)
         )
@@ -76,11 +81,15 @@ class LoginViewModel : ViewModel() {
     }
 
     fun onPhoneNumberSIM1Change(value: String) {
-        state.value = state.value.copy(phoneNumberSIM1 = value, phoneNumberSIM1Error = null)
+        state.value = state.value.copy(phoneNumberSIM1 = value, phoneNumberSIM1Error = null, confirmedSubscriptions = null)
     }
 
     fun onPhoneNumberSIM2Change(value: String) {
-        state.value = state.value.copy(phoneNumberSIM2 = value, phoneNumberSIM2Error = null)
+        state.value = state.value.copy(phoneNumberSIM2 = value, phoneNumberSIM2Error = null, confirmedSubscriptions = null)
+    }
+
+    fun confirmSubscriptions(confirmed: Boolean) {
+        state.value = state.value.copy(confirmedSubscriptions = if (confirmed) state.value.subscriptions else null)
     }
 
     fun onServerUrlChange(value: String) {
@@ -91,25 +100,32 @@ class LoginViewModel : ViewModel() {
         val form = state.value
         if (form.isLoading) return
         val server = runCatching { URI(form.serverUrl.trim()) }.getOrNull()
+        val key = if (form.legacyDirect && form.apiKey.isEmpty() && server == Settings.getServerUrlOrDefault(context)) {
+            Settings.getApiKeyOrDefault(context)
+        } else form.apiKey
         val invalidNumber = "Enter a valid international phone number"
         val numbers = mapOf(0 to form.phoneNumberSIM1.trim(), 1 to form.phoneNumberSIM2.trim())
             .filterKeys { it in form.subscriptions }
         fun invalid(slot: Int) = slot in numbers && !PhoneNumberValidator.isValidPhoneNumber(numbers.getValue(slot), countryCode)
         when {
             numbers.isEmpty() -> state.value = form.copy(serverUrlError = "An active SIM is required.")
-            form.apiKey.isBlank() -> state.value = form.copy(apiKeyError = "Enter your API key.")
+            form.legacyDirect && !AccessPolicy.confirmed(form.confirmedSubscriptions, form.subscriptions) ->
+                state.value = form.copy(serverUrlError = "Confirm your current SIM numbers to continue.")
+            !AccessPolicy.validKey(key) -> state.value = form.copy(apiKeyError = "Enter a valid API key without spaces or line breaks.")
             invalid(0) -> state.value = form.copy(phoneNumberSIM1Error = invalidNumber)
             invalid(1) -> state.value = form.copy(phoneNumberSIM2Error = invalidNumber)
             server == null || !server.scheme.equals("https", true) || server.host.isNullOrBlank() ->
                 state.value = form.copy(serverUrlError = "Enter an HTTPS server URL.")
             else -> {
-                val config = CloudConfig(form.apiKey.trim(), server,
+                val config = CloudConfig(key, server,
                     numbers.mapValues { PhoneNumberValidator.formatE164(it.value, countryCode) }, form.subscriptions)
                 state.value = form.copy(isLoading = true, apiKeyError = null, serverUrlError = null)
                 val attempt = CloudSession.beginLogin()
                 ticket = attempt
                 viewModelScope.launch {
-                    val result = withContext(Dispatchers.IO) { CloudSession.login(context, attempt, config) }
+                    val result = withContext(Dispatchers.IO) {
+                        CloudSession.login(context, attempt, config, form.confirmedSubscriptions)
+                    }
                     CloudSession.cancelLogin(attempt)
                     state.value = state.value.copy(
                         isLoading = false,

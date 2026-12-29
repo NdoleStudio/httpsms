@@ -5,9 +5,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
@@ -15,7 +13,6 @@ import com.google.android.gms.tasks.Tasks
 import com.google.firebase.messaging.FirebaseMessaging
 import com.httpsms.services.StickyNotificationService
 import com.httpsms.worker.HeartbeatWorker
-import com.httpsms.worker.MigrateCloudWorker
 import java.net.URI
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -35,7 +32,8 @@ internal class CloudConfig(
     val numbers: Map<Int, String>,
     val subscriptions: Map<Int, Int>
 ) {
-    fun valid(context: Context) = key.isNotBlank() && server.scheme.equals("https", true) &&
+    fun valid(context: Context) = AccessPolicy.validKey(key) && server.scheme.equals("https", true) &&
+        (server.port == -1 || server.port in 1..65535) &&
         !server.host.isNullOrBlank() && server.userInfo == null && server.query == null && server.fragment == null &&
         numbers.keys == subscriptions.keys && numbers.values.none { it.isBlank() } &&
         numbers.values.distinct().size == numbers.size &&
@@ -98,10 +96,16 @@ object CloudSession {
 
     internal enum class LoginResult { CONNECTED, REJECTED, RETRY, INVALID }
 
-    internal fun login(context: Context, ticket: String, config: CloudConfig, migration: Boolean = false): LoginResult {
+    internal fun login(
+        context: Context,
+        ticket: String,
+        config: CloudConfig,
+        confirmedSubscriptions: Map<Int, Int>?
+    ): LoginResult {
+        val legacy = legacyDirect(context)
         fun permitted() = synchronized(this) {
             ticket == registration && !connected(context) && config.valid(context) &&
-                (!migration || canMigrate(context))
+                (!legacy || legacyDirect(context) && AccessPolicy.confirmed(confirmedSubscriptions, config.subscriptions))
         }
         if (!permitted()) return LoginResult.INVALID
         val token = firebaseToken() ?: return LoginResult.RETRY
@@ -119,8 +123,10 @@ object CloudSession {
             if (!AccessPolicy.verified(users, config.numbers.size)) return LoginResult.REJECTED
             val owner = users.first()!!
             val previous = Settings.getUserID(context)
-            if (migration && previous.isNotBlank() && previous != owner) return LoginResult.REJECTED
-            if (!migration) Settings.clearCloud(context, reconnect = false)
+            val keepSettings = legacy && config.key == Settings.getApiKeyOrDefault(context) &&
+                config.server == Settings.getServerUrlOrDefault(context)
+            if (keepSettings && previous.isNotBlank() && previous != owner) return LoginResult.REJECTED
+            if (!keepSettings) Settings.clearCloud(context, reconnect = false)
             discardOldWork(context)
             Settings.saveCloud(context, config, owner, token, SessionStamp())
             registration = null
@@ -128,42 +134,18 @@ object CloudSession {
         }
     }
 
-    private fun canMigrate(context: Context) = AccessPolicy.canMigrate(
+    internal fun legacyDirect(context: Context) = AccessPolicy.legacyDirect(
         BuildConfig.FLAVOR, Settings.distribution(context), Settings.getApiKeyOrDefault(context),
         Settings.getSIM1PhoneNumber(context)
     )
 
-    internal fun migrate(context: Context): LoginResult {
-        val ticket: String
-        val config: CloudConfig
-        synchronized(this) {
-            if (!canMigrate(context) || registration != null || !SmsAccess.gatewayAllowed(context)) {
-                return LoginResult.INVALID
-            }
-            val active = SmsAccess.subscriptions(context) ?: return LoginResult.RETRY
-            val numbers = sims.mapIndexed { slot, sim -> slot to Settings.getPhoneNumber(context, sim) }
-                .filter { it.second.isNotBlank() }.toMap()
-            val server = runCatching { Settings.getServerUrlOrDefault(context) }.getOrNull()
-                ?: return LoginResult.INVALID
-            config = CloudConfig(Settings.getApiKeyOrDefault(context), server, numbers, active.filterKeys { it in numbers })
-            ticket = beginLogin()
-        }
-        val result = login(context, ticket, config, migration = true)
-        synchronized(this) {
-            if (ticket == registration && result == LoginResult.REJECTED) disconnect(context, reconnect = true)
-            cancelLogin(ticket)
-        }
-        if (result == LoginResult.CONNECTED) resume(context)
-        return result
-    }
-
-    fun refresh(context: Context, token: String? = null) {
-        val session = id(context) ?: return
-        if (!enabled(context)) return
+    fun refresh(context: Context, session: String, token: String? = null) {
+        if (!accepts(context, session) || !enabled(context)) return
         if (token == null && System.currentTimeMillis() - Settings.getFcmTokenLastUpdateTimestamp(context) <
             TimeUnit.DAYS.toMillis(1)) return
         val app = context.applicationContext
         Thread {
+            if (!accepts(app, session)) return@Thread
             val currentToken = token ?: firebaseToken() ?: return@Thread
             val api = HttpSmsApiService.create(app, session)
             val users = mutableListOf<String?>()
@@ -205,12 +187,8 @@ object CloudSession {
     fun resume(context: Context) {
         val work = WorkManager.getInstance(context)
         if (!connected(context) && Settings.getApiKeyOrDefault(context).isNotBlank()) {
-            if (!canMigrate(context)) {
-                disconnect(context, reconnect = true)
-            } else if (SmsAccess.gatewayAllowed(context)) {
-                work.enqueueUniqueWork("cloud.migration", ExistingWorkPolicy.KEEP,
-                    OneTimeWorkRequestBuilder<MigrateCloudWorker>().setConstraints(network).addTag(TAG).build())
-            }
+            // Old direct installs stored numbers but no trusted subscription IDs.
+            if (legacyDirect(context)) discardOldWork(context) else disconnect(context, reconnect = true)
             return
         }
         val generation = id(context)
@@ -223,7 +201,7 @@ object CloudSession {
             .setInputData(workDataOf(KEY to generation)).setConstraints(network).addTag(TAG).build()
         work.enqueueUniquePeriodicWork("cloud.heartbeat.$generation", ExistingPeriodicWorkPolicy.KEEP, heartbeat)
         runCatching { context.startForegroundService(service.putExtra(KEY, generation)) }
-        refresh(context)
+        refresh(context, generation)
     }
 
     @Synchronized

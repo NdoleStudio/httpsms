@@ -3,6 +3,7 @@ package com.httpsms.ui.login
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,6 +81,9 @@ fun LoginScreen(
         }
         if (uiState.reconnect) {
             Text("Cloud paused. Check your SIMs and sign in again.", color = MaterialTheme.colorScheme.error)
+        }
+        if (uiState.legacyDirect) {
+            Text("Cloud is paused after this update. Check each saved number against your current SIMs. Leave the API key blank to reuse it with your saved server.")
         }
         Spacer(modifier = Modifier.height(16.dp))
         val annotatedString = buildAnnotatedString {
@@ -197,9 +202,20 @@ fun LoginScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
+        if (uiState.legacyDirect && uiState.subscriptions.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = uiState.confirmedSubscriptions != null,
+                    enabled = !uiState.isLoading,
+                    onCheckedChange = viewModel::confirmSubscriptions
+                )
+                Text("I confirm these numbers belong to the SIMs currently in this phone.")
+            }
+        }
         Button(
             onClick = onLoginClick,
-            enabled = !uiState.isLoading,
+            enabled = !uiState.isLoading && (!uiState.legacyDirect || uiState.subscriptions.isEmpty() ||
+                uiState.confirmedSubscriptions != null),
             modifier = Modifier.align(Alignment.CenterHorizontally),
             colors = ButtonDefaults.buttonColors(containerColor = Blue500),
             contentPadding = PaddingValues(horizontal = 32.dp, vertical = 16.dp)

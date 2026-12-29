@@ -47,7 +47,8 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
      * FCM registration token is initially generated so this is where you would retrieve the token.
      */
     override fun onNewToken(token: String) {
-        CloudSession.refresh(applicationContext, token)
+        val session = CloudSession.id(applicationContext) ?: return
+        CloudSession.refresh(applicationContext, session, token)
     }
     // [END on_new_token]
 
