@@ -36,7 +36,7 @@ internal object MmsStorage {
     fun status(context: Context, id: Long, failed: Boolean) {
         check(context.localAccess())
         val state = if (failed) MessageStore.DOWNLOAD_FAILED else MessageStore.DOWNLOAD_PENDING
-        context.contentResolver.update(row(id), contentValuesOf("st" to state),
+        context.contentResolver.update(row(id), contentValuesOf("st" to state, "read" to 0, "seen" to 0),
             "m_type = ?", arrayOf(PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND.toString()))
     }
 
@@ -85,7 +85,7 @@ internal object MmsStorage {
         cc.forEach { address(context, id, PduHeaders.CC, it) }
         val values = contentValuesOf(
             "thread_id" to thread, "date_sent" to pdu.date, "m_size" to size,
-            "m_type" to PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF, "st" to 0,
+            "m_type" to PduHeaders.MESSAGE_TYPE_RETRIEVE_CONF, "st" to 0, "read" to 0, "seen" to 0,
             "ct_t" to pdu.contentType?.toString(Charsets.UTF_8),
             "m_id" to pdu.messageId?.toString(Charsets.UTF_8), "sub" to pdu.subject?.string
         )

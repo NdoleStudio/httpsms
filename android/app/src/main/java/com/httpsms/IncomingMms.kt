@@ -35,6 +35,23 @@ internal fun downloadStep(access: Boolean, ready: Boolean, action: String) = whe
 
 internal fun discardResponse(valid: Boolean, location: String?) = !valid && !location.isNullOrBlank()
 
+internal fun scheduleDownload(
+    request: Download,
+    persist: ((Download) -> Unit)?,
+    enqueue: (Download) -> Unit,
+    queued: (Download) -> Unit
+): Boolean {
+    persist?.invoke(request)
+    return try {
+        enqueue(request)
+        queued(request)
+        true
+    } catch (_: Exception) {
+        // The action stays in SQLite until WorkManager confirms its own durable commit.
+        false
+    }
+}
+
 class IncomingMms : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val id = intent.getLongExtra("id", -1)
@@ -43,11 +60,7 @@ class IncomingMms : BroadcastReceiver() {
         val pending = goAsync()
         Thread {
             try {
-                val request = MessageLedger.get(context).download(id) ?: return@Thread
-                if (request.token != token) return@Thread
-                val file = file(context, token)
-                val ready = acceptDownload(success, file.length()) && file.renameTo(file(context, token, ".ready"))
-                enqueue(context, request, if (ready) "complete" else "fail")
+                result(context, id, token, success)
             } finally {
                 pending.finish()
             }
@@ -58,6 +71,18 @@ class IncomingMms : BroadcastReceiver() {
         private fun file(context: Context, token: String, suffix: String = "") =
             File(File(context.filesDir, "mms_download").apply { mkdirs() }, token + suffix)
 
+        @Synchronized
+        private fun result(context: Context, id: Long, token: String, success: Boolean) {
+            val ledger = MessageLedger.get(context)
+            val request = ledger.download(id) ?: return
+            if (request.token != token) return
+            val temp = file(context, token)
+            val ready = acceptDownload(success, temp.length()) && temp.renameTo(file(context, token, ".ready"))
+            val completion = request.copy(action = if (ready) "complete" else "fail")
+            dispatch(context, completion)
+        }
+
+        @Synchronized
         internal fun receive(
             context: Context, sub: Int, now: Long, session: String?, data: ByteArray, pdu: GenericPdu?
         ) {
@@ -68,9 +93,32 @@ class IncomingMms : BroadcastReceiver() {
                 transaction?.toString(Charsets.UTF_8).orEmpty(), location)
             val request = Download(id, checkNotNull(MessageStore.identity(context, true, id)),
                 UUID.randomUUID().toString(), session, now)
-            MessageLedger.get(context).save(request)
             if (pdu is RetrieveConf) file(context, request.token, ".ready").writeBytes(data)
-            enqueue(context, request, "start")
+            dispatch(context, request)
+        }
+
+        private fun dispatch(context: Context, request: Download, persisted: Boolean = false): Boolean {
+            val ledger = MessageLedger.get(context)
+            return scheduleDownload(request, if (persisted) null else { item -> ledger.save(item) },
+                { enqueue(context, it, checkNotNull(it.action)) }, ledger::clearAction)
+        }
+
+        @Synchronized
+        internal fun reconcile(context: Context) {
+            if (!context.localAccess()) return
+            val ledger = MessageLedger.get(context)
+            for (request in ledger.outstanding()) {
+                if (dispatch(context, request, persisted = true)) continue
+                // A persistent scheduler failure must leave a user-retryable row, not a spinner.
+                val row = MessageStore.get(context, true, request.id, request.stamp)
+                if (row != null && row.pending && !row.outgoing) fail(context, request.id)
+                ledger.clearAction(request)
+            }
+        }
+
+        private fun fail(context: Context, id: Long) {
+            MmsStorage.status(context, id, true)
+            MessageStore.get(context, true, id)?.let { runCatching { MessageAlerts.show(context, it) } }
         }
 
         internal fun cleanup(context: Context, request: Download) {
@@ -86,11 +134,11 @@ class IncomingMms : BroadcastReceiver() {
             val old = ledger.download(id) ?: return
             val row = MessageStore.get(context, true, id, old.stamp) ?: return
             if (row.outgoing || !row.failed) return
-            val request = if (file(context, old.token, ".ready").exists()) old
-                else old.copy(token = UUID.randomUUID().toString())
+            val token = if (file(context, old.token, ".ready").exists()) old.token else UUID.randomUUID().toString()
+            val request = old.copy(token = token, action = "start")
             ledger.save(request)
             MmsStorage.status(context, id, false)
-            enqueue(context, request, "start")
+            if (!dispatch(context, request, persisted = true)) fail(context, id)
         }
 
         private fun enqueue(context: Context, request: Download, action: String) {
@@ -151,8 +199,7 @@ class IncomingMms : BroadcastReceiver() {
                 if (!context.localAccess()) return false
                 temp.delete()
                 if (ready.exists() && discardResponse(valid, MmsStorage.location(context, id))) ready.delete()
-                MmsStorage.status(context, id, true)
-                MessageStore.get(context, true, id)?.let { runCatching { MessageAlerts.show(context, it) } }
+                fail(context, id)
                 return true
             }
             cleanup(context, request)

@@ -58,15 +58,75 @@ class DeliveryTest {
         assertTrue(acceptDownload(true, 3_000_000))
     }
 
-    @Test fun multipartReplayKeepsFirstAuthorizationEvenIfDisconnected() {
+    @Test fun observerReplayAfterLoginCannotForwardAnUnauthorizedDelivery() {
+        val receipts = mutableSetOf<String>()
+        val forwarded = mutableListOf<ForwardTicket>()
+        val login = ForwardTicket("new", 5, true)
+        for (mms in listOf(false, true)) {
+            val digest = receipt(mms, 5, listOf(byteArrayOf(1, 2)))
+            for (ticket in listOf(null, login)) {
+                routeDelivery(digest, true, ticket, receipts::add, { forwarded.add(it) }, { fail("observer wrote locally") })
+            }
+        }
+        assertEquals(2, receipts.size)
+        assertTrue(forwarded.isEmpty())
+        routeDelivery("new delivery", true, login, receipts::add, { forwarded.add(it) }, { fail() })
+        assertEquals(listOf(login), forwarded)
+    }
+
+    @Test fun failedSchedulingKeepsOriginalDownloadAndReplayCannotInsertAnotherRow() {
+        val receipts = mutableSetOf<String>()
+        val rows = mutableListOf<Download>()
+        val scheduled = mutableListOf<Download>()
+        fun deliver(ticket: ForwardTicket?) {
+            routeDelivery("same", false, ticket, receipts::add, { fail() }) { session ->
+                val request = Download(7, "row", "attempt", session, 123)
+                assertFalse(scheduleDownload(request, { rows.add(it) }, {
+                    assertEquals(request, rows.single())
+                    error("scheduler unavailable")
+                }, { fail() }))
+            }
+        }
+        deliver(null)
+        deliver(ForwardTicket("new", 5, false))
+        assertEquals(1, rows.size)
+        assertNull(rows.single().session)
+        val outstanding = rows.toMutableList()
+        assertTrue(scheduleDownload(outstanding.single(), null, { scheduled.add(it) }, { outstanding.remove(it) }))
+        assertTrue(outstanding.isEmpty())
+        assertEquals(rows, scheduled)
+    }
+
+    @Test fun mixedTransportPreviewsOnlyRequestOnePerThreadAndTransport() {
+        val calls = mutableListOf<Pair<Long, Boolean>>()
+        val page = threadPreviews(linkedMapOf(1L to true, 2L to false, 3L to true), 2) { id, mms, limit ->
+            calls += id to mms
+            assertEquals(1, limit)
+            if (mms != (id == 1L)) emptyList() else listOf(
+                LocalMessage(id, mms, id, "a", "", id, false, true, 5, false, false, false, emptyList())
+            )
+        }
+        assertEquals(listOf(2L, 1L), page.map { it.threadId })
+        assertFalse(page.first().read)
+        assertEquals(listOf(1L to false, 1L to true, 2L to false, 2L to true), calls)
+    }
+
+    @Test fun threadReadUpdateExcludesPendingMmsButIncludesFinalFailures() {
+        assertFalse(readSelection(false).contains("m_type"))
+        assertTrue(readSelection(true).contains("(m_type != 130 OR st = 135)"))
+    }
+
+    @Test fun multipartReplayOnlyInsertsOnceAndPreservesPartBoundaries() {
         val seen = mutableSetOf<String>()
+        val rows = mutableListOf<String?>()
         val pdus = listOf(byteArrayOf(1, 2), byteArrayOf(3))
-        fun deliver(sub: Int, parts: List<ByteArray>) = seen.add(receipt(false, sub, parts))
-        assertTrue(deliver(5, pdus))
-        assertFalse(deliver(5, pdus.map { it.clone() }))
-        assertTrue(deliver(6, pdus))
-        assertTrue(deliver(5, listOf(byteArrayOf(1), byteArrayOf(2, 3))))
-        assertTrue(seen.add(receipt(true, 5, pdus)))
+        fun deliver(sub: Int, parts: List<ByteArray>, ticket: ForwardTicket? = null) =
+            routeDelivery(receipt(false, sub, parts), false, ticket, seen::add, { fail() }, { rows.add(it) })
+        deliver(5, pdus)
+        deliver(5, pdus.map { it.clone() }, ForwardTicket("new", 5, false))
+        deliver(6, pdus)
+        deliver(5, listOf(byteArrayOf(1), byteArrayOf(2, 3)))
+        assertEquals(listOf<String?>(null, null, null), rows)
     }
 
     @Test fun onlyAcknowledgedOriginalRowShowsBadge() {

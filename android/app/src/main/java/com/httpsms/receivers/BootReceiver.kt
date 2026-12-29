@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import com.httpsms.CloudSession
+import com.httpsms.IncomingMms
 import com.httpsms.MessageAlerts
 import com.httpsms.SmsAccess
 
@@ -16,6 +17,17 @@ class BootReceiver : BroadcastReceiver() {
                 if (!SmsAccess.isDefault(context)) MessageAlerts.clearAll(context)
                 CloudSession.roleChanged(context)
             }
+            else -> return
+        }
+        if (SmsAccess.isDefault(context)) {
+            val pending = goAsync()
+            Thread {
+                try {
+                    runCatching { IncomingMms.reconcile(context) }
+                } finally {
+                    pending.finish()
+                }
+            }.start()
         }
     }
 }

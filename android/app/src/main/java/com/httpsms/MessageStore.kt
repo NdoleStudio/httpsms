@@ -1,11 +1,13 @@
 package com.httpsms
 
 import android.Manifest
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
+import android.os.Bundle
 import android.provider.Telephony
 import android.provider.Telephony.Mms
 import android.provider.Telephony.Sms
@@ -14,6 +16,23 @@ import com.google.android.mms.pdu_alt.PduHeaders
 
 internal fun Context.localAccess() = SmsAccess.isDefault(this) &&
     checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+
+internal fun readSelection(mms: Boolean): String {
+    val unread = "thread_id = ? AND (read = 0 OR seen = 0)"
+    return if (!mms) unread else
+        "$unread AND (m_type != ${PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND} OR st = ${MessageStore.DOWNLOAD_FAILED})"
+}
+
+internal fun threadPreviews(
+    read: Map<Long, Boolean>,
+    limit: Int,
+    page: (Long, Boolean, Int) -> List<LocalMessage>
+): List<LocalMessage> {
+    val previews = read.keys.take(limit).flatMap { thread ->
+        page(thread, false, 1) + page(thread, true, 1)
+    }
+    return conversations(previews.map { it.copy(read = it.read && read[it.threadId] != false) }, limit)
+}
 
 object MessageStore {
     internal const val DOWNLOAD_FAILED = 0x87
@@ -34,11 +53,17 @@ object MessageStore {
         return receipt(mms, number("sub_id").toInt(), data)
     }
 
-    private fun rows(context: Context, mms: Boolean, where: String, args: Array<String>): Cursor {
+    private fun rows(context: Context, mms: Boolean, where: String, args: Array<String>, limit: Int = 1): Cursor {
         check(context.localAccess())
+        val query = Bundle().apply {
+            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, where)
+            putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
+            putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "date DESC, _id DESC")
+            putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
+        }
         return checkNotNull(context.contentResolver.query(
             if (mms) Mms.CONTENT_URI else Sms.CONTENT_URI, if (mms) mmsFields else smsFields,
-            where, args, "date DESC, _id DESC"
+            query, null
         ))
     }
 
@@ -64,40 +89,33 @@ object MessageStore {
 
     fun threads(context: Context, limit: Int): List<LocalMessage> {
         if (limit <= 0 || !context.localAccess()) return emptyList()
+        IncomingMms.reconcile(context)
         val uri = Telephony.Threads.CONTENT_URI.buildUpon().appendQueryParameter("simple", "true").build()
         val read = mutableMapOf<Long, Boolean>()
         context.contentResolver.query(uri, arrayOf("_id", "read"), null, null, "date DESC")?.use {
             while (read.size < limit && it.moveToNext()) read[it.getLong(0)] = it.getInt(1) == 1
         }
         MessageLedger.get(context).prune(context) { mms, id -> identity(context, mms, id) }
-        val previews = read.keys.chunked(200).flatMap { ids ->
-            page(context, ids, ids.size, true)
-        }
-        return conversations(previews.map { it.copy(read = it.read && read[it.threadId] != false) }, limit)
+        return threadPreviews(read, limit) { thread, mms, count -> page(context, thread, mms, count) }
     }
 
     fun messages(context: Context, threadId: Long, limit: Int): List<LocalMessage> {
         if (limit <= 0 || !context.localAccess()) return emptyList()
-        return page(context, listOf(threadId), limit, false).sortedByDescending { it.date }.take(limit).reversed()
+        IncomingMms.reconcile(context)
+        return (page(context, threadId, false, limit) + page(context, threadId, true, limit))
+            .sortedByDescending { it.date }.take(limit).reversed()
     }
 
-    private fun page(context: Context, ids: List<Long>, limit: Int, previews: Boolean): List<LocalMessage> {
-        val result = mutableListOf<LocalMessage>()
-        for (mms in listOf(false, true)) {
-            val box = if (mms) "msg_box" else "type"
-            val selection = "thread_id IN (${ids.joinToString { "?" }}) AND $box IN (1,2,4,5,6)" +
-                if (mms) " AND m_type IN (128,130,132)" else ""
-            val seen = mutableSetOf<Long>()
-            rows(context, mms, selection, ids.map { it.toString() }.toTypedArray()).use {
-                var remaining = limit
-                while (remaining > 0 && it.moveToNext()) {
-                    if (previews && !seen.add(it.number("thread_id"))) continue
-                    result.add(it.message(context, mms))
-                    remaining--
-                }
+    private fun page(context: Context, thread: Long, mms: Boolean, limit: Int): List<LocalMessage> {
+        val box = if (mms) "msg_box" else "type"
+        val selection = "thread_id = ? AND $box IN (1,2,4,5,6)" +
+            if (mms) " AND m_type IN (128,130,132)" else ""
+        return rows(context, mms, selection, arrayOf(thread.toString()), limit).use { cursor ->
+            // Older providers may ignore QUERY_ARG_LIMIT; never advance beyond this thread's page.
+            buildList {
+                while (size < limit && cursor.moveToNext()) add(cursor.message(context, mms))
             }
         }
-        return result
     }
 
     private fun Cursor.message(context: Context, mms: Boolean): LocalMessage {
@@ -151,7 +169,7 @@ object MessageStore {
         for (uri in listOf(Sms.CONTENT_URI, Mms.CONTENT_URI)) {
             if (!context.localAccess()) return
             context.contentResolver.update(uri, contentValuesOf("read" to 1, "seen" to 1),
-                "thread_id = ? AND (read = 0 OR seen = 0)", arrayOf(threadId.toString()))
+                readSelection(uri == Mms.CONTENT_URI), arrayOf(threadId.toString()))
         }
         MessageAlerts.clear(context, threadId)
     }
