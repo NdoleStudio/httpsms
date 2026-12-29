@@ -79,6 +79,8 @@ class InboundWorker(context: Context, params: WorkerParameters) : Worker(context
         internal fun stage(context: Context, digest: String, item: Inbound) {
             val original = spool(context).stage(digest, item)
             runCatching { MessageLedger.get(context).reserve(digest, DeliveryReceipt(original.received, true, original.session)) }
+            // Already on the receiver's serial executor. Don't wait for a job slot to show a text.
+            if (!original.mms && runCatching { deliver(context, digest) }.isSuccess) return
             enqueue(context, digest, ExistingWorkPolicy.APPEND_OR_REPLACE)
         }
 
@@ -93,15 +95,13 @@ class InboundWorker(context: Context, params: WorkerParameters) : Worker(context
                 .setInputData(workDataOf("digest" to digest)).build()
             WorkManager.getInstance(context).enqueueUniqueWork("inbound.$digest", policy, work).result.get()
         }
-    }
 
-    override fun doWork(): Result {
-        val context = applicationContext
-        val digest = inputData.getString("digest") ?: return Result.failure()
-        val queue = spool(context)
-        return try {
-            val item = queue.read(digest) ?: return Result.success()
-            if (!context.localAccess()) return Result.retry()
+        // A recovery worker may have found the spool file during the broadcast.
+        @Synchronized
+        private fun deliver(context: Context, digest: String) {
+            val queue = spool(context)
+            val item = queue.read(digest) ?: return
+            check(context.localAccess())
             val ticket = item.session?.let { ForwardTicket(it, item.sub, false) }
             val pdu = if (item.mms) checkNotNull(MmsParser.decode(item.parts.single())) else null
             routeDelivery(digest, false, ticket, item.received, MessageLedger.get(context), {}, { received ->
@@ -123,6 +123,13 @@ class InboundWorker(context: Context, params: WorkerParameters) : Worker(context
             }
             if (item.mms) IncomingMms.reconcile(context)
             queue.remove(digest)
+        }
+    }
+
+    override fun doWork(): Result {
+        val digest = inputData.getString("digest") ?: return Result.failure()
+        return try {
+            deliver(applicationContext, digest)
             Result.success()
         } catch (_: Exception) {
             Result.retry()

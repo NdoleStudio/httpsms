@@ -46,7 +46,7 @@ class LocalDelivery : DeliveryReceiver(Intents.SMS_DELIVER_ACTION, mms = false) 
         internal fun delivered(context: Context, mms: Boolean, id: Long, now: Long, session: String?) {
             if (!context.localAccess()) return
             val row = MessageStore.get(context, mms, id) ?: return
-            runCatching { MessageAlerts.show(context, row) }
+            runCatching { MessageAlerts.show(context, row, now) }
             if (session == null) return
             val ticket = ForwardTicket(session, row.subscriptionId, false)
             if (ticket.registeredSim(context, now) == null) return

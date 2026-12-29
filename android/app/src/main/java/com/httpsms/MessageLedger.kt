@@ -103,8 +103,9 @@ internal class MessageLedger private constructor(context: Context) :
 
     fun failedPhoneSend(mms: Boolean, id: Long, stamp: String): Boolean =
         readableDatabase.query("sends", arrayOf("token"),
-            "provider_id = ? AND mms = ? AND stamp = ? AND session IS NULL AND sent LIKE '%-%'",
-            arrayOf(id.toString(), if (mms) "1" else "0", stamp), null, null, null, "1")
+            "provider_id = ? AND mms = ? AND stamp = ? AND session IS NULL AND sent LIKE '%-%' AND created >= ?",
+            arrayOf(id.toString(), if (mms) "1" else "0", stamp,
+                (System.currentTimeMillis() - Constants.PENDING_MMS_TTL_MS).toString()), null, null, null, "1")
             .use { it.moveToFirst() }
 
     fun saveProgress(token: String, state: SendProgress) {

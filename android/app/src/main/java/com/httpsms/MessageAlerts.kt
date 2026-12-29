@@ -14,7 +14,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicLong
 
 internal fun shouldAlert(thread: Long, visible: Long?, local: Boolean, allowed: Boolean) =
     local && allowed && visible != thread
@@ -22,6 +21,7 @@ internal fun shouldAlert(thread: Long, visible: Long?, local: Boolean, allowed: 
 private const val TAG = "conversation:"
 private const val CHANNEL = "local.messages"
 private const val ROW = "com.httpsms.notification.row"
+private const val RECEIVED = "com.httpsms.notification.received"
 private const val MAX_THREADS = 20
 private val ownedTag = Regex("""conversation:\d+(?::(?:sms|mms):\d+:-?\d+:(?:true|false))?""")
 
@@ -39,13 +39,13 @@ internal fun threadAlert(row: LocalMessage, order: Long) =
 internal class ThreadAlerts {
     private val posted = linkedMapOf<String, ThreadAlert>()
 
-    fun restore(tag: String, token: String, cancel: (String) -> Unit) {
-        publish(ThreadAlert(tag, token, 0), cancel) {}
+    fun restore(tag: String, token: String, order: Long = 0, cancel: (String) -> Unit) {
+        publish(ThreadAlert(tag, token, order), cancel) {}
     }
 
     fun publish(alert: ThreadAlert, cancel: (String) -> Unit, notify: (ThreadAlert) -> Unit) {
         val previous = posted[alert.tag]
-        if (previous != null && previous.order >= alert.order) return
+        if (previous != null && (previous.order > alert.order || previous == alert)) return
         if (previous == null && posted.size >= MAX_THREADS) {
             val oldest = posted.keys.first()
             cancel(oldest)
@@ -70,7 +70,6 @@ internal class ThreadAlerts {
 }
 
 object MessageAlerts {
-    private val arrivals = AtomicLong()
     private var book: ThreadAlerts? = null
 
     private fun owned(manager: NotificationManager) = manager.activeNotifications.filter {
@@ -86,7 +85,9 @@ object MessageAlerts {
             if (token == null || ':' in item.tag.removePrefix(TAG)) {
                 manager.cancel(item.tag, item.id)
             } else {
-                alerts.restore(item.tag, token) { manager.cancel(it, 0) }
+                alerts.restore(item.tag, token, item.notification.extras.getLong(RECEIVED)) {
+                    manager.cancel(it, 0)
+                }
             }
         }
         book = alerts
@@ -108,9 +109,8 @@ object MessageAlerts {
 
     internal fun showing(message: LocalMessage) = message.identity() in visible.rows
 
-    internal fun show(context: Context, message: LocalMessage) {
+    internal fun show(context: Context, message: LocalMessage, order: Long = message.date) {
         if (message.read || !context.localAccess() || showing(message)) return
-        val order = arrivals.incrementAndGet()
         if (visibleThread != message.threadId) return post(context, message, order)
 
         // The provider can notify us before Compose lays out the new row. Give the live
@@ -148,7 +148,10 @@ object MessageAlerts {
         val alert = threadAlert(message, order)
         val notification = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .addExtras(Bundle().apply { putString(ROW, alert.token) })
+            .addExtras(Bundle().apply {
+                putString(ROW, alert.token)
+                putLong(RECEIVED, order)
+            })
             .setContentTitle(message.address.ifBlank { "New message" })
             .setContentText(message.text.ifBlank { "Picture message" })
             .setContentIntent(open)

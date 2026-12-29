@@ -160,6 +160,15 @@ class DeliveryTest {
         assertFalse(alertTag(incoming.copy(threadId = 5)) in tags)
     }
 
+    @Test fun recoveredOlderDeliveryCannotReplaceANewerAlertAfterRestart() {
+        val book = ThreadAlerts()
+        val newer = threadAlert(incoming.copy(id = 2), 200)
+        book.restore(newer.tag, newer.token, newer.order) { fail("unexpected eviction") }
+        book.publish(threadAlert(incoming, 100), { fail("unexpected cancellation") }) {
+            fail("older delivery replaced a newer unread alert")
+        }
+    }
+
     @Test fun olderReadOrDelayedPostCannotReplaceOrClearNewerUnreadArrival() {
         val newer = incoming.copy(id = 4, date = 0)
         val book = ThreadAlerts()
