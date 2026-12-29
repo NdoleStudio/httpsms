@@ -8,6 +8,7 @@ defineProps<{
 
 const features = [
   'REST API and MCP server',
+  'MMS messaging',
   'Offline notifications for your phone',
   'Forward received messages via webhook',
 ]
