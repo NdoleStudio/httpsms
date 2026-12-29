@@ -6,6 +6,7 @@ import android.content.Intent
 import android.provider.Telephony.Sms.Intents
 import android.telephony.SubscriptionManager
 import com.google.android.mms.pdu_alt.NotificationInd
+import com.google.android.mms.pdu_alt.RetrieveConf
 import timber.log.Timber
 import java.util.concurrent.Executors
 
@@ -13,13 +14,24 @@ internal fun routeDelivery(
     digest: String,
     observer: Boolean,
     ticket: ForwardTicket?,
-    claim: (String) -> Boolean,
+    now: Long,
+    receipts: ReceiptBook,
     forward: (ForwardTicket) -> Unit,
-    store: (String?) -> Unit
+    insert: (Long) -> Long,
+    stored: (Long, Long, String?) -> Unit
 ) {
-    // Even a disconnected observer consumes the receipt; a replay cannot acquire a later login.
-    if (!claim(digest)) return
-    if (observer) ticket?.let(forward) else store(ticket?.session)
+    val fresh = DeliveryReceipt(now, !observer, if (observer) null else ticket?.session)
+    val previous = receipts.reserve(digest, fresh)
+    if (observer) {
+        if (previous == null) ticket?.let(forward)
+        return
+    }
+    val original = previous ?: fresh
+    if (!original.needsInsert) return
+    val id = insert(original.received)
+    // Seal the receipt before addresses, notifications or scheduling can fail.
+    receipts.inserted(digest)
+    stored(id, original.received, original.session?.takeIf { it == ticket?.session })
 }
 
 internal fun receivingSubscription(sub: Int, slot: Int, active: Map<Int, Int>?): Int = when {
@@ -75,6 +87,7 @@ abstract class DeliveryReceiver(
                 val parts = if (mms) listOf(data ?: return@execute) else messages.map { it.pdu }
                 if (parts.isEmpty() || mms && !acceptDownload(true, parts.first().size.toLong())) return@execute
                 val pdu = data?.let(MmsParser::decode)
+                if (mms && pdu !is NotificationInd && pdu !is RetrieveConf) return@execute
                 val digest = if (pdu is NotificationInd) {
                     notificationReceipt(sub, pdu.transactionId?.toString(Charsets.UTF_8).orEmpty(),
                         pdu.contentLocation?.toString(Charsets.UTF_8).orEmpty(), parts.first())
@@ -83,15 +96,17 @@ abstract class DeliveryReceiver(
                 if (mms && !observer) runCatching { IncomingMms.reconcile(context) }
                 val sender = messages.firstOrNull()?.displayOriginatingAddress.orEmpty()
                 fun body() = messages.joinToString("") { it.messageBody.orEmpty() }
-                routeDelivery(digest, observer, ticket, { ledger.claim(it, now) }, { original ->
+                routeDelivery(digest, observer, ticket, now, ledger, { original ->
                     if (allowed(context)) ForwardWorker.observe(context, original, now, data, sender, body())
-                }) { originalSession ->
+                }, { received ->
+                    if (mms) MmsStorage.pending(context, sub, received, checkNotNull(pdu))
+                    else MessageStore.insertSms(context, sub, sender.ifBlank { "Unknown" },
+                        body(), messages.first().timestampMillis, received)
+                }) { id, received, originalSession ->
                     if (mms) {
-                        IncomingMms.receive(context, sub, now, originalSession, parts.first(), pdu)
+                        IncomingMms.receive(context, id, received, originalSession, parts.first(), checkNotNull(pdu))
                     } else {
-                        val id = MessageStore.insertSms(context, sub, sender.ifBlank { "Unknown" },
-                            body(), messages.first().timestampMillis, now)
-                        LocalDelivery.delivered(context, false, id, now, originalSession)
+                        LocalDelivery.delivered(context, false, id, received, originalSession)
                     }
                 }
             } catch (_: Exception) {

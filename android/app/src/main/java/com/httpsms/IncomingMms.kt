@@ -16,7 +16,7 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.google.android.mms.pdu_alt.GenericPdu
-import com.google.android.mms.pdu_alt.NotificationInd
+import com.google.android.mms.pdu_alt.PduHeaders
 import com.google.android.mms.pdu_alt.RetrieveConf
 import java.io.File
 import java.util.UUID
@@ -84,17 +84,14 @@ class IncomingMms : BroadcastReceiver() {
 
         @Synchronized
         internal fun receive(
-            context: Context, sub: Int, now: Long, session: String?, data: ByteArray, pdu: GenericPdu?
+            context: Context, id: Long, now: Long, session: String?, data: ByteArray, pdu: GenericPdu
         ) {
-            if (pdu !is NotificationInd && pdu !is RetrieveConf) return
-            val location = (pdu as? NotificationInd)?.contentLocation?.toString(Charsets.UTF_8).orEmpty()
-            val transaction = if (pdu is NotificationInd) pdu.transactionId else (pdu as RetrieveConf).transactionId
-            val id = MmsStorage.pending(context, sub, now, MmsParser.cleanAddress(pdu.from?.string),
-                transaction?.toString(Charsets.UTF_8).orEmpty(), location)
             val request = Download(id, checkNotNull(MessageStore.identity(context, true, id)),
                 UUID.randomUUID().toString(), session, now)
             if (pdu is RetrieveConf) file(context, request.token, ".ready").writeBytes(data)
             dispatch(context, request)
+            val from = MmsParser.cleanAddress(pdu.from?.string)
+            if (from.isNotBlank()) MmsStorage.address(context, id, PduHeaders.FROM, from)
         }
 
         private fun dispatch(context: Context, request: Download, persisted: Boolean = false): Boolean {

@@ -6,6 +6,8 @@ import android.net.Uri
 import android.provider.Telephony
 import android.provider.Telephony.Mms
 import androidx.core.content.contentValuesOf
+import com.google.android.mms.pdu_alt.GenericPdu
+import com.google.android.mms.pdu_alt.NotificationInd
 import com.google.android.mms.pdu_alt.PduHeaders
 import com.google.android.mms.pdu_alt.RetrieveConf
 
@@ -14,18 +16,19 @@ internal object MmsStorage {
     private fun addresses(id: Long) = Uri.parse("content://mms/$id/addr")
     private fun parts(id: Long) = Uri.parse("content://mms/$id/part")
 
-    fun pending(context: Context, sub: Int, now: Long, from: String, transaction: String, location: String): Long {
+    fun pending(context: Context, sub: Int, now: Long, pdu: GenericPdu): Long {
         check(context.localAccess())
+        val from = MmsParser.cleanAddress(pdu.from?.string)
+        val location = (pdu as? NotificationInd)?.contentLocation?.toString(Charsets.UTF_8).orEmpty()
+        val transaction = if (pdu is NotificationInd) pdu.transactionId else (pdu as RetrieveConf).transactionId
         val thread = Telephony.Threads.getOrCreateThreadId(context, from.ifBlank { "Unknown" })
         val values = contentValuesOf(
             "thread_id" to thread, "sub_id" to sub, "date" to now / 1000,
             "msg_box" to Mms.MESSAGE_BOX_INBOX, "m_type" to PduHeaders.MESSAGE_TYPE_NOTIFICATION_IND,
-            "read" to 0, "seen" to 0, "tr_id" to transaction, "ct_l" to location,
+            "read" to 0, "seen" to 0, "tr_id" to transaction?.toString(Charsets.UTF_8).orEmpty(), "ct_l" to location,
             "st" to MessageStore.DOWNLOAD_PENDING
         )
-        val id = ContentUris.parseId(checkNotNull(context.contentResolver.insert(Mms.Inbox.CONTENT_URI, values)))
-        if (from.isNotBlank()) address(context, id, PduHeaders.FROM, from)
-        return id
+        return ContentUris.parseId(checkNotNull(context.contentResolver.insert(Mms.Inbox.CONTENT_URI, values)))
     }
 
     fun location(context: Context, id: Long): String? =

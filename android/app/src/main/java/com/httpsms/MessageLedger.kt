@@ -5,6 +5,14 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import androidx.core.content.contentValuesOf
 
+internal data class DeliveryReceipt(val received: Long, val needsInsert: Boolean, val session: String?)
+
+internal interface ReceiptBook {
+    /** Reserves the first receipt, returning the previous one only on redelivery. */
+    fun reserve(digest: String, fresh: DeliveryReceipt): DeliveryReceipt?
+    fun inserted(digest: String)
+}
+
 internal data class Download(
     val id: Long,
     val stamp: String,
@@ -18,7 +26,7 @@ internal data class Download(
 
 /** Only opaque identities, not phone numbers, URLs or message bodies. */
 internal class MessageLedger private constructor(context: Context) :
-    SQLiteOpenHelper(context, "message-ledger.db", null, 2) {
+    SQLiteOpenHelper(context, "message-ledger.db", null, 3), ReceiptBook {
     companion object {
         private var instance: MessageLedger? = null
 
@@ -28,20 +36,35 @@ internal class MessageLedger private constructor(context: Context) :
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE origins (row_key TEXT PRIMARY KEY, stamp TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE deliveries (digest TEXT PRIMARY KEY, received INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE deliveries (digest TEXT PRIMARY KEY, received INTEGER NOT NULL, needs_insert INTEGER NOT NULL DEFAULT 0, session TEXT)")
         db.execSQL("CREATE INDEX expiry ON deliveries(received)")
         db.execSQL("CREATE TABLE downloads (id INTEGER PRIMARY KEY, stamp TEXT NOT NULL, token TEXT NOT NULL, session TEXT, received INTEGER NOT NULL, action TEXT)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) db.execSQL("ALTER TABLE downloads ADD COLUMN action TEXT DEFAULT 'start'")
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE deliveries ADD COLUMN needs_insert INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE deliveries ADD COLUMN session TEXT")
+        }
     }
 
-    fun claim(digest: String, now: Long): Boolean {
+    override fun reserve(digest: String, fresh: DeliveryReceipt): DeliveryReceipt? {
         val db = writableDatabase
-        db.delete("deliveries", "received < ?", arrayOf((now - Constants.PENDING_MMS_TTL_MS).toString()))
-        val values = contentValuesOf("digest" to digest, "received" to now)
-        return db.insertWithOnConflict("deliveries", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        db.delete("deliveries", "received < ?", arrayOf((fresh.received - Constants.PENDING_MMS_TTL_MS).toString()))
+        val values = contentValuesOf("digest" to digest, "received" to fresh.received,
+            "needs_insert" to fresh.needsInsert, "session" to fresh.session)
+        if (db.insertWithOnConflict("deliveries", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L) return null
+        return db.query("deliveries", arrayOf("received", "needs_insert", "session"), "digest = ?",
+            arrayOf(digest), null, null, null).use {
+            check(it.moveToFirst())
+            DeliveryReceipt(it.getLong(0), it.getInt(1) == 1, it.getString(2))
+        }
+    }
+
+    override fun inserted(digest: String) {
+        writableDatabase.update("deliveries", contentValuesOf("needs_insert" to 0, "session" to null),
+            "digest = ?", arrayOf(digest))
     }
 
     fun badge(key: String, stamp: String): Boolean {

@@ -6,6 +6,61 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 class DeliveryTest {
+    private class Receipts : ReceiptBook {
+        val entries = mutableMapOf<String, DeliveryReceipt>()
+        override fun reserve(digest: String, fresh: DeliveryReceipt) = entries.putIfAbsent(digest, fresh)
+        override fun inserted(digest: String) {
+            entries[digest] = entries.getValue(digest).copy(needsInsert = false, session = null)
+        }
+    }
+
+    @Test fun failedProviderInsertCanRetryLocallyButCannotAcquireALaterLogin() {
+        for (mms in listOf(false, true)) {
+            val digest = receipt(mms, 7, listOf(byteArrayOf(9)))
+            val seen = Receipts()
+            val inserted = mutableListOf<String?>()
+            var attempts = 0
+            fun deliver(ticket: ForwardTicket?) {
+                routeDelivery(digest, false, ticket, if (ticket == null) 10 else 20, seen, { fail() }, { received ->
+                    assertEquals(10L, received)
+                    if (++attempts == 1) error("provider unavailable")
+                    7L
+                }) { _, _, session ->
+                    inserted.add(session)
+                }
+            }
+            assertThrows(IllegalStateException::class.java) { deliver(null) }
+            repeat(2) { deliver(ForwardTicket("later", 7, false)) }
+            assertEquals(2, attempts)
+            assertEquals(listOf<String?>(null), inserted)
+        }
+    }
+
+    @Test fun retriedInsertKeepsOnlyTheOriginalStillEligibleSession() {
+        for (session in listOf("first", "other")) {
+            val receipts = Receipts()
+            val first = ForwardTicket("first", 7, false)
+            assertThrows(IllegalStateException::class.java) {
+                routeDelivery("sms", false, first, 10, receipts, { fail() }, { error("unavailable") }) { _, _, _ -> fail() }
+            }
+            routeDelivery("sms", true, first.copy(observer = true), 15, receipts, { fail("observer replay") },
+                { error("observer insert") }) { _, _, _ -> fail() }
+            val saved = mutableListOf<String?>()
+            routeDelivery("sms", false, first.copy(session = session), 20, receipts, { fail() }, { 9L }) { _, _, authorized ->
+                saved.add(authorized)
+            }
+            assertEquals(listOf("first".takeIf { it == session }), saved)
+        }
+    }
+
+    @Test fun failureAfterProviderInsertDoesNotReopenReceipt() {
+        val receipts = Receipts()
+        assertThrows(IllegalStateException::class.java) {
+            routeDelivery("sms", false, null, 10, receipts, { fail() }, { 1L }) { _, _, _ -> error("post-insert failure") }
+        }
+        routeDelivery("sms", false, null, 20, receipts, { fail() }, { error("duplicate insert") }) { _, _, _ -> fail() }
+    }
+
     @Test fun roleLossPausesWorkAndRecoveryUsesSavedFileInsteadOfRedownloading() {
         assertEquals(DownloadStep.PAUSE, downloadStep(false, false, "start"))
         assertEquals(DownloadStep.PAUSE, downloadStep(false, true, "complete"))
@@ -59,28 +114,30 @@ class DeliveryTest {
     }
 
     @Test fun observerReplayAfterLoginCannotForwardAnUnauthorizedDelivery() {
-        val receipts = mutableSetOf<String>()
+        val receipts = Receipts()
         val forwarded = mutableListOf<ForwardTicket>()
         val login = ForwardTicket("new", 5, true)
         for (mms in listOf(false, true)) {
             val digest = receipt(mms, 5, listOf(byteArrayOf(1, 2)))
             for (ticket in listOf(null, login)) {
-                routeDelivery(digest, true, ticket, receipts::add, { forwarded.add(it) }, { fail("observer wrote locally") })
+                routeDelivery(digest, true, ticket, 10, receipts, { forwarded.add(it) },
+                    { error("observer wrote locally") }) { _, _, _ -> fail() }
             }
         }
-        assertEquals(2, receipts.size)
+        assertEquals(2, receipts.entries.size)
         assertTrue(forwarded.isEmpty())
-        routeDelivery("new delivery", true, login, receipts::add, { forwarded.add(it) }, { fail() })
+        routeDelivery("new delivery", true, login, 20, receipts, { forwarded.add(it) },
+            { error("observer wrote locally") }) { _, _, _ -> fail() }
         assertEquals(listOf(login), forwarded)
     }
 
     @Test fun failedSchedulingKeepsOriginalDownloadAndReplayCannotInsertAnotherRow() {
-        val receipts = mutableSetOf<String>()
+        val receipts = Receipts()
         val rows = mutableListOf<Download>()
         val scheduled = mutableListOf<Download>()
         fun deliver(ticket: ForwardTicket?) {
-            routeDelivery("same", false, ticket, receipts::add, { fail() }) { session ->
-                val request = Download(7, "row", "attempt", session, 123)
+            routeDelivery("same", false, ticket, 123, receipts, { fail() }, { 7L }) { id, received, session ->
+                val request = Download(id, "row", "attempt", session, received)
                 assertFalse(scheduleDownload(request, { rows.add(it) }, {
                     assertEquals(request, rows.single())
                     error("scheduler unavailable")
@@ -117,11 +174,13 @@ class DeliveryTest {
     }
 
     @Test fun multipartReplayOnlyInsertsOnceAndPreservesPartBoundaries() {
-        val seen = mutableSetOf<String>()
+        val seen = Receipts()
         val rows = mutableListOf<String?>()
         val pdus = listOf(byteArrayOf(1, 2), byteArrayOf(3))
         fun deliver(sub: Int, parts: List<ByteArray>, ticket: ForwardTicket? = null) =
-            routeDelivery(receipt(false, sub, parts), false, ticket, seen::add, { fail() }, { rows.add(it) })
+            routeDelivery(receipt(false, sub, parts), false, ticket, 100, seen, { fail() }, { 1L }) { _, _, session ->
+                rows.add(session)
+            }
         deliver(5, pdus)
         deliver(5, pdus.map { it.clone() }, ForwardTicket("new", 5, false))
         deliver(6, pdus)
