@@ -35,7 +35,7 @@
     "libphonenumber-js": "^1.13.17",
     "moment": "^2.31.0",
     "nuxt": "^4.7.0",
-    "pinia": "^4.1.0",
+    "pinia": "^4.1.1",
     "prettier": "^3.10.1",
     "pusher-js": "^8.5.0",
     "qrcode": "^1.5.4",
