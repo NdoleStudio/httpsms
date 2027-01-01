@@ -14,7 +14,7 @@ require (
 	github.com/NdoleStudio/plunk-go v0.1.0
 	github.com/NdoleStudio/stacktrace v1.1.0
 	github.com/alicebob/miniredis/v2 v2.35.0
-	github.com/avast/retry-go/v5 v5.0.0
+	github.com/avast/retry-go/v5 v5.1.1
 	github.com/axiomhq/axiom-go v0.41.0
 	github.com/carlmjohnson/requests v0.26.3
 	github.com/cloudevents/sdk-go/v2 v2.16.2
