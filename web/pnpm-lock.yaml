@@ -18,11 +18,11 @@ importers:
         specifier: ^1.0.3
         version: 1.0.3(@nuxt/schema@4.7.0)(confbox@0.3.2)(dotenv@17.4.2)(giget@3.3.1)(jiti@2.7.0)(magic-string@1.4.5)(mlly@1.8.2)(oxc-parser@0.155.0)(pinia@4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.46(typescript@6.0.3)))(rolldown@1.2.19)(unplugin@3.7.0(esbuild@0.25.12)(rolldown@1.2.19)(rollup@4.69.1)(vite@8.4.4(@types/node@26.1.2)(jiti@2.7.0)(sass@1.108.2)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1)))
       chart.js:
-        specifier: ^4.6.2
-        version: 4.6.2
+        specifier: ^4.6.4
+        version: 4.6.4
       chartjs-adapter-moment:
         specifier: ^1.0.1
-        version: 1.0.1(chart.js@4.6.2)(moment@2.31.0)
+        version: 1.0.1(chart.js@4.6.4)(moment@2.31.0)
       date-fns:
         specifier: ^4.3.0
         version: 4.4.0
@@ -67,7 +67,7 @@ importers:
         version: 3.5.46(typescript@6.0.3)
       vue-chartjs:
         specifier: ^5.3.3
-        version: 5.3.4(chart.js@4.6.2)(vue@3.5.46(typescript@6.0.3))
+        version: 5.3.4(chart.js@4.6.4)(vue@3.5.46(typescript@6.0.3))
       vue-router:
         specifier: ^5.5.3
         version: 5.5.3(@vue/compiler-sfc@3.5.46)(esbuild@0.25.12)(pinia@4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.46(typescript@6.0.3)))(rolldown@1.2.19)(rollup@4.69.1)(vite@8.4.4(@types/node@26.1.2)(jiti@2.7.0)(sass@1.108.2)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1))(vue@3.5.46(typescript@6.0.3))
@@ -3196,8 +3196,8 @@ packages:
   change-case@5.4.4:
     resolution: {integrity: sha512-HRQyTk2/YPEkt9TnUPbOpr64Uw3KOicFWPVBb+xiHvd6eBx/qPr9xqfBFDT8P2vWsvvz4jbEkfDe71W3VyNu2w==}
 
-  chart.js@4.6.2:
-    resolution: {integrity: sha512-xachB+pPHjp0syJi7llUBA1w3kMYl6NF3o7eVrvjnWCT+IB2zMaF2pX5UYDiwbbfsioFEIRnAjreNOMsGj5TIA==}
+  chart.js@4.6.4:
+    resolution: {integrity: sha512-gY/VvLgTTN1lLn3CPDjkaNp3SGj8rYbE0mQy3DAGJO4Gi8wyRz3045j8srUntjZpJCwErHBJ/bww1X9OGnZdAQ==}
     engines: {pnpm: '>=12'}
 
   chartjs-adapter-moment@1.0.1:
@@ -9288,13 +9288,13 @@ snapshots:
 
   change-case@5.4.4: {}
 
-  chart.js@4.6.2:
+  chart.js@4.6.4:
     dependencies:
       '@kurkle/color': 0.6.6
 
-  chartjs-adapter-moment@1.0.1(chart.js@4.6.2)(moment@2.31.0):
+  chartjs-adapter-moment@1.0.1(chart.js@4.6.4)(moment@2.31.0):
     dependencies:
-      chart.js: 4.6.2
+      chart.js: 4.6.4
       moment: 2.31.0
 
   chokidar@5.0.0:
@@ -12593,9 +12593,9 @@ snapshots:
     dependencies:
       ufo: 1.6.4
 
-  vue-chartjs@5.3.4(chart.js@4.6.2)(vue@3.5.46(typescript@6.0.3)):
+  vue-chartjs@5.3.4(chart.js@4.6.4)(vue@3.5.46(typescript@6.0.3)):
     dependencies:
-      chart.js: 4.6.2
+      chart.js: 4.6.4
       vue: 3.5.46(typescript@6.0.3)
 
   vue-component-type-helpers@3.3.14: {}
