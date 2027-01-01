@@ -27,7 +27,7 @@ require (
 	github.com/gofiber/contrib/v3/otel v1.3.6
 	github.com/gofiber/contrib/v3/swaggo v1.0.19
 	github.com/gofiber/fiber/v3 v3.7.0
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/go-retryablehttp v0.7.8
 	github.com/hirosassa/zerodriver v0.1.4
