@@ -4,7 +4,7 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
-import android.widget.Toast
+import com.httpsms.CloudSession
 import com.httpsms.MainActivity
 import com.httpsms.R
 import timber.log.Timber
@@ -15,23 +15,14 @@ class StickyNotificationService: Service() {
         return null
     }
 
-    override fun onCreate() {
-        Timber.d("The service has been created")
-        super.onCreate()
-        val notification = createNotification()
-        startForeground(1, notification)
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Timber.d("onStartCommand executed with startId: $startId")
-        // by returning this we make sure the service is restarted if the system kills the service
-        return START_STICKY
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        Timber.d("The service has been destroyed")
-        Toast.makeText(this, "Service destroyed", Toast.LENGTH_SHORT).show()
+        val generation = intent?.getStringExtra(CloudSession.KEY)
+        if (!CloudSession.accepts(this, generation) || !CloudSession.enabled(this)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        startForeground(1, createNotification())
+        return START_REDELIVER_INTENT
     }
 
 
@@ -44,7 +35,7 @@ class StickyNotificationService: Service() {
         val channel = NotificationChannel(
             notificationChannelId,
             notificationChannelId,
-            NotificationManager.IMPORTANCE_HIGH
+            NotificationManager.IMPORTANCE_LOW
         ).apply {
             enableVibration(false)
             setShowBadge(false)

@@ -2,22 +2,25 @@ package com.httpsms
 
 import android.content.Context
 import com.httpsms.Constants.Companion.MAX_MMS_ATTACHMENT_SIZE
-import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import timber.log.Timber
-import java.io.File
-import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 import java.net.URL
-import java.util.logging.Level
-import java.util.logging.Logger.getLogger
+import java.time.Instant
 
+
+internal fun outstandingResponse(status: Int, read: () -> String): String? = when (status) {
+    408, 429, in 500..599 -> throw IOException("Temporary outstanding message lookup failure: $status")
+    in 200..299 -> read()
+    else -> null
+}
 
 enum class ReceiveResult {
     SUCCESS,
@@ -25,27 +28,48 @@ enum class ReceiveResult {
     RETRYABLE_ERROR
 }
 
-class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
+internal class HttpSmsApiService private constructor(
+    private val apiKey: String,
+    private val baseURL: URI,
+    allowed: () -> Boolean,
+    rejected: () -> Unit
+) {
     private val apiKeyHeader = "x-api-key"
     private val clientVersionHeader = "X-Client-Version"
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val client = OkHttpClient.Builder().retryOnConnectionFailure(true).build()
-
-    init {
-        getLogger(OkHttpClient::class.java.name).level = Level.FINE
-    }
+    private val client = sharedClient.newBuilder().addInterceptor { chain ->
+        if (!allowed()) throw IOException("Cloud session no longer active")
+        val request = chain.request()
+        val response = chain.proceed(request)
+        if (request.header(apiKeyHeader) != null && response.code in setOf(401, 403)) rejected()
+        response
+    }.build()
 
     companion object {
-        fun create(context: Context): HttpSmsApiService {
-            return HttpSmsApiService(
-                Settings.getApiKeyOrDefault(context),
-                Settings.getServerUrlOrDefault(context)
-            )
+        private val sharedClient = OkHttpClient()
+
+        fun create(
+            context: Context,
+            sessionId: String? = CloudSession.id(context),
+            permitted: () -> Boolean = { true }
+        ): HttpSmsApiService {
+            val app = context.applicationContext
+            return synchronized(CloudSession) {
+                HttpSmsApiService(
+                    Settings.getApiKeyOrDefault(app), Settings.getServerUrlOrDefault(app),
+                    { CloudSession.accepts(app, sessionId) && CloudSession.enabled(app) && permitted() },
+                    { CloudSession.reject(app, sessionId) }
+                )
+            }
         }
+
+        internal fun registration(config: CloudConfig, allowed: () -> Boolean) =
+            HttpSmsApiService(config.key, config.server, allowed) {}
 
         fun classifyReceiveStatusCode(statusCode: Int): ReceiveResult {
             return when (statusCode) {
                 in 200..299 -> ReceiveResult.SUCCESS
+                408, 429 -> ReceiveResult.RETRYABLE_ERROR
                 in 400..499 -> ReceiveResult.CLIENT_ERROR
                 else -> ReceiveResult.RETRYABLE_ERROR
             }
@@ -59,37 +83,10 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
             .header(clientVersionHeader, BuildConfig.VERSION_NAME)
             .build()
 
-        val response = client.newCall(request).execute()
-        if (response.isSuccessful) {
-            val payload = ResponseMessage.fromJson(response.body!!.string())?.data
-            if (payload == null) {
-                response.close()
-                Timber.e("cannot decode payload [${response.body}]")
-                return null
-            }
-            response.close()
-            return payload
+        val body = client.newCall(request).execute().use { response ->
+            outstandingResponse(response.code) { response.body.string() }
         }
-
-        Timber.e("invalid response with code [${response.code}]")
-        response.close()
-        return null
-    }
-
-    fun sendDeliveredEvent(messageId: String, timestamp: String): Boolean {
-        return sendEvent(messageId, "DELIVERED", timestamp)
-    }
-
-    fun sendSentEvent(messageId: String, timestamp: String): Boolean {
-        return sendEvent(messageId, "SENT", timestamp)
-    }
-
-    fun sendFailedEvent(messageId: String, timestamp: String, reason: String): Boolean {
-        return sendEvent(messageId, "FAILED", timestamp, reason)
-    }
-
-    fun receive(requestPayload: ReceivedMessageRequest): Boolean {
-        return receiveWithResult(requestPayload) != ReceiveResult.RETRYABLE_ERROR
+        return body?.let { ResponseMessage.fromJson(it)?.data }
     }
 
     fun receiveWithResult(requestPayload: ReceivedMessageRequest): ReceiveResult {
@@ -105,13 +102,13 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
         val response = try {
             client.newCall(request).execute()
         } catch (e: Exception) {
-            Timber.e(e, "Exception while sending received message request")
+            Timber.e("Could not forward incoming message")
             return ReceiveResult.RETRYABLE_ERROR
         }
 
         val result = classifyReceiveStatusCode(response.code)
         if (result != ReceiveResult.SUCCESS) {
-            Timber.e("error response [${response.body.string()}] with code [${response.code}] while receiving message")
+            Timber.e("Receive failed: ${response.code}")
             response.close()
             return result
         }
@@ -122,6 +119,7 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
     }
 
     fun sendMissedCallEvent(sim: String, from: String, to: String, timestamp: String): Boolean {
+        if (SmsAccess.play) return false
         val body = """
             {
               "sim": "$sim",
@@ -140,13 +138,12 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
 
         val response = client.newCall(request).execute()
         if (!response.isSuccessful) {
-            Timber.e("error response [${response.body?.string()}] with code [${response.code}] while sending missed call event [${body}]")
+            Timber.e("Call event failed: ${response.code}")
             response.close()
             return response.code in 400..499
         }
 
         response.close()
-        Timber.i("missed call from [${from}] to [${to}] sent successfully with timestamp [${timestamp}]" )
         return true
     }
 
@@ -167,81 +164,31 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
 
         val response = client.newCall(request).execute()
         if (!response.isSuccessful) {
-            Timber.e("error response [${response.body?.string()}] with code [${response.code}] while sending heartbeat [$body] for phone numbers [${phoneNumbers.joinToString()}]")
+            Timber.e("Heartbeat failed: ${response.code}")
             response.close()
             return false
         }
 
         response.close()
-        Timber.i( "heartbeat stored successfully for phone numbers [${phoneNumbers.joinToString()}]" )
         return true
     }
 
-    fun InputStream.copyToWithLimit(
-        out: OutputStream,
-        limit: Long,
-        bufferSize: Int = DEFAULT_BUFFER_SIZE
-    ): Long {
-        var bytesCopied: Long = 0
-        val buffer = ByteArray(bufferSize)
-        var bytes = read(buffer)
-
-        while (bytes >= 0) {
-            bytesCopied += bytes
-
-            if (bytesCopied > limit) {
-                throw IOException("Download aborted: File exceeded maximum allowed size of $limit bytes.")
-            }
-
-            out.write(buffer, 0, bytes)
-            bytes = read(buffer)
-        }
-        return bytesCopied
-    }
-
-    fun downloadAttachment(context: Context, urlString: String, messageId: String, attachmentIndex: Int): Pair<File?, MediaType?> {
+    internal fun downloadAttachment(urlString: String): Pair<String, ByteArray> {
         val request = Request.Builder().url(urlString).build()
-
-        try {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Timber.e("Failed to download attachment: ${response.code}")
-                    return Pair(null, null)
-                }
-
-                val body = response.body
-                val contentLength = body.contentLength()
-                if (contentLength > MAX_MMS_ATTACHMENT_SIZE) {
-                    Timber.e("Attachment is too large ($contentLength bytes).")
-                    return Pair(null, null)
-                }
-
-                val mmsDir = File(context.cacheDir, "mms_attachments")
-                if (!mmsDir.exists()) {
-                    mmsDir.mkdirs()
-                }
-
-                val tempFile = File(mmsDir, "mms_${messageId}_$attachmentIndex")
-                val inputStream = body.byteStream()
-                FileOutputStream(tempFile).use { outputStream ->
-                    inputStream.use { input ->
-                        input.copyToWithLimit(outputStream, MAX_MMS_ATTACHMENT_SIZE)
-                    }
-                }
-
-                return Pair(tempFile, body.contentType())
-            }
-        } catch (e: Exception) {
-            Timber.e(e, "Exception while download attachment")
-            return Pair(null, null)
+        return client.newCall(request).execute().use { response ->
+            val body = response.body
+            check(response.isSuccessful && body.contentLength() <= MAX_MMS_ATTACHMENT_SIZE)
+            val type = checkNotNull(body.contentType())
+            val output = ByteArrayOutputStream()
+            body.byteStream().copyToWithLimit(output, MAX_MMS_ATTACHMENT_SIZE)
+            "${type.type}/${type.subtype}" to output.toByteArray()
         }
     }
 
-    private fun sendEvent(messageId: String, event: String, timestamp: String, reason: String? = null): Boolean {
-        var reasonString = "null"
-        if (reason != null) {
-            reasonString = "\"$reason\""
-        }
+    fun sendEvent(messageId: String, status: SendEvent): Boolean {
+        val event = status.name
+        val timestamp = Instant.ofEpochMilli(status.time).toString()
+        val reasonString = status.reason?.let { "\"$it\"" } ?: "null"
 
         val body = """
             {
@@ -266,7 +213,7 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
         }
 
         if (!response.isSuccessful) {
-            Timber.e("error response [${response.body.string()}] with code [${response.code}] while sending [${event}] event [${body}] for message with ID [${messageId}]")
+            Timber.e("Status update failed: ${response.code}")
             response.close()
             return false
         }
@@ -276,7 +223,8 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
         return true
     }
 
-    fun updateFcmToken(phoneNumber: String, sim: String, fcmToken: String): Triple<Phone?, String?, String?> {
+    internal fun updateFcmToken(phoneNumber: String, sim: String, fcmToken: String): Triple<Phone?, String?, String?> {
+        if (!AccessPolicy.validKey(apiKey)) return Triple(null, "Invalid API key", null)
         val body = """
             {
               "fcm_token": "$fcmToken",
@@ -285,35 +233,51 @@ class HttpSmsApiService(private val apiKey: String, private val baseURL: URI) {
             }
         """.trimIndent()
 
-        val request: Request = Request.Builder()
-            .url(resolveURL("/v1/phones/fcm-token"))
-            .put(body.toRequestBody(jsonMediaType))
-            .header(apiKeyHeader, apiKey)
-            .header(clientVersionHeader, BuildConfig.VERSION_NAME)
-            .build()
-
         try {
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Timber.e("error response [${response.body?.string()}] with code [${response.code}] while updating FCM token [$fcmToken] with apiKey [$apiKey]")
-                response.close()
-                if (response.code == 401) {
-                    Timber.e("invalid API key [$apiKey]")
-                    return Triple(null, "Cannot validate the API key. Check if it is correct and try again.", null)
+            val request = Request.Builder()
+                .url(resolveURL("/v1/phones/fcm-token"))
+                .put(body.toRequestBody(jsonMediaType))
+                .header(apiKeyHeader, apiKey)
+                .header(clientVersionHeader, BuildConfig.VERSION_NAME)
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (response.code in 400..499 && response.code !in setOf(408, 429)) {
+                    return Triple(null, "Registration rejected", null)
                 }
-                return Triple(null,null, "Cannot login to the server, Make sure the phone number is in international format e.g +18005550100")
+                if (!response.isSuccessful) return Triple(null, null, "Registration unavailable")
+                val payload = ResponsePhone.fromJson(response.body.string())?.data
+                return Triple(payload, null, null)
             }
-
-            Timber.i("FCM token submitted correctly with API key [$apiKey] and server url [$baseURL]" )
-            val payload = ResponsePhone.fromJson(response.body!!.string())?.data
-            response.close()
-            return Triple(payload, null, null)
+        } catch (_: IllegalArgumentException) {
+            return Triple(null, "Invalid registration details", null)
         } catch (ex: Exception) {
-            return Triple(null, null, ex.message)
+            return Triple(null, null, "Registration unavailable")
         }
     }
 
     private fun resolveURL(path: String): URL {
         return baseURL.resolve(baseURL.path + path).toURL()
     }
+}
+
+private fun InputStream.copyToWithLimit(
+    out: OutputStream,
+    limit: Long,
+    bufferSize: Int = DEFAULT_BUFFER_SIZE
+): Long {
+    var bytesCopied: Long = 0
+    val buffer = ByteArray(bufferSize)
+    var bytes = read(buffer)
+
+    while (bytes >= 0) {
+        bytesCopied += bytes
+
+        if (bytesCopied > limit) {
+            throw IOException("Download aborted: File exceeded maximum allowed size of $limit bytes.")
+        }
+
+        out.write(buffer, 0, bytes)
+        bytes = read(buffer)
+    }
+    return bytesCopied
 }

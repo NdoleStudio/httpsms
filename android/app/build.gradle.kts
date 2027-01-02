@@ -1,7 +1,6 @@
 plugins {
     id("com.android.application")
     id("com.google.gms.google-services")
-    id("io.sentry.android.gradle") version "6.14.0"
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -16,17 +15,20 @@ android {
         applicationId = "com.httpsms"
         minSdk = 28
         targetSdk = 37
-        versionCode = 1
+        versionCode = 2
         versionName = gitHash.getOrElse("unknown")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val distribution = "distribution"
+    flavorDimensions += distribution
+    productFlavors {
+        create("play") { dimension = distribution }
+        create("direct") { dimension = distribution }
+    }
+
     buildTypes {
-        getByName("debug") {
-            manifestPlaceholders["sentryEnvironment"] = "development"
-        }
         getByName("release") {
-            manifestPlaceholders["sentryEnvironment"] = "production"
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
@@ -58,7 +60,6 @@ dependencies {
 
     implementation(platform("com.google.firebase:firebase-bom:34.16.0"))
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
-    implementation("com.google.firebase:firebase-analytics")
     implementation("com.google.firebase:firebase-messaging")
     implementation("com.squareup.okhttp3:okhttp:5.4.0")
     implementation("com.jakewharton.timber:timber:5.0.1")

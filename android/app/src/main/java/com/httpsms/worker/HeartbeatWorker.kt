@@ -3,46 +3,21 @@ package com.httpsms.worker
 import android.content.Context
 import androidx.work.Worker
 import androidx.work.WorkerParameters
-import com.httpsms.Constants
-import com.httpsms.HttpSmsApiService
-import com.httpsms.ReceivedReceiver
-import com.httpsms.Settings
-import timber.log.Timber
+import com.httpsms.CloudTasks
+import com.httpsms.CloudSession
+import com.httpsms.ForwardWorker
+import com.httpsms.SendResultReceiver
 
-class HeartbeatWorker(appContext: Context, workerParams: WorkerParameters) : Worker(appContext, workerParams) {
+/** Resumes eligible Cloud work only for the session that scheduled the heartbeat. */
+class HeartbeatWorker(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
     override fun doWork(): Result {
-        Timber.d("executing heartbeat worker")
-        if (!Settings.isLoggedIn(applicationContext)) {
-            Timber.w("user is not logged in, stopping processing")
-            return Result.failure()
-        }
-
-        ReceivedReceiver.schedulePendingMmsSyncIfNeeded(applicationContext, checkImmediately = true)
-
-        val phoneNumbers = mutableListOf<String>()
-        if (Settings.getActiveStatus(applicationContext, Constants.SIM1)) {
-            phoneNumbers.add(Settings.getSIM1PhoneNumber(applicationContext))
-        }
-        if (Settings.getActiveStatus(applicationContext, Constants.SIM2)) {
-            phoneNumbers.add(Settings.getSIM2PhoneNumber(applicationContext))
-        }
-
-        if (phoneNumbers.isEmpty()) {
-            Timber.w("both [SIM1] and [SIM2] are inactive stopping processing.")
-            return Result.success()
-        }
-
-        try{
-            HttpSmsApiService.create(applicationContext).storeHeartbeat(phoneNumbers.toTypedArray(), Settings.isCharging(applicationContext))
-            Timber.d("finished sending heartbeats to server")
-
-            Settings.setHeartbeatTimestampAsync(applicationContext, System.currentTimeMillis())
-            Timber.d("Set the heartbeat timestamp")
-        } catch (exception: Exception) {
-            Timber.e(exception, "Failed to send [${phoneNumbers.joinToString()}] heartbeats to server")
-            return Result.failure()
-        }
-
+        val session = inputData.getString(CloudSession.KEY) ?: return Result.success()
+        if (!CloudSession.accepts(applicationContext, session)) return Result.success()
+        runCatching { ForwardWorker.reconcile(applicationContext) }
+        // Late carrier reports can arrive long after staging cleanup, including in direct gateway-only mode.
+        runCatching { SendResultReceiver.reconcileReports(applicationContext, session) }
+        CloudTasks.refresh(applicationContext, session)
+        CloudTasks.heartbeat(applicationContext, session)
         return Result.success()
     }
 }

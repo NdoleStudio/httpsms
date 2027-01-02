@@ -1,8 +1,8 @@
 package com.httpsms.ui.login
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,7 +16,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -28,7 +29,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -37,19 +37,20 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.httpsms.R
-import com.httpsms.ui.theme.Blue500
-import com.httpsms.ui.theme.Pink500
+import com.httpsms.SmsAccess
 
 @Composable
 fun LoginScreen(
     viewModel: LoginViewModel,
     onQrScanClick: () -> Unit,
-    onLoginClick: () -> Unit
+    onLoginClick: () -> Unit,
+    onCancel: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val uriHandler = LocalUriHandler.current
@@ -58,19 +59,24 @@ fun LoginScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+            .padding(horizontal = 22.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(modifier = Modifier.height(64.dp))
+        Text(stringResource(R.string.connect_httpsms), Modifier.fillMaxWidth(),
+            style = MaterialTheme.typography.headlineSmall)
+        Spacer(modifier = Modifier.height(8.dp))
 
-        Image(
-            painter = painterResource(id = R.drawable.logo_cropped),
-            contentDescription = stringResource(id = R.string.img_http_sms_logo),
-            modifier = Modifier.size(100.dp)
-        )
-
-        Spacer(modifier = Modifier.height(32.dp))
-
+        Text("Cloud is optional. Enabled SIMs can forward new incoming messages and pictures to your server and receive remote send requests. Your history and messages composed on this phone stay on the device.")
+        if (!SmsAccess.play) {
+            Text("Cloud can continue to use these SIMs when another app is your default SMS app.")
+        }
+        if (uiState.reconnect) {
+            Text("Cloud paused. Check your SIMs and sign in again.", color = MaterialTheme.colorScheme.error)
+        }
+        if (uiState.legacyDirect) {
+            Text("Cloud is paused after this update. Check each saved number against your current SIMs. Leave the API key blank to reuse it with your saved server.")
+        }
+        Spacer(modifier = Modifier.height(16.dp))
         val annotatedString = buildAnnotatedString {
             val text = stringResource(id = R.string.get_your_api_key)
             val linkText = "httpsms.com/settings"
@@ -80,7 +86,7 @@ fun LoginScreen(
                 append(text.substring(0, startIndex))
 
                 pushStringAnnotation(tag = "URL", annotation = "https://httpsms.com/settings")
-                withStyle(style = SpanStyle(color = Blue500, fontWeight = FontWeight.Bold)) {
+                withStyle(style = SpanStyle(color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)) {
                     append(linkText)
                 }
                 pop()
@@ -101,9 +107,9 @@ fun LoginScreen(
             },
             style = MaterialTheme.typography.bodyLarge.copy(
                 textAlign = TextAlign.Center,
-                fontSize = 20.sp,
-                lineHeight = 28.sp,
-                color = MaterialTheme.colorScheme.onBackground
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             ),
             modifier = Modifier.fillMaxWidth()
         )
@@ -112,6 +118,7 @@ fun LoginScreen(
 
         OutlinedTextField(
             value = uiState.apiKey,
+            visualTransformation = PasswordVisualTransformation(),
             onValueChange = { viewModel.onApiKeyChange(it) },
             label = { Text(stringResource(id = R.string.text_area_api_key)) },
             modifier = Modifier.fillMaxWidth(),
@@ -146,10 +153,10 @@ fun LoginScreen(
                 keyboardType = KeyboardType.Phone,
                 imeAction = ImeAction.Done
             ),
-            enabled = !uiState.isLoading
+            enabled = !uiState.isLoading && 0 in uiState.subscriptions
         )
 
-        if (uiState.isDualSim) {
+        if (1 in uiState.subscriptions) {
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(
                 value = uiState.phoneNumberSIM2,
@@ -186,31 +193,39 @@ fun LoginScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
+        if (uiState.legacyDirect && uiState.subscriptions.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = uiState.confirmedSubscriptions != null,
+                    enabled = !uiState.isLoading,
+                    onCheckedChange = viewModel::confirmSubscriptions
+                )
+                Text("I confirm these numbers belong to the SIMs currently in this phone.")
+            }
+        }
         Button(
             onClick = onLoginClick,
-            enabled = !uiState.isLoading,
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-            colors = ButtonDefaults.buttonColors(containerColor = Blue500),
-            contentPadding = PaddingValues(horizontal = 32.dp, vertical = 16.dp)
+            enabled = !uiState.isLoading && (!uiState.legacyDirect || uiState.subscriptions.isEmpty() ||
+                uiState.confirmedSubscriptions != null),
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp)
         ) {
             Icon(
                 painter = painterResource(id = R.drawable.ic_login),
                 contentDescription = null,
-                modifier = Modifier.padding(end = 8.dp),
-                tint = Color.White
+                modifier = Modifier.padding(end = 8.dp)
             )
             Text(
-                text = stringResource(id = R.string.sign_in_button),
-                color = Color.White,
-                fontSize = 18.sp
+                text = if (uiState.subscriptions.isEmpty()) "Set up SIM access" else stringResource(id = R.string.sign_in_button),
+                fontSize = 16.sp
             )
         }
 
+        TextButton(onCancel, Modifier.fillMaxWidth()) { Text(stringResource(R.string.not_now)) }
         if (uiState.isLoading) {
             Spacer(modifier = Modifier.height(16.dp))
             CircularProgressIndicator(
-                modifier = Modifier.size(24.dp),
-                color = Pink500
+                modifier = Modifier.size(24.dp)
             )
         }
     }

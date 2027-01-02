@@ -78,8 +78,12 @@ client.Messages.Send(context.Background(), &httpsms.MessageSendParams{
 
 ## Android App
 
-[The Android App](https://apk.httpsms.com/HttpSms.apk) is a native application built using Kotlin with material design principles.
-This app must be installed on an Android phone before you can start sending and receiving SMS messages.
+On Android 9 or newer, make httpSMS your default SMS app to send and receive texts and pictures without an account. Connect to Cloud only if you want to use the API gateway.
+
+- **[Direct APK](https://apk.httpsms.com/HttpSms.apk):** Choose **Use Cloud only** to keep your current SMS app and use the gateway. Optional missed-call reporting is available only in this build.
+- **Play build:** Requires httpSMS to be the default SMS app for both messaging and the gateway. It does not request call-log access.
+
+If the carrier does not confirm a send within 30 minutes, the message shows **Send unconfirmed**. A late result can still update it. httpSMS never automatically resends it. For confirmed failures, you can retry phone-composed messages for seven days. API sends stay under API control.
 
 [<img src=".github/ghbadge.png" alt="Get it on GitHub" height="80">](https://github.com/NdoleStudio/httpsms/releases/)
 
@@ -259,7 +263,20 @@ docker compose up --build
 
 ### 8. Build the Android App.
 
-- Before building the Android app in [Android Studio](https://developer.android.com/studio), you need to replace the `google-services.json` file in the `android/app` directory with the file which you got from step 1. You need to do this for the firebase FCM messages to work properly.
+Replace `android/app/google-services.json` with the file from step 1 for Firebase Cloud Messaging. Both builds use `com.httpsms`, so you can install only one at a time.
+
+From `android`, run the command for your build (use `.\gradlew.bat` instead of `./gradlew` on Windows):
+
+| Build | Debug APK | Release APK | Release bundle |
+| --- | --- | --- | --- |
+| Direct | `./gradlew assembleDirectDebug` | `./gradlew assembleDirectRelease` | — |
+| Play | `./gradlew assemblePlayDebug` | `./gradlew assemblePlayRelease` | `./gradlew bundlePlayRelease` |
+
+Find APKs in `app/build/outputs/apk/` and the Play bundle in `app/build/outputs/bundle/playRelease/`. Release artifacts are unsigned by default.
+
+**Before an Android release:** Run `./gradlew testDirectDebugUnitTest testPlayDebugUnitTest lintDirectDebug lintPlayDebug`. On a clean, disposable Android 9 and current Android emulator, run `./gradlew connectedDirectDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.disposableSmsFixture=true` both before and after granting the SMS role and permissions. Repeat with `connectedPlayDebugAndroidTest` after uninstalling Direct. The opt-in tests write a synthetic inbox row and replace test Cloud preferences; never use personal devices or accounts. Tests skip when their role or fixture prerequisites are missing.
+
+Check notification denial and deep links, role loss, Direct gateway isolation, offline login, logout and account changes. Verify no automatic token registration or analytics traffic when disconnected, and push reception after explicit registration. On carrier test phones, check both SIMs, multipart and late callbacks, process death during provider insertion, duplicate broadcasts, and picture download, deferral, manual retry and carrier acknowledgements. Confirm Play policy, disclosures, signing identity and version codes before distribution.
 
 ## Integration Testing
 

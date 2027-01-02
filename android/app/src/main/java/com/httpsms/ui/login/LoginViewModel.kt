@@ -1,28 +1,21 @@
 package com.httpsms.ui.login
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
 import android.telephony.SubscriptionManager
-import android.telephony.TelephonyManager
-import android.webkit.URLUtil
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.httpsms.Constants
-import com.httpsms.HttpSmsApiService
+import com.httpsms.AccessPolicy
+import com.httpsms.CloudConfig
+import com.httpsms.CloudRegistration
 import com.httpsms.Settings
-import com.httpsms.SmsManagerService
+import com.httpsms.SmsAccess
 import com.httpsms.validators.PhoneNumberValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import timber.log.Timber
 import java.net.URI
-import java.net.URISyntaxException
 
 data class LoginUiState(
     val apiKey: String = "",
@@ -34,188 +27,122 @@ data class LoginUiState(
     val phoneNumberSIM1Error: String? = null,
     val phoneNumberSIM2Error: String? = null,
     val serverUrlError: String? = null,
-    val isDualSim: Boolean = false,
+    val subscriptions: Map<Int, Int> = emptyMap(),
+    val legacyDirect: Boolean = false,
+    val confirmedSubscriptions: Map<Int, Int>? = null,
+    val reconnect: Boolean = false,
     val loginSuccess: Boolean = false
 )
 
 class LoginViewModel : ViewModel() {
-    private val _uiState = MutableStateFlow(LoginUiState())
-    val uiState = _uiState.asStateFlow()
+    private val state = MutableStateFlow(LoginUiState())
+    val uiState = state.asStateFlow()
+    private var ticket: String? = null
 
-    fun initialize(context: Context, defaultServerUrl: String) {
-        val isDualSim = SmsManagerService.isDualSIM(context)
-        val phoneNumberSIM1 = Settings.getSIM1PhoneNumber(context)
-        val phoneNumberSIM2 = Settings.getSIM2PhoneNumber(context)
-        
-        _uiState.value = _uiState.value.copy(
-            isDualSim = isDualSim,
-            phoneNumberSIM1 = phoneNumberSIM1,
-            phoneNumberSIM2 = phoneNumberSIM2,
-            serverUrl = defaultServerUrl
+    internal fun initialize(context: Context) {
+        if (state.value.serverUrl.isNotEmpty()) return
+        state.value = LoginUiState(
+            serverUrl = Settings.getServerUrlOrDefault(context).toString(),
+            phoneNumberSIM1 = Settings.getSIM1PhoneNumber(context),
+            phoneNumberSIM2 = Settings.getSIM2PhoneNumber(context),
+            legacyDirect = CloudRegistration.legacyDirect(context),
+            reconnect = Settings.reconnectRequired(context)
         )
-        
-        // Try to auto-detect if fields are empty
-        if (phoneNumberSIM1.isEmpty() || (isDualSim && phoneNumberSIM2.isEmpty())) {
-            autoDetectPhoneNumbers(context)
-        }
     }
 
-    fun autoDetectPhoneNumbers(context: Context) {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
-            Timber.d("READ_PHONE_STATE permission not granted for auto-detecting phone numbers")
-            return
+    @Suppress("DEPRECATION")
+    internal fun detect(context: Context): Boolean {
+        val active = if (SmsAccess.gatewayAllowed(context)) SmsAccess.subscriptions(context) else null
+        val before = state.value
+        if (active.orEmpty() == before.subscriptions) return false
+        val numbers = if (active == null) emptyMap() else try {
+            context.getSystemService(SubscriptionManager::class.java)?.activeSubscriptionInfoList
+                ?.associate { it.subscriptionId to it.number.orEmpty() }.orEmpty()
+        } catch (_: SecurityException) {
+            emptyMap()
         }
-
-        val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-        
-        var detectedSIM1 = _uiState.value.phoneNumberSIM1
-        var detectedSIM2 = _uiState.value.phoneNumberSIM2
-
-        try {
-            val subscriptionManager = if (Build.VERSION.SDK_INT >= 31) {
-                context.getSystemService(SubscriptionManager::class.java)
-            } else {
-                SubscriptionManager.from(context)
-            }
-            
-            val activeSubscriptions = try { subscriptionManager.activeSubscriptionInfoList } catch (e: Exception) { null }
-            
-            if (detectedSIM1.isEmpty()) {
-                val line1Number = try { telephonyManager.line1Number } catch (e: Exception) { null }
-                if (!line1Number.isNullOrEmpty()) {
-                    detectedSIM1 = line1Number
-                } else if (activeSubscriptions != null && activeSubscriptions.isNotEmpty()) {
-                    detectedSIM1 = activeSubscriptions[0].number ?: ""
-                }
-            }
-
-            if (detectedSIM2.isEmpty() && activeSubscriptions != null && activeSubscriptions.size >= 2) {
-                detectedSIM2 = activeSubscriptions[1].number ?: ""
-            }
-            
-            Timber.d("Auto-detected numbers - SIM1: $detectedSIM1, SIM2: $detectedSIM2")
-
-        } catch (e: SecurityException) {
-            Timber.e(e, "Security exception while auto-detecting phone numbers")
+        fun number(slot: Int, old: String) = when {
+            active?.get(slot) == null -> ""
+            before.subscriptions[slot] == active[slot] -> old
+            before.subscriptions.isEmpty() && old.isNotBlank() -> old
+            else -> numbers[active[slot]].orEmpty()
         }
-
-        _uiState.value = _uiState.value.copy(
-            phoneNumberSIM1 = detectedSIM1,
-            phoneNumberSIM2 = detectedSIM2,
-            isDualSim = SmsManagerService.isDualSIM(context)
+        state.value = before.copy(
+            subscriptions = active.orEmpty(),
+            confirmedSubscriptions = null,
+            phoneNumberSIM1 = number(0, before.phoneNumberSIM1),
+            phoneNumberSIM2 = number(1, before.phoneNumberSIM2)
         )
+        return true
     }
 
     fun onApiKeyChange(value: String) {
-        _uiState.value = _uiState.value.copy(apiKey = value, apiKeyError = null)
+        state.value = state.value.copy(apiKey = value, apiKeyError = null)
     }
 
     fun onPhoneNumberSIM1Change(value: String) {
-        _uiState.value = _uiState.value.copy(phoneNumberSIM1 = value, phoneNumberSIM1Error = null)
+        state.value = state.value.copy(phoneNumberSIM1 = value, phoneNumberSIM1Error = null, confirmedSubscriptions = null)
     }
 
     fun onPhoneNumberSIM2Change(value: String) {
-        _uiState.value = _uiState.value.copy(phoneNumberSIM2 = value, phoneNumberSIM2Error = null)
+        state.value = state.value.copy(phoneNumberSIM2 = value, phoneNumberSIM2Error = null, confirmedSubscriptions = null)
+    }
+
+    internal fun confirmSubscriptions(confirmed: Boolean) {
+        state.value = state.value.copy(confirmedSubscriptions = if (confirmed) state.value.subscriptions else null)
     }
 
     fun onServerUrlChange(value: String) {
-        _uiState.value = _uiState.value.copy(serverUrl = value, serverUrlError = null)
+        state.value = state.value.copy(serverUrl = value, serverUrlError = null)
     }
 
-    fun login(context: Context, countryCode: String, onGooglePlayServicesError: (String) -> Unit, onFcmTokenMissing: () -> Unit) {
-        val currentState = _uiState.value
-        
-        // Validation logic from LoginActivity.onLoginClick
-        if (Settings.getFcmToken(context) == null) {
-            onFcmTokenMissing()
-            return
-        }
-
-        _uiState.value = currentState.copy(isLoading = true)
-
-        viewModelScope.launch {
-            val apiKey = currentState.apiKey.trim()
-            val serverUrl = currentState.serverUrl.trim()
-            val phone1 = currentState.phoneNumberSIM1.trim()
-            val phone2 = currentState.phoneNumberSIM2.trim()
-
-            if (!PhoneNumberValidator.isValidPhoneNumber(phone1, countryCode)) {
-                _uiState.value = _uiState.value.copy(
-                    isLoading = false,
-                    phoneNumberSIM1Error = "Enter an international phone number in the E.164 format"
-                )
-                return@launch
-            }
-
-            if (currentState.isDualSim && !PhoneNumberValidator.isValidPhoneNumber(phone2, countryCode)) {
-                _uiState.value = _uiState.value.copy(
-                    isLoading = false,
-                    phoneNumberSIM2Error = "Enter an international phone number in the E.164 format"
-                )
-                return@launch
-            }
-
-            if (!URLUtil.isValidUrl(serverUrl)) {
-                 _uiState.value = _uiState.value.copy(
-                    isLoading = false,
-                    serverUrlError = "Server URL [$serverUrl] is invalid"
-                )
-                return@launch
-            }
-
-            if (!URLUtil.isHttpsUrl(serverUrl)) {
-                _uiState.value = _uiState.value.copy(
-                    isLoading = false,
-                    serverUrlError = "Server URL [$serverUrl] must be HTTPS"
-                )
-                return@launch
-            }
-
-            val authResult = try {
-                withContext(Dispatchers.IO) {
-                    val service = HttpSmsApiService(apiKey, URI(serverUrl))
-                    val e164Phone1 = PhoneNumberValidator.formatE164(phone1, countryCode)
-                    val response1 = service.updateFcmToken(e164Phone1, Constants.SIM1, Settings.getFcmToken(context) ?: "")
-                    
-                    if (response1.second != null || response1.third != null) {
-                        return@withContext Pair(response1.second, response1.third)
+    internal fun login(context: Context, countryCode: String) {
+        val form = state.value
+        if (form.isLoading) return
+        val server = runCatching { URI(form.serverUrl.trim()) }.getOrNull()
+        val key = if (form.legacyDirect && form.apiKey.isEmpty() && server == Settings.getServerUrlOrDefault(context)) {
+            Settings.getApiKeyOrDefault(context)
+        } else form.apiKey
+        val invalidNumber = "Enter a valid international phone number"
+        val numbers = mapOf(0 to form.phoneNumberSIM1.trim(), 1 to form.phoneNumberSIM2.trim())
+            .filterKeys { it in form.subscriptions }
+        fun invalid(slot: Int) = slot in numbers && !PhoneNumberValidator.isValidPhoneNumber(numbers.getValue(slot), countryCode)
+        when {
+            numbers.isEmpty() -> state.value = form.copy(serverUrlError = "An active SIM is required.")
+            form.legacyDirect && !AccessPolicy.confirmed(form.confirmedSubscriptions, form.subscriptions) ->
+                state.value = form.copy(serverUrlError = "Confirm your current SIM numbers to continue.")
+            !AccessPolicy.validKey(key) -> state.value = form.copy(apiKeyError = "Enter a valid API key without spaces or line breaks.")
+            invalid(0) -> state.value = form.copy(phoneNumberSIM1Error = invalidNumber)
+            invalid(1) -> state.value = form.copy(phoneNumberSIM2Error = invalidNumber)
+            server == null || !server.scheme.equals("https", true) || server.host.isNullOrBlank() ->
+                state.value = form.copy(serverUrlError = "Enter an HTTPS server URL.")
+            else -> {
+                val config = CloudConfig(key, server,
+                    numbers.mapValues { PhoneNumberValidator.formatE164(it.value, countryCode) }, form.subscriptions)
+                state.value = form.copy(isLoading = true, apiKeyError = null, serverUrlError = null)
+                val attempt = CloudRegistration.beginLogin()
+                ticket = attempt
+                viewModelScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        CloudRegistration.login(context, attempt, config, form.confirmedSubscriptions)
                     }
-
-                    if (currentState.isDualSim) {
-                        val e164Phone2 = PhoneNumberValidator.formatE164(phone2, countryCode)
-                        val response2 = service.updateFcmToken(e164Phone2, Constants.SIM2, Settings.getFcmToken(context) ?: "")
-                        return@withContext Pair(response2.second, response2.third)
-                    }
-
-                    Pair(null, null)
+                    CloudRegistration.cancelLogin(attempt)
+                    state.value = state.value.copy(
+                        isLoading = false,
+                        loginSuccess = result == CloudRegistration.LoginResult.CONNECTED,
+                        serverUrlError = when (result) {
+                            CloudRegistration.LoginResult.CONNECTED -> null
+                            CloudRegistration.LoginResult.REJECTED -> "Registration rejected. Check your API key and numbers."
+                            CloudRegistration.LoginResult.RETRY -> "Can't connect. Check your network, server and Google Play Services."
+                            CloudRegistration.LoginResult.INVALID -> "Check the server, SIM numbers and permissions, then try again."
+                        }
+                    )
                 }
-            } catch (e: URISyntaxException) {
-                Timber.e(e, "Invalid URI: $serverUrl")
-                Pair(null, "Server URL [$serverUrl] is invalid")
-            } catch (e: Exception) {
-                Timber.e(e, "Login error")
-                Pair(null, "An unexpected error occurred: ${e.message}")
             }
-
-            if (authResult.first != null) {
-                _uiState.value = _uiState.value.copy(isLoading = false, apiKeyError = authResult.first)
-                return@launch
-            }
-
-            if (authResult.second != null) {
-                _uiState.value = _uiState.value.copy(isLoading = false, serverUrlError = authResult.second)
-                return@launch
-            }
-
-            // Save settings
-            Settings.setApiKeyAsync(context, apiKey)
-            Settings.setServerUrlAsync(context, serverUrl)
-            Settings.setSIM1PhoneNumber(context, PhoneNumberValidator.formatE164(phone1, countryCode))
-            if (currentState.isDualSim) {
-                Settings.setSIM2PhoneNumber(context, PhoneNumberValidator.formatE164(phone2, countryCode))
-            }
-
-            _uiState.value = _uiState.value.copy(isLoading = false, loginSuccess = true)
         }
+    }
+
+    override fun onCleared() {
+        CloudRegistration.cancelLogin(ticket)
     }
 }
